@@ -1,0 +1,404 @@
+"""Weather from Open-Meteo (free, no key) and place lookup from a ZIP code or city name.
+
+Weather data by Open-Meteo.com (CC BY 4.0); ZIP lookup by Zippopotam.us; place names by
+GeoNames via Open-Meteo.
+"""
+
+from __future__ import annotations
+
+import re
+import statistics
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+from . import http
+
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+ZIP_URL = "https://api.zippopotam.us/{country}/{zip}"
+FORECAST_HORIZON = 15  # days after today that Open-Meteo forecasts (16 days including today)
+CLIMATE_YEARS = 5  # past years averaged for trip days beyond the forecast
+UNITS = {"temperature_unit": "fahrenheit", "wind_speed_unit": "mph", "precipitation_unit": "inch"}
+HOURLY = (
+    "temperature_2m,apparent_temperature,precipitation_probability,precipitation,snowfall,"
+    "weather_code,wind_speed_10m,uv_index"
+)
+DAILY = (
+    "temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,"
+    "precipitation_probability_max,precipitation_sum,snowfall_sum,wind_speed_10m_max,"
+    "uv_index_max,weather_code"
+)
+ARCHIVE_DAILY = (
+    "temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,"
+    "precipitation_sum,snowfall_sum,wind_speed_10m_max,weather_code"
+)
+WET_INCHES = 0.04  # a day or hour with at least this much precipitation counts as wet
+
+WMO = {
+    0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "fog",
+    51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "freezing drizzle",
+    57: "freezing drizzle", 61: "light rain", 63: "rain", 65: "heavy rain",
+    66: "freezing rain", 67: "freezing rain", 71: "light snow", 73: "snow", 75: "heavy snow",
+    77: "snow grains", 80: "rain showers", 81: "rain showers", 82: "heavy rain showers",
+    85: "snow showers", 86: "heavy snow showers", 95: "thunderstorms",
+    96: "thunderstorms with hail", 99: "thunderstorms with hail",
+}  # fmt: skip
+
+US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan",
+    "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota",
+    "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island",
+    "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas",
+    "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming", "PR": "Puerto Rico",
+}  # fmt: skip
+
+Getter = Callable[..., object]
+
+
+class WeatherError(RuntimeError):
+    pass
+
+
+@dataclass
+class Place:
+    name: str
+    lat: float
+    lon: float
+
+
+@dataclass
+class DayWeather:
+    day: str
+    temp_low: float
+    temp_high: float
+    feels_low: float
+    feels_high: float
+    precip_chance: int | None  # highest chance of precipitation, %
+    precip: float  # inches
+    snow: float  # inches
+    wind_max: float  # mph
+    uv_max: float | None
+    conditions: str
+    hours: str = ""  # a few hours across the day, for the prompt
+    typical: bool = False  # True: estimated from past years, not a forecast
+
+    @property
+    def wet(self) -> bool:
+        return (self.precip_chance or 0) >= 50 or self.precip >= WET_INCHES
+
+    def line(self) -> str:
+        parts = [
+            f"{self.temp_low:.0f}-{self.temp_high:.0f}°F "
+            f"(feels {self.feels_low:.0f}-{self.feels_high:.0f}°F)",
+            self.conditions,
+        ]
+        if self.precip_chance is not None and self.precip_chance >= 20:
+            parts.append(f"{self.precip_chance}% chance of precipitation")
+        if self.precip >= WET_INCHES:
+            parts.append(f"{self.precip:.2f} in")
+        if self.snow >= 0.1:
+            parts.append(f"{self.snow:.1f} in snow")
+        if self.wind_max >= 15:
+            parts.append(f"wind to {self.wind_max:.0f} mph")
+        if self.uv_max is not None and self.uv_max >= 6:
+            parts.append(f"UV {self.uv_max:.0f}")
+        text = ", ".join(p for p in parts if p)
+        return f"typically {text} (based on past years)" if self.typical else text
+
+
+# ---- places -------------------------------------------------------------------------------
+
+
+def geocode(query: str, country: str = "US", get: Getter = http.get_json) -> Place:
+    """A ZIP code ('10001') or place ('Boston, MA', 'Paris, France') -> Place."""
+    query = query.strip()
+    if not query:
+        raise WeatherError("no location given (set OUTFIT_ZIP or pass --zip)")
+    if re.fullmatch(r"\d{5}(-\d{4})?", query) and country.upper() == "US":
+        try:
+            return _zip_lookup(query[:5], get)
+        except (http.FetchError, WeatherError, KeyError, ValueError, IndexError):
+            pass  # fall back to the name search, which also knows many ZIPs
+    return _name_lookup(query, country, get)
+
+
+def _zip_lookup(zip_code: str, get: Getter) -> Place:
+    data = get(ZIP_URL.format(country="us", zip=zip_code))
+    place = data["places"][0]  # type: ignore[index]
+    return Place(
+        name=f"{place['place name']}, {place['state abbreviation']}",
+        lat=float(place["latitude"]),
+        lon=float(place["longitude"]),
+    )
+
+
+def _name_lookup(query: str, country: str, get: Getter) -> Place:
+    name, _, qualifier = (s.strip() for s in query.partition(","))
+    params: dict = {"name": name, "count": 10, "language": "en", "format": "json"}
+    state = US_STATES.get(qualifier.upper())
+    if state or re.fullmatch(r"\d{5}", name):
+        params["countryCode"] = "US" if state else country.upper()
+    try:
+        results = get(GEOCODE_URL, params).get("results") or []  # type: ignore[union-attr]
+    except http.FetchError as e:
+        raise WeatherError(f"could not look up '{query}': {e}") from e
+    if not results:
+        raise WeatherError(f"no place found for '{query}'")
+    wanted = (state or qualifier).lower()
+    pick = results[0]
+    if wanted:
+        for r in results:
+            fields = (r.get("admin1", ""), r.get("country", ""), r.get("country_code", ""))
+            if any(str(f).lower() == wanted for f in fields):
+                pick = r
+                break
+    region = pick.get("admin1") or pick.get("country") or ""
+    label = f"{pick['name']}, {region}" if region else pick["name"]
+    return Place(name=label, lat=float(pick["latitude"]), lon=float(pick["longitude"]))
+
+
+# ---- forecasts ----------------------------------------------------------------------------
+
+
+def fetch_day(place: Place, day: date, get: Getter = http.get_json) -> dict:
+    """Hourly forecast for one day (today up to 15 days ahead)."""
+    params = {
+        "latitude": place.lat,
+        "longitude": place.lon,
+        "hourly": HOURLY,
+        "timezone": "auto",
+        "start_date": day.isoformat(),
+        "end_date": day.isoformat(),
+        **UNITS,
+    }
+    try:
+        return get(FORECAST_URL, params)  # type: ignore[return-value]
+    except http.FetchError as e:
+        raise WeatherError(f"weather forecast unavailable: {e}") from e
+
+
+def _hour_label(hour: int) -> str:
+    suffix = "am" if hour < 12 else "pm"
+    return f"{hour % 12 or 12}{suffix}"
+
+
+def _rows(raw: dict, day: date, start_hour: int, end_hour: int) -> list[dict]:
+    hourly = raw.get("hourly") or {}
+    times = hourly.get("time") or []
+    rows = []
+    for i, stamp in enumerate(times):
+        moment = datetime.fromisoformat(stamp)
+        if moment.date() != day or not start_hour <= moment.hour <= end_hour:
+            continue
+        rows.append(
+            {k: (v[i] if i < len(v) else None) for k, v in hourly.items()} | {"_h": moment.hour}
+        )
+    return rows
+
+
+def _num(values: list, default: float = 0.0) -> list[float]:
+    return [float(v) for v in values if v is not None] or [default]
+
+
+def _conditions(codes: list) -> str:
+    codes = sorted({int(c) for c in codes if c is not None}, reverse=True)
+    names = []
+    for code in codes:
+        name = WMO.get(code, f"code {code}")
+        if name not in names:
+            names.append(name)
+    return ", then ".join(names[:2]) if names else ""
+
+
+def summarize_day(raw: dict, day: date, start_hour: int = 7, end_hour: int = 22) -> DayWeather:
+    """Summarize the hours the user is up and about."""
+    rows = _rows(raw, day, start_hour, end_hour)
+    if not rows:
+        raise WeatherError(f"the forecast has no hours for {day}")
+    temps = [float(t) for t in (r.get("temperature_2m") for r in rows) if t is not None]
+    if not temps:
+        raise WeatherError(f"the forecast has no temperatures for {day}")
+    feels = [float(f) for f in (r.get("apparent_temperature") for r in rows) if f is not None]
+    feels = feels or temps
+    chances = [int(c) for c in (r.get("precipitation_probability") for r in rows) if c is not None]
+    uv = [float(u) for u in (r.get("uv_index") for r in rows) if u is not None]
+    marks = [r for r in rows if r["_h"] in (8, 12, 16, 20)] or rows[:: max(1, len(rows) // 4)]
+    hours = []
+    for r in marks:
+        if r.get("temperature_2m") is None:
+            continue
+        text = f"{_hour_label(r['_h'])} {float(r['temperature_2m']):.0f}°F"
+        chance = r.get("precipitation_probability")
+        if chance is not None and chance >= 30:
+            text += f" ({chance}% precip)"
+        hours.append(text)
+    return DayWeather(
+        day=day.isoformat(),
+        temp_low=min(temps),
+        temp_high=max(temps),
+        feels_low=min(feels),
+        feels_high=max(feels),
+        precip_chance=max(chances) if chances else None,
+        precip=round(sum(_num([r.get("precipitation") for r in rows])), 2),
+        snow=round(sum(_num([r.get("snowfall") for r in rows])), 1),
+        wind_max=max(_num([r.get("wind_speed_10m") for r in rows])),
+        uv_max=max(uv) if uv else None,
+        conditions=_conditions([r.get("weather_code") for r in rows]),
+        hours=", ".join(hours),
+    )
+
+
+def at_time(raw: dict, moment: datetime) -> str:
+    """Conditions at the hour of an event start, e.g. '38°F (feels 31°F), 60% precip'."""
+    rows = _rows(raw, moment.date(), moment.hour, moment.hour)
+    if not rows:
+        return ""
+    r = rows[0]
+    if r.get("temperature_2m") is None:
+        return ""
+    temp = float(r["temperature_2m"])
+    feels = float(r["apparent_temperature"]) if r.get("apparent_temperature") is not None else temp
+    text = f"{temp:.0f}°F (feels {feels:.0f}°F)"
+    chance = r.get("precipitation_probability")
+    if chance is not None and chance >= 30:
+        text += f", {chance}% precip"
+    return text
+
+
+# ---- trips --------------------------------------------------------------------------------
+
+
+def trip_weather(
+    place: Place, start: date, end: date, today: date, get: Getter = http.get_json
+) -> list[DayWeather]:
+    """One DayWeather per trip day: the forecast where it reaches, past years beyond it."""
+    if end < start:
+        raise WeatherError("the trip ends before it starts")
+    horizon = today + timedelta(days=FORECAST_HORIZON)
+    days: list[DayWeather] = []
+    if start <= horizon:
+        days += _forecast_days(place, max(start, today), min(end, horizon), get)
+    if end > horizon:
+        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get)
+    return days
+
+
+def _forecast_days(place: Place, start: date, end: date, get: Getter) -> list[DayWeather]:
+    params = {
+        "latitude": place.lat,
+        "longitude": place.lon,
+        "daily": DAILY,
+        "timezone": "auto",
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        **UNITS,
+    }
+    try:
+        raw = get(FORECAST_URL, params)
+    except http.FetchError as e:
+        raise WeatherError(f"trip forecast unavailable: {e}") from e
+    d = raw.get("daily") or {}  # type: ignore[union-attr]
+    out = []
+    for i, day in enumerate(d.get("time") or []):
+
+        def v(key, default=0.0, i=i):
+            values = d.get(key) or []
+            return values[i] if i < len(values) and values[i] is not None else default
+
+        low, high = v("temperature_2m_min", None), v("temperature_2m_max", None)
+        if low is None or high is None:
+            continue  # a day the model has no data for: better unknown than 0°F
+        code = v("weather_code", None)
+        out.append(
+            DayWeather(
+                day=day,
+                temp_low=float(low),
+                temp_high=float(high),
+                feels_low=float(v("apparent_temperature_min", low)),
+                feels_high=float(v("apparent_temperature_max", high)),
+                precip_chance=_int_or_none(v("precipitation_probability_max", None)),
+                precip=float(v("precipitation_sum")),
+                snow=float(v("snowfall_sum")),
+                wind_max=float(v("wind_speed_10m_max")),
+                uv_max=v("uv_index_max", None),
+                conditions=WMO.get(int(code), "") if code is not None else "",
+            )
+        )
+    return out
+
+
+def _int_or_none(value) -> int | None:
+    return None if value is None else int(value)
+
+
+def _years_back(day: date, years: int) -> date:
+    try:
+        return day.replace(year=day.year - years)
+    except ValueError:  # Feb 29
+        return day.replace(year=day.year - years, day=28)
+
+
+def _typical_days(place: Place, start: date, end: date, get: Getter) -> list[DayWeather]:
+    """Median of the same dates over the last CLIMATE_YEARS years."""
+    length = (end - start).days + 1
+    samples: list[list[dict]] = [[] for _ in range(length)]
+    for back in range(1, CLIMATE_YEARS + 1):
+        s = _years_back(start, back)
+        params = {
+            "latitude": place.lat,
+            "longitude": place.lon,
+            "daily": ARCHIVE_DAILY,
+            "timezone": "auto",
+            "start_date": s.isoformat(),
+            "end_date": (s + timedelta(days=length - 1)).isoformat(),
+            **UNITS,
+        }
+        try:
+            raw = get(ARCHIVE_URL, params)
+        except http.FetchError:
+            continue
+        d = raw.get("daily") or {}  # type: ignore[union-attr]
+        for i in range(min(length, len(d.get("time") or []))):
+            samples[i].append({k: (vals[i] if i < len(vals) else None) for k, vals in d.items()})
+    if not any(samples):
+        raise WeatherError("no past-years weather available for those dates")
+    out = []
+    for i, rows in enumerate(samples):
+        if not any(r.get("temperature_2m_max") is not None for r in rows):
+            continue
+
+        def med(key, rows=rows):
+            return statistics.median(_num([r.get(key) for r in rows]))
+
+        wet_years = sum(1 for r in rows if float(r.get("precipitation_sum") or 0) >= WET_INCHES)
+        codes = [r.get("weather_code") for r in rows]
+        out.append(
+            DayWeather(
+                day=(start + timedelta(days=i)).isoformat(),
+                temp_low=med("temperature_2m_min"),
+                temp_high=med("temperature_2m_max"),
+                feels_low=med("apparent_temperature_min"),
+                feels_high=med("apparent_temperature_max"),
+                precip_chance=round(100 * wet_years / len(rows)),
+                precip=round(med("precipitation_sum"), 2),
+                snow=round(med("snowfall_sum"), 1),
+                wind_max=med("wind_speed_10m_max"),
+                uv_max=None,
+                conditions=_conditions(
+                    [statistics.median_low([c for c in codes if c is not None])]
+                    if any(c is not None for c in codes)
+                    else []
+                ),
+                typical=True,
+            )
+        )
+    return out

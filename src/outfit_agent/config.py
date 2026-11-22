@@ -1,0 +1,132 @@
+"""Settings from environment variables, loaded from the project's .env file."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from datetime import tzinfo
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .llm import DEFAULT_CHAIN
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]  # the repo folder when run with uv
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def project_root() -> Path:
+    """OUTFIT_HOME if set, else this repo (where .env and data/ live), else the current folder."""
+    home = os.environ.get("OUTFIT_HOME")
+    if home:
+        return Path(home).expanduser()
+    if (PACKAGE_ROOT / "pyproject.toml").exists():
+        return PACKAGE_ROOT
+    return Path.cwd()
+
+
+def load_env(path: Path) -> None:
+    """KEY=value lines into os.environ; variables already set win over the file."""
+    if not path.is_file():
+        return
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # Notepad may add a byte-order mark
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path} must be saved as UTF-8") from e
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+@dataclass
+class Config:
+    root: Path
+    data: Path
+    zip: str
+    country: str
+    calendars: list[str]
+    llm: str
+    profile: str
+    day_hours: tuple[int, int]
+    ntfy_topic: str
+    ntfy_server: str
+    tz: tzinfo | None = None  # None: the machine's timezone
+
+    @property
+    def db_path(self) -> Path:
+        return self.data / "closet.db"
+
+    @property
+    def photos(self) -> Path:
+        return self.data / "photos"
+
+    @property
+    def outfits_dir(self) -> Path:
+        return self.data / "outfits"
+
+    @property
+    def trips_dir(self) -> Path:
+        return self.data / "trips"
+
+
+def _hours(text: str) -> tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*", text)
+    if not m:
+        raise ConfigError(f"OUTFIT_DAY should look like 7-22, got '{text}'")
+    start, end = int(m.group(1)), int(m.group(2))
+    if not 0 <= start < end <= 23:
+        raise ConfigError(f"OUTFIT_DAY hours must be 0-23 with start before end, got '{text}'")
+    return start, end
+
+
+def _tz(name: str) -> tzinfo | None:
+    if not name.strip():
+        return None
+    try:
+        return ZoneInfo(name.strip())
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise ConfigError(f"OUTFIT_TZ should be a name like America/New_York, got '{name}'") from e
+
+
+def split_calendars(text: str) -> list[str]:
+    """Entries separated by commas, semicolons or new lines (paths may contain spaces);
+    links may also be separated by spaces. Stray quotes and <> around an entry are dropped."""
+    out = []
+    for piece in re.split(r"[,;\n]+", text):
+        for entry in re.split(r"\s+(?=(?:https?|webcal)://)", piece.strip()):
+            entry = entry.strip().strip("\"'<>").strip()
+            if entry:
+                out.append(entry)
+    return out
+
+
+def load_config(root: Path | None = None, env: dict | None = None) -> Config:
+    root = root or project_root()
+    if env is None:
+        load_env(root / ".env")
+        env = dict(os.environ)
+    data = Path(env.get("OUTFIT_DATA") or "data").expanduser()
+    calendars = split_calendars(env.get("OUTFIT_CALENDARS", ""))
+    return Config(
+        root=root,
+        data=data if data.is_absolute() else root / data,
+        zip=env.get("OUTFIT_ZIP", "").strip(),
+        country=(env.get("OUTFIT_COUNTRY") or "US").strip().upper(),
+        calendars=calendars,
+        llm=(env.get("OUTFIT_LLM") or DEFAULT_CHAIN).strip(),
+        profile=env.get("OUTFIT_PROFILE", "").strip(),
+        day_hours=_hours(env.get("OUTFIT_DAY") or "7-22"),
+        ntfy_topic=env.get("OUTFIT_NTFY_TOPIC", "").strip(),
+        ntfy_server=(env.get("OUTFIT_NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/"),
+        tz=_tz(env.get("OUTFIT_TZ", "")),
+    )

@@ -1,0 +1,81 @@
+from datetime import date
+
+import pytest
+
+from outfit_agent.db import Outfit, last_worn
+from outfit_agent.items import ItemError, clean_fields, parse_assignments
+
+
+def test_ids_count_up_per_category(closet):
+    a = closet.add({"name": "Grey tee", "category": "top"})
+    b = closet.add({"name": "Black tee", "category": "tee"})  # synonym for top
+    c = closet.add({"name": "Dark jeans", "category": "bottom"})
+    closet.set_status([b.id], "retired")
+    d = closet.add({"name": "Blue tee", "category": "top"})
+    assert [a.id, b.id, c.id, d.id] == ["TOP-001", "TOP-002", "BTM-001", "TOP-003"]
+
+
+def test_model_output_is_cleaned_up():
+    fields = clean_fields(
+        {
+            "name": "  Navy   fleece ",
+            "category": "Hoodie",
+            "colors": "navy / grey",
+            "warmth": "4.6",
+            "formality": 9,
+            "waterproof": "yes",
+            "confidence": 0.8,
+        }
+    )
+    assert fields == {
+        "name": "Navy fleece",
+        "category": "layer",
+        "colors": ["navy", "grey"],
+        "warmth": 5,
+        "formality": 5,
+        "waterproof": True,
+    }
+
+
+def test_bad_fields_are_rejected():
+    with pytest.raises(ItemError, match="unknown category"):
+        clean_fields({"name": "Thing", "category": "spaceship"})
+    with pytest.raises(ItemError, match="needs a name"):
+        clean_fields({"category": "top"})
+    with pytest.raises(ItemError, match="unknown field"):
+        clean_fields(parse_assignments(["colour=red"]), partial=True)
+    with pytest.raises(ItemError, match="field=value"):
+        parse_assignments(["warmth"])
+
+
+def test_resolve_by_id_or_unique_name(stocked):
+    assert stocked.resolve("top-002").name == "Grey crew tee"
+    assert stocked.resolve("merino").id == "LYR-001"
+    with pytest.raises(ItemError, match="several items"):
+        stocked.resolve("grey")
+    with pytest.raises(ItemError, match="no item matches"):
+        stocked.resolve("tuxedo")
+
+
+def test_notes_append_and_edits_keep_the_id(stocked):
+    stocked.add_note("LYR-001", "shrinks in the dryer")
+    item = stocked.update("LYR-001", parse_assignments(["size=L", "warmth=4"]))
+    assert item.notes == "runs a bit large; shrinks in the dryer"
+    assert (item.size, item.warmth) == ("L", 4)
+    with pytest.raises(ItemError, match="category"):
+        stocked.update("LYR-001", {"category": "top"})
+
+
+def test_history_counts_planned_outfits_but_not_skipped(closet):
+    closet.save_outfit(Outfit(day="2026-11-20", items=["TOP-001", "BTM-001"]))
+    closet.save_outfit(Outfit(day="2026-11-21", items=["TOP-002", "BTM-001"]))
+    closet.save_outfit(Outfit(day="2026-11-21", items=["TOP-003", "BTM-001"], status="worn"))
+    closet.save_outfit(Outfit(day="2026-11-22", items=["TOP-004"]))
+    closet.set_outfit_status("2026-11-22", "skipped")
+    history = closet.history(date(2026, 11, 23))
+    assert [o.day for o in history] == ["2026-11-21", "2026-11-20"]  # one per day, newest first
+    assert last_worn(history) == {
+        "TOP-003": "2026-11-21",
+        "BTM-001": "2026-11-21",
+        "TOP-001": "2026-11-20",
+    }

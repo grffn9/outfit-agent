@@ -1,0 +1,197 @@
+# outfit-agent
+
+Picks what to wear each morning from **your own closet**, using today's weather for your ZIP
+code, what's on your calendar (classes vs. a free Saturday, and where you're going), and what
+you wore recently so it doesn't repeat itself.
+
+It also:
+
+- **adds clothes from photos** of the item and/or its tags: a model reads brand, size,
+  material and care, proposes the entry, and saves it only when you accept (or edit) it;
+- **makes the best of what you have**: `outfit with ...` picks only from the items you name;
+- **packs for trips** from your closet, using the destination's forecast (or past years'
+  weather for dates beyond the 16-day forecast) and your plans.
+
+Each item gets a short ID like `TOP-003` or `SHO-001`, plus notes such as "runs a bit large"
+that every pick takes into account.
+
+It's a small Python CLI with a local SQLite database. LLM calls go through CLIs you're already
+logged in to (GitHub Copilot first, then Gemini through Antigravity `agy`, Claude last). If none
+answers, offline rules still pick a sensible outfit, so the morning run never comes back empty.
+
+## Install
+
+Needs [uv](https://docs.astral.sh/uv/) and Python 3.12+.
+
+```bash
+git clone <this repo> outfit-agent && cd outfit-agent
+uv sync
+cp .env.example .env    # then fill in OUTFIT_ZIP and OUTFIT_CALENDARS
+uv run outfit check     # tests the ZIP, each calendar feed and which LLM CLIs are installed
+```
+
+For photo intake and smarter picks, have at least one of these logged in: `copilot`
+([GitHub Copilot CLI](https://github.com/features/copilot/cli)), `agy` (Antigravity, for
+Gemini) or `claude` (Claude Code).
+
+### Calendars
+
+`OUTFIT_CALENDARS` takes one or more private ICS links (or local `.ics` files). They are
+secrets, so they live only in `.env`.
+
+- **Outlook.com / Microsoft 365**: Settings > Calendar > Shared calendars > Publish a calendar
+  > pick "Can view all details" > copy the ICS link. (Some school tenants turn publishing off.)
+- **Google Calendar**: Settings > your calendar > Integrate calendar > "Secret address in iCal
+  format".
+- **Canvas**: Calendar > Calendar Feed. It mostly has assignment due dates, which are ignored;
+  class meeting times usually aren't in it, so add your class schedule as recurring events in
+  Google or Outlook.
+- **iCloud**: only public calendar links are available (anyone with the link can read it).
+
+## Use
+
+### Every morning
+
+```bash
+uv run outfit today
+```
+
+```text
+# Outfit for Tue Nov 24
+Springfield, MA: 38-41°F (feels 30-33°F), rain, 80% chance of precipitation, 0.30 in
+Today: 10:00-10:50 CS 2102 Lecture @ Science Hall 120 · 17:00-18:00 Gym @ Rec Center
+
+Casual outfit for a cold, wet class day
+
+Wear:
+- TOP-001 White oxford shirt
+- BTM-001 Dark jeans
+- LYR-001 Green merino sweater (note: runs a bit large)
+- OUT-002 Black puffer
+- SHO-002 Leather boots
+- ACC-001 Wool beanie
+
+Bring:
+- TOP-004 Black running tee
+- BTM-003 Running shorts
+
+Tips:
+- Rain likely (80%): take an umbrella.
+- Gym at 17:00-18:00: bring workout clothes.
+
+Picked by gemini.
+```
+
+The pick is saved (and written to `data/outfits/YYYY-MM-DD.md`); running `today` again shows
+it instead of picking again (`--new` re-picks). A pick counts as worn unless you say otherwise:
+
+```bash
+uv run outfit wore                         # confirm today's pick
+uv run outfit wore TOP-002 jeans sneakers  # what you actually wore (IDs or name fragments)
+uv run outfit skip                         # stayed in; don't count it
+uv run outfit history
+```
+
+Run it automatically: `uv run outfit schedule --time 06:30` prints the one command to add a
+daily task for your OS (Windows Task Scheduler, macOS launchd, or cron). Nothing is installed
+for you. The macOS and cron versions carry your current `PATH`, so the job can find the LLM CLIs;
+run `schedule` from the shell where `copilot`/`agy`/`claude` work. Add `--notify` (already
+in the printed command) and set `OUTFIT_NTFY_TOPIC` to get the outfit on your phone through the
+free [ntfy](https://ntfy.sh) app. The push leaves out calendar details, because anyone who knows
+the topic name can read it.
+
+### Add clothes
+
+```bash
+uv run outfit add photos/jeans.jpg photos/jeans-tag.jpg --text "runs a bit large"
+```
+
+```text
+Proposed item (from gemini):
+  name       Black Levi's 511 jeans
+  category   bottom (new ID BTM-004)
+  material   99% cotton, 1% elastane
+  brand      Levi's
+  size       32x32
+  ...
+  guessed: size
+[a]dd, [e]dit, or [c]ancel?
+```
+
+`e` lets you fix fields (`size=33x32`, `notes=runs a bit large`). If the photos look like an
+item you already have (say, a later photo of its tag), it offers to update that item instead.
+Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any LLM:
+`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
+exporting as JPEG first.
+
+Manage the closet:
+
+```bash
+uv run outfit items                       # everything (add --category top, --status laundry)
+uv run outfit show LYR-001
+uv run outfit note LYR-001 shrinks in the dryer
+uv run outfit edit LYR-001 size=L warmth=4
+uv run outfit status laundry TOP-001 TOP-003
+uv run outfit status available --from laundry   # laundry's done
+uv run outfit status away BTM-002               # at home for the semester, lent out...
+```
+
+Items marked `laundry`, `away` or `retired` are left out of daily picks.
+
+### Only what you have with you
+
+```bash
+uv run outfit with TOP-002 BTM-001 "grey hoodie" sneakers --occasion "dinner out"
+```
+
+Picks the best outfit from just those items for today's weather and calendar, and says what's
+missing (e.g. nothing warm enough). Add `--wear` to log it as today's outfit.
+
+### Trips
+
+```bash
+uv run outfit pack "Burlington, VT" --from 2026-12-18 --to 2026-12-21 --plans "skiing Saturday, nice dinner Sunday"
+```
+
+Lists what to pack (re-wearing bottoms, shoes and layers), what to wear on the way, an outfit
+per day, and anything the plans need that your closet doesn't have. Add `--carry-on` to pack
+light. Saved to `data/trips/`.
+
+### Options
+
+- `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
+- `--zip 10001` to use another place's weather for one run
+- `--no-llm` to use only the offline rules
+
+## How it decides
+
+The model gets the day's weather (feels-like range, rain chance, wind and UV over the hours
+you're out, stretched to cover your first and last events), each event with the weather at its
+start, your recent outfits, and your available items with warmth (1-5), formality (1-5),
+waterproofing, notes and when each was last worn. It must answer with IDs from that list and a
+complete outfit; an invalid answer is sent back once with the reason, then the rules take over.
+
+The offline rules match warmth to the feels-like temperature (erring warm when it's cold),
+formality to the day (interview > work > class > free day), prefer waterproof outerwear and
+shoes in rain or snow, add a layer below 62°F and outerwear below 50°F or in rain, skip any top
+worn in the last 3 days and any top-and-bottom pair from the last 2 weeks, and pack gym clothes
+when the calendar has a workout.
+
+## Configuration
+
+All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
+`OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
+`OUTFIT_PROFILE` (a line about your style), `OUTFIT_DAY` (hours you're out, default `7-22`),
+`OUTFIT_TZ` (set it on a server that runs in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER` and
+`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
+`OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
+
+## Develop
+
+```bash
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
+
+Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
+use); US ZIP lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.

@@ -1,0 +1,111 @@
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from outfit_agent.intake import merge_update, propose, save_photos
+from outfit_agent.llm import LLMError, check_images
+from outfit_agent.pack import Trip, check_plan, plan_trip
+from outfit_agent.recommend import SuggestionError
+from outfit_agent.weather import DayWeather
+from tests.conftest import FakeChain
+
+
+def cold_day(day: str) -> DayWeather:
+    return DayWeather(day, 25, 35, 18, 30, 20, 0.0, 0.0, 10, 2, "overcast")
+
+
+def trip(**kw) -> Trip:
+    return Trip(
+        "Burlington, VT",
+        date(2026, 12, 18),
+        date(2026, 12, 21),
+        weather=[cold_day(f"2026-12-{d}") for d in range(18, 22)],
+        **kw,
+    )
+
+
+def test_trip_plan_brings_anything_worn_on_a_trip_day(stocked):
+    allowed = {it.id: it for it in stocked.items()}
+    answer = {
+        "pack": ["TOP-001"],
+        "wear_travel": ["OUT-002", "SHO-002"],
+        "days": [
+            {"date": "2026-12-18", "items": ["TOP-001", "BTM-001", "OUT-002"]},
+            {"date": "2027-01-01", "items": ["TOP-002"]},
+        ],
+        "missing": ["snow pants: none in the closet"],
+    }
+    plan = check_plan(answer, trip(), allowed)
+    assert plan.pack == ["TOP-001", "BTM-001"]  # jeans were worn on day one, so they come
+    assert [d.day for d in plan.days] == ["2026-12-18"]  # the out-of-trip day is dropped
+    assert plan.missing == ["snow pants: none in the closet"]
+    with pytest.raises(SuggestionError, match="TOP-999"):
+        check_plan({"pack": ["TOP-999"]}, trip(), allowed)
+
+
+def test_trip_prompt_has_each_day_and_the_plans(stocked):
+    chain = FakeChain({"pack": ["TOP-001", "BTM-001", "SHO-001"]}, name="copilot")
+    plan = plan_trip(trip(plans="ski Saturday", carry_on=True), stocked.items(), [], chain)
+    assert plan.source == "copilot"
+    prompt = chain.prompts[0]
+    assert "Sat 2026-12-19" in prompt and "ski Saturday" in prompt and "Carry-on" in prompt
+
+
+def test_offline_trip_rewears_bottoms_and_shoes(stocked):
+    plan = plan_trip(trip(), stocked.items(), [], None)
+    assert plan.source == "rules" and len(plan.days) == 4
+    bottoms = [i for i in plan.pack if i.startswith("BTM")]
+    tops = [i for i in plan.pack if i.startswith("TOP")]
+    assert len(bottoms) == 1 and len(tops) >= 3
+    assert all(set(d.items) <= set(plan.pack) for d in plan.days)
+
+
+def test_intake_proposal_from_tag_photo(stocked, tmp_path):
+    tag = tmp_path / "tag.png"
+    tag.write_bytes(b"\x89PNG fake")
+    answer = {
+        "name": "Green Uniqlo merino sweater",
+        "category": "sweater",
+        "brand": "Uniqlo",
+        "size": "M",
+        "material": "100% merino wool",
+        "warmth": 3,
+        "formality": 3,
+        "colors": ["green"],
+        "tag_text": "UNIQLO M 100% MERINO",
+        "unsure": [],
+        "match_id": "lyr-001",
+        "match_reason": "same green merino sweater",
+    }
+    chain = FakeChain(answer, name="gemini")
+    prop = propose([tag], "", stocked.items(None), chain)
+    assert prop.match_id == "LYR-001" and prop.fields["category"] == "layer"
+    assert chain.images[0] == [tag] and "LYR-001 | Green merino sweater" in chain.prompts[0]
+    update = merge_update(stocked.get("LYR-001"), prop.fields | {"notes": "itchy"})
+    assert update["brand"] == "Uniqlo" and update["notes"] == "runs a bit large; itchy"
+    assert "category" not in update
+
+
+def test_intake_ignores_an_unknown_match_and_retries_bad_answers(stocked):
+    chain = FakeChain(
+        {"name": "Mystery"}, {"name": "Red scarf", "category": "scarf", "match_id": "ACC-404"}
+    )
+    prop = propose([], "red scarf from my grandma", stocked.items(None), chain)
+    assert prop.match_id is None and prop.fields["category"] == "accessory"
+    assert "needs a category" in chain.prompts[1]
+    with pytest.raises(LLMError):
+        propose([], "x", [], FakeChain({"name": "x"}, {"category": "top"}))
+
+
+def test_photo_checks_and_saving(tmp_path):
+    heic, jpg = tmp_path / "IMG_1.HEIC", tmp_path / "IMG 2.JPG"
+    heic.write_bytes(b"x")
+    jpg.write_bytes(b"x")
+    with pytest.raises(LLMError, match="HEIC"):
+        check_images([heic])
+    with pytest.raises(LLMError, match="no such file"):
+        check_images([tmp_path / "missing.jpg"])
+    assert check_images([jpg]) == [jpg]
+    names = save_photos([jpg], "TOP-001", tmp_path / "photos", start=3)
+    assert names == ["TOP-001-3.jpg"] and Path(tmp_path / "photos" / names[0]).exists()

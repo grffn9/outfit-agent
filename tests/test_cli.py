@@ -1,0 +1,175 @@
+"""End to end through `outfit ...` with a temporary closet; no network or LLM calls."""
+
+from datetime import date
+
+import pytest
+
+from outfit_agent import cli, schedule, weather
+from outfit_agent.db import Closet
+from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text(
+        f"OUTFIT_ZIP=05401\nOUTFIT_CALENDARS={FIXTURES / 'school.ics'}\nOUTFIT_DAY=7-22\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "OUTFIT_ZIP",
+        "OUTFIT_CALENDARS",
+        "OUTFIT_DAY",
+        "OUTFIT_DATA",
+        "OUTFIT_LLM",
+        "OUTFIT_NTFY_TOPIC",
+        "OUTFIT_PROFILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OUTFIT_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        weather, "geocode", lambda q, c="US": weather.Place("Springfield, MA", 42.3, -71.8)
+    )
+    monkeypatch.setattr(
+        weather, "fetch_day", lambda place, day: hourly(day, 38, 30, 80, 0.3, code=63)
+    )
+    closet = Closet(tmp_path / "data" / "closet.db")
+    for fields in CLOSET:
+        closet.add(fields)
+    closet.close()
+    return tmp_path
+
+
+def run(capsys, *argv):
+    code = cli.main(list(argv))
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+def test_daily_pick_is_saved_and_shown_again(home, capsys):
+    code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    assert code == 0, err
+    assert "# Outfit for Tue Nov 24" in out and "Springfield, MA" in out
+    assert "CS 2102 Lecture @ Science Hall 120" in out and "OUT-002 Black puffer" in out
+    assert (home / "data" / "outfits" / "2026-11-24.md").read_text(encoding="utf-8").strip() in out
+    code, again, _ = run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    assert code == 0 and "already picked" in again
+
+
+def test_logging_what_was_worn_feeds_history(home, capsys):
+    assert run(capsys, "wore", "TOP-003", "jeans", "white sneakers", "--date", "2026-11-23")[0] == 0
+    code, out, _ = run(capsys, "history", "--days", "400")
+    assert code == 0 and "2026-11-23 Mon  worn" in out and "BTM-001 Dark jeans" in out
+    code, out, _ = run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    assert "Navy henley" not in out  # worn yesterday
+
+
+def test_with_only_my_items(home, capsys):
+    code, out, err = run(
+        capsys,
+        "with",
+        "grey crew",
+        "BTM-001",
+        "hoodie",
+        "--date",
+        "2026-11-24",
+        "--no-llm",
+        "--no-calendar",
+    )
+    assert code == 0, err
+    wear = out.split("Wear:")[1].split("\n\n")[0]
+    assert set(line.split()[1] for line in wear.strip().splitlines()) == {
+        "TOP-002",
+        "BTM-001",
+        "LYR-002",
+    }
+
+
+def test_statuses_and_errors(home, capsys):
+    assert run(capsys, "status", "laundry", "TOP-001", "TOP-002")[0] == 0
+    _, out, _ = run(capsys, "items", "--category", "top")
+    assert "White oxford shirt [laundry]" in out
+    _, out, _ = run(capsys, "status", "available", "--from", "laundry")
+    assert "2 item(s) now available" in out
+    code, _, err = run(capsys, "show", "TOP-999")
+    assert code == 1 and "no item matches" in err
+    code, _, err = run(capsys, "today", "--date", "Tuesday")
+    assert code == 1 and "dates look like" in err
+
+
+def test_add_with_review_and_edit(home, capsys, monkeypatch, tmp_path):
+    photo = tmp_path / "IMG_0042.jpg"
+    photo.write_bytes(b"fake jpeg")
+    chain = FakeChain(
+        {
+            "name": "Black Levi's 511 jeans",
+            "category": "jeans",
+            "brand": "Levi's",
+            "size": "32x32",
+            "warmth": 2,
+            "formality": 2,
+            "unsure": ["size"],
+        }
+    )
+    monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+    answers = iter(["e", "notes=runs a bit large", "", "a"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    code, out, err = run(capsys, "add", str(photo), "--text", "my black jeans")
+    assert code == 0, err
+    assert "new ID BTM-004" in out and "guessed: size" in out and "Added BTM-004" in out
+    closet = Closet(home / "data" / "closet.db")
+    item = closet.get("BTM-004")
+    closet.close()
+    assert (item.brand, item.notes, item.photos) == (
+        "Levi's",
+        "runs a bit large",
+        ["BTM-004-1.jpg"],
+    )
+    assert (home / "data" / "photos" / "BTM-004-1.jpg").exists()
+
+
+def test_add_without_llm_needs_name_and_category(home, capsys):
+    code, _, err = run(capsys, "add", "--no-llm", "--set", "name=Red scarf")
+    assert code == 1 and "category" in err
+    code, out, _ = run(
+        capsys,
+        "add",
+        "--no-llm",
+        "--yes",
+        "--set",
+        "name=Red scarf",
+        "--set",
+        "category=accessory",
+        "--set",
+        "warmth=4",
+    )
+    assert code == 0 and "Added ACC-002 Red scarf" in out
+
+
+def test_pack_offline(home, capsys, monkeypatch):
+    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today: [])
+    code, out, err = run(
+        capsys, "pack", "Burlington, VT", "--from", "2026-12-18", "--to", "2026-12-20", "--no-llm"
+    )
+    assert code == 0, err
+    assert "# Packing for Springfield, MA" in out and "Day by day:" in out
+    assert list((home / "data" / "trips").glob("2026-12-18-*.md"))
+
+
+@pytest.mark.parametrize(
+    ("platform", "expect"),
+    [
+        ("win32", "Register-ScheduledTask"),
+        ("darwin", "StartCalendarInterval"),
+        ("linux", "30 6 * * *"),
+    ],
+)
+def test_schedule_instructions(platform, expect, tmp_path):
+    text = schedule.instructions(tmp_path, "06:30", platform)
+    assert expect in text and "today" in text and "--notify" in text and str(tmp_path) in text
+    with pytest.raises(ValueError):
+        schedule.instructions(tmp_path, "6.30", platform)
+
+
+def test_parse_day():
+    assert cli.parse_day("2026-11-24") == date(2026, 11, 24)
+    assert cli.parse_day(None) == date.today()

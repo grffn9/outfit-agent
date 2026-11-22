@@ -1,0 +1,32 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+
+# Local config: holds your ZIP, private calendar links and ntfy topic (copy .env.example)
+.env
+.env.*
+!.env.example
+
+# Your closet: database, photos, daily outfits and trip plans
+data/
+
+# Editors and OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Agents (shared instructions live in AGENTS.md; these are per-machine)
+.claude/settings.local.json

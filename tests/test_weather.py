@@ -1,0 +1,134 @@
+from datetime import date
+
+import pytest
+
+from outfit_agent import http, weather
+from tests.conftest import hourly
+
+
+def test_summary_covers_only_the_hours_out():
+    day = date(2026, 11, 24)
+    raw = hourly(day, temp=40, feels=33, chance=10)
+    raw["hourly"]["temperature_2m"][15] = 52  # 3pm high
+    raw["hourly"]["precipitation_probability"][17] = 70
+    raw["hourly"]["temperature_2m"][3] = 20  # 3am: asleep, ignored
+    w = weather.summarize_day(raw, day, 7, 22)
+    assert (w.temp_low, w.temp_high, w.feels_low) == (40, 52, 33)
+    assert w.precip_chance == 70 and w.wet
+    assert "8am 40°F" in w.hours and "4pm 40°F" in w.hours
+    assert "70% chance of precipitation" in w.line()
+
+
+def test_summary_needs_hours_for_that_day():
+    with pytest.raises(weather.WeatherError):
+        weather.summarize_day(hourly(date(2026, 11, 24), 40), date(2026, 11, 25))
+
+
+def test_zip_lookup_uses_zippopotam():
+    def get(url, params=None):
+        assert url == "https://api.zippopotam.us/us/05401"
+        return {
+            "places": [
+                {
+                    "place name": "Burlington",
+                    "state abbreviation": "VT",
+                    "latitude": "44.4759",
+                    "longitude": "-73.2121",
+                }
+            ]
+        }
+
+    place = weather.geocode("05401", get=get)
+    assert (place.name, place.lat, place.lon) == ("Burlington, VT", 44.4759, -73.2121)
+
+
+def test_unknown_zip_falls_back_to_name_search():
+    def get(url, params=None):
+        if "zippopotam" in url:
+            raise http.FetchError("HTTP 404")
+        assert params["countryCode"] == "US"
+        return {
+            "results": [
+                {"name": "Bar Harbor", "admin1": "Maine", "latitude": 44.4, "longitude": -68.2}
+            ]
+        }
+
+    assert weather.geocode("04660", get=get).name == "Bar Harbor, Maine"
+
+
+def test_city_and_state_picks_the_right_state():
+    def get(url, params=None):
+        assert params["name"] == "Portland"
+        return {
+            "results": [
+                {
+                    "name": "Portland",
+                    "admin1": "Oregon",
+                    "country": "United States",
+                    "latitude": 45.5,
+                    "longitude": -122.7,
+                },
+                {
+                    "name": "Portland",
+                    "admin1": "Maine",
+                    "country": "United States",
+                    "latitude": 43.7,
+                    "longitude": -70.3,
+                },
+            ]
+        }
+
+    assert weather.geocode("Portland, ME", get=get).name == "Portland, Maine"
+
+
+def test_trip_uses_forecast_then_past_years():
+    today, start, end = date(2026, 11, 22), date(2026, 12, 6), date(2026, 12, 9)
+    calls = []
+
+    def get(url, params=None):
+        calls.append((url, params["start_date"], params["end_date"]))
+        if "archive" in url:
+            n = (
+                date.fromisoformat(params["end_date"]) - date.fromisoformat(params["start_date"])
+            ).days + 1
+            year = int(params["start_date"][:4])
+            return {
+                "daily": {
+                    "time": [f"d{i}" for i in range(n)],
+                    "temperature_2m_max": [30 + (2025 - year)] * n,
+                    "temperature_2m_min": [20] * n,
+                    "apparent_temperature_max": [25] * n,
+                    "apparent_temperature_min": [12] * n,
+                    "precipitation_sum": [0.2 if year % 2 else 0.0] * n,
+                    "snowfall_sum": [0] * n,
+                    "wind_speed_10m_max": [10] * n,
+                    "weather_code": [71] * n,
+                }
+            }
+        return {
+            "daily": {
+                "time": ["2026-12-06", "2026-12-07"],
+                "temperature_2m_max": [41, 38],
+                "temperature_2m_min": [30, 28],
+                "apparent_temperature_max": [36, 33],
+                "apparent_temperature_min": [24, 22],
+                "precipitation_probability_max": [80, 10],
+                "precipitation_sum": [0.3, 0],
+                "snowfall_sum": [0, 0],
+                "wind_speed_10m_max": [12, 9],
+                "uv_index_max": [2, 2],
+                "weather_code": [63, 3],
+            }
+        }
+
+    days = weather.trip_weather(
+        weather.Place("Burlington, VT", 44.5, -73.2), start, end, today, get=get
+    )
+    assert [d.day for d in days] == ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09"]
+    assert [d.typical for d in days] == [False, False, True, True]
+    assert days[0].wet and days[0].conditions == "rain"
+    assert days[2].temp_high == 32  # median of 30..34 over five past years
+    assert days[2].precip_chance == 60  # 3 of 5 past years were wet
+    assert calls[0][1:] == ("2026-12-06", "2026-12-07")
+    assert ("https://archive-api.open-meteo.com/v1/archive", "2025-12-08", "2025-12-09") in calls
+    assert "based on past years" in days[3].line()

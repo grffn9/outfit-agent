@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import os
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from outfit_agent.db import Closet
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def clean_env():
+    """Commands load .env into os.environ (and --home sets OUTFIT_HOME); start every test
+    without OUTFIT_* settings and put the originals back afterwards."""
+    saved = {k: v for k, v in os.environ.items() if k.startswith("OUTFIT_")}
+    for key in saved:
+        del os.environ[key]
+    yield
+    for key in [k for k in os.environ if k.startswith("OUTFIT_")]:
+        del os.environ[key]
+    os.environ.update(saved)
+
+
+CLOSET = [
+    {"name": "White oxford shirt", "category": "top", "kind": "button-down", "colors": ["white"],
+     "warmth": 2, "formality": 3},
+    {"name": "Grey crew tee", "category": "top", "kind": "t-shirt", "colors": ["grey"],
+     "warmth": 1, "formality": 2},
+    {"name": "Navy henley", "category": "top", "kind": "henley", "colors": ["navy"],
+     "warmth": 2, "formality": 2},
+    {"name": "Black running tee", "category": "top", "kind": "athletic tee", "warmth": 1,
+     "formality": 1},
+    {"name": "Green merino sweater", "category": "layer", "kind": "sweater", "warmth": 3,
+     "formality": 3, "notes": "runs a bit large"},
+    {"name": "Grey hoodie", "category": "layer", "kind": "hoodie", "warmth": 3, "formality": 1},
+    {"name": "Navy rain shell", "category": "outerwear", "kind": "rain jacket", "warmth": 2,
+     "formality": 2, "waterproof": True},
+    {"name": "Black puffer", "category": "outerwear", "kind": "puffer jacket", "warmth": 5,
+     "formality": 2},
+    {"name": "Dark jeans", "category": "bottom", "kind": "jeans", "warmth": 2, "formality": 2},
+    {"name": "Khaki chinos", "category": "bottom", "kind": "chinos", "warmth": 2, "formality": 3},
+    {"name": "Running shorts", "category": "bottom", "kind": "athletic shorts", "warmth": 1,
+     "formality": 1},
+    {"name": "White sneakers", "category": "shoes", "kind": "sneakers", "warmth": 2,
+     "formality": 2},
+    {"name": "Leather boots", "category": "shoes", "kind": "boots", "warmth": 3, "formality": 3,
+     "waterproof": True},
+    {"name": "Wool beanie", "category": "accessory", "kind": "hat", "warmth": 4, "formality": 2},
+]  # fmt: skip
+
+
+@pytest.fixture
+def closet(tmp_path) -> Closet:
+    c = Closet(tmp_path / "closet.db")
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def stocked(closet) -> Closet:
+    for fields in CLOSET:
+        closet.add(fields)
+    return closet
+
+
+def hourly(
+    day: date,
+    temp: float,
+    feels: float | None = None,
+    chance: int = 0,
+    precip: float = 0.0,
+    code: int = 3,
+    snow: float = 0.0,
+    uv: float = 1.0,
+) -> dict:
+    """A one-day Open-Meteo hourly response with the same values every hour."""
+    feels = temp if feels is None else feels
+    times = [f"{day.isoformat()}T{h:02d}:00" for h in range(24)]
+    return {
+        "timezone": "America/New_York",
+        "hourly": {
+            "time": times,
+            "temperature_2m": [temp] * 24,
+            "apparent_temperature": [feels] * 24,
+            "precipitation_probability": [chance] * 24,
+            "precipitation": [precip] * 24,
+            "snowfall": [snow] * 24,
+            "weather_code": [code] * 24,
+            "wind_speed_10m": [8.0] * 24,
+            "uv_index": [uv] * 24,
+        },
+    }
+
+
+class FakeChain:
+    """Stands in for llm.Chain: returns scripted answers in order and records prompts."""
+
+    def __init__(self, *answers, name: str = "fake"):
+        self.answers = list(answers)
+        self.prompts: list[str] = []
+        self.images: list = []
+        self.last_backend = name
+
+    def ask_json(self, prompt: str, images=None):
+        self.prompts.append(prompt)
+        self.images.append(images)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer

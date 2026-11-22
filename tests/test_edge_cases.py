@@ -1,0 +1,308 @@
+"""Regression tests for edge cases found in review."""
+
+import os
+import subprocess
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from outfit_agent import cli, config, events, http, llm, schedule, weather
+from outfit_agent.db import Closet, Outfit
+from outfit_agent.events import Event
+from outfit_agent.intake import merge_update, propose, save_photos
+from outfit_agent.items import ItemError
+from outfit_agent.pack import Trip, plan_trip
+from outfit_agent.recommend import Context, check_answer, day_needs, rules_outfit, suggest
+from outfit_agent.weather import summarize_day
+from tests.conftest import FakeChain, hourly
+
+TUE = date(2026, 11, 24)
+EASTERN = ZoneInfo("America/New_York")
+
+
+def ctx_for(day, temp, chance=0, precip=0.0, events=(), occasion=""):
+    w = summarize_day(hourly(day, temp, temp, chance, precip, code=95 if precip else 3), day)
+    return Context(day=day, weather=w, events=list(events), occasion=occasion)
+
+
+# ---- recommendations ---------------------------------------------------------------------
+
+
+def test_dress_when_every_bottom_is_in_the_wash(stocked):
+    dress = stocked.add({"name": "Navy knit dress", "category": "dress", "warmth": 2})
+    stocked.set_status(["BTM-001", "BTM-002", "BTM-003"], "laundry")
+    items = stocked.items()
+    sug = rules_outfit(ctx_for(TUE, 66), items, [])
+    assert dress.id in sug.items and not any(i.startswith("TOP") for i in sug.items)
+    allowed = {it.id: it for it in items}
+    with pytest.raises(Exception, match="or a dress"):
+        check_answer({"items": ["TOP-003", "SHO-001"]}, allowed, complete=True)
+
+
+def test_no_winter_coat_on_a_hot_rainy_day(stocked):
+    stocked.set_status(["OUT-001"], "retired")  # only the puffer is left
+    sug = rules_outfit(ctx_for(date(2026, 7, 14), 85, chance=60, precip=0.2), stocked.items(), [])
+    assert "OUT-002" not in sug.items and any("umbrella" in t for t in sug.tips)
+    stocked.set_status(["OUT-001"], "available")  # a rain shell is fine
+    sug = rules_outfit(ctx_for(date(2026, 7, 14), 85, chance=60, precip=0.2), stocked.items(), [])
+    assert "OUT-001" in sug.items
+
+
+@pytest.mark.parametrize(
+    ("title", "location", "big"),
+    [
+        ("Informal game night", "", False),
+        ("Lunch with Sam", "Food Court", False),
+        ("Pickup basketball", "Rec Center Court 2", False),
+        ("Career fair", "Campus Center", True),
+        ("Final presentation", "", True),
+    ],
+)
+def test_formal_words_match_whole_words(title, location, big):
+    event = Event(title, datetime(2026, 11, 28, 12), datetime(2026, 11, 28, 13), location)
+    assert (day_needs(ctx_for(date(2026, 11, 28), 60, events=[event])).day_kind == "big day") is big
+
+
+def test_with_mode_rejects_an_answer_that_drops_the_bottom(stocked):
+    have = [stocked.get(i) for i in ("TOP-002", "BTM-001", "SHO-001")]
+    chain = FakeChain(
+        {"items": ["TOP-002", "SHO-001"]}, {"items": ["TOP-002", "BTM-001", "SHO-001"]}
+    )
+    sug = suggest(ctx_for(TUE, 70), have, [], chain, restricted=True)
+    assert sug.items == ["TOP-002", "BTM-001", "SHO-001"] and "rejected" in sug.warnings[0]
+
+
+def test_with_mode_says_when_nothing_is_needed(stocked):
+    sug = rules_outfit(ctx_for(TUE, 70), [stocked.get("LYR-002")], [])
+    assert sug.items == [] and "None of these items" in sug.tips[-1]
+
+
+def test_offline_trip_packs_gym_clothes(stocked):
+    gym = Event("Gym", datetime(2026, 12, 19, 17), datetime(2026, 12, 19, 18), "Rec Center")
+    trip = Trip("Burlington, VT", date(2026, 12, 18), date(2026, 12, 20), events=[gym])
+    plan = plan_trip(trip, stocked.items(), [], None)
+    assert {"TOP-004", "BTM-003"} <= set(plan.pack)
+    assert any("workout" in t for t in plan.tips)
+
+
+# ---- calendars and weather ---------------------------------------------------------------
+
+LATE = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:late@test
+SUMMARY:Evening review session
+DTSTART:20261125T003000Z
+DTEND:20261125T013000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:bad@test
+SUMMARY:Broken series
+DTSTART:20261101T100000Z
+DTEND:20261101T110000Z
+RRULE:FREQ=WEEKLY;BYDAY=XX
+END:VEVENT
+BEGIN:VEVENT
+UID:party@test
+SUMMARY:Party
+DTSTART;TZID=America/New_York:20261123T220000
+DTEND;TZID=America/New_York:20261124T010000
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+def test_events_use_the_users_timezone_and_skip_broken_series():
+    tue = events.parse_events("\ufeff" + LATE, TUE, date(2026, 11, 25), tz=EASTERN)
+    assert [e.title for e in tue] == ["Evening review session"]  # 7:30pm Eastern on Tuesday
+    assert tue[0].start.hour == 19
+    wed = events.parse_events(LATE, date(2026, 11, 25), date(2026, 11, 26), tz=EASTERN)
+    assert wed == []
+    # Monday night's party running past midnight isn't a Tuesday event.
+
+
+def test_missing_values_are_unknown_not_zero():
+    raw = hourly(TUE, 40)
+    raw["hourly"]["temperature_2m"] = [None] * 24
+    with pytest.raises(weather.WeatherError):
+        summarize_day(raw, TUE)
+    assert weather.at_time(raw, datetime(2026, 11, 24, 9)) == ""
+
+    def get(url, params=None):
+        return {
+            "daily": {
+                "time": ["2026-11-25", "2026-11-26"],
+                "temperature_2m_max": [None, 45],
+                "temperature_2m_min": [None, 30],
+                "weather_code": [None, 3],
+            }
+        }
+
+    days = weather.trip_weather(
+        weather.Place("X", 0, 0), date(2026, 11, 25), date(2026, 11, 26), TUE, get=get
+    )
+    assert [d.day for d in days] == ["2026-11-26"] and days[0].conditions == "overcast"
+
+
+# ---- LLM CLIs, HTTP, config --------------------------------------------------------------
+
+
+def test_extract_json_skips_brackets_in_prose_and_other_fences():
+    assert llm.extract_json('Rules [see above] apply. {"items": ["TOP-001"]}') == {
+        "items": ["TOP-001"]
+    }
+    text = '```python\nprint(1)\n```\nHere: ```json\n{"a": 1}\n```'
+    assert llm.extract_json(text) == {"a": 1}
+    with pytest.raises(llm.LLMError):
+        llm.extract_json("no json here [at all")
+
+
+def test_timeout_kills_the_cli():
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        llm.run_command([sys.executable, "-c", "import time; time.sleep(60)"], None, 1, ".")
+    assert time.monotonic() - began < 15
+
+
+def test_claude_gets_absolute_image_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(llm.shutil, "which", lambda name: name)
+    cmd, prompt = llm.Backend("claude").command("hi", [Path("image1.jpg")], tmp_path)
+    assert str(tmp_path / "image1.jpg") in prompt and str(tmp_path) in cmd
+
+
+def test_http_errors_never_show_secrets():
+    assert (
+        http._host("https://me:hunter2@cal.example.com/private-abc/basic.ics") == "cal.example.com"
+    )
+    with pytest.raises(http.FetchError) as e:
+        http.request("https://cal.example.com:notaport/private-abc", retries=1)
+    assert "private-abc" not in str(e.value) and "notaport" not in str(e.value)
+
+
+def test_env_with_bom_and_bad_timezone(tmp_path):
+    (tmp_path / ".env").write_text("\ufeffOUTFIT_ZIP=10001\n", encoding="utf-8")
+    config.load_env(tmp_path / ".env")  # the clean_env fixture undoes this afterwards
+    assert os.environ["OUTFIT_ZIP"] == "10001"
+    with pytest.raises(config.ConfigError, match="OUTFIT_TZ"):
+        config.load_config(tmp_path, {"OUTFIT_TZ": "Mars/Olympus"})
+    cfg = config.load_config(
+        tmp_path,
+        {"OUTFIT_TZ": "America/New_York", "OUTFIT_CALENDARS": '"C:/My Cals/a.ics", <https://x/y>'},
+    )
+    assert cfg.tz == EASTERN and cfg.calendars == ["C:/My Cals/a.ics", "https://x/y"]
+
+
+# ---- closet data -------------------------------------------------------------------------
+
+
+def test_photo_edits_and_merges_keep_data(stocked, tmp_path):
+    with pytest.raises(ItemError, match="photos"):
+        stocked.update("OUT-001", {"photos": "x.jpg"})
+    update = merge_update(stocked.get("OUT-001"), {"waterproof": False, "brand": "REI"})
+    assert update == {"brand": "REI"}  # a tag photo doesn't make the shell not waterproof
+    img = tmp_path / "a.jpg"
+    img.write_bytes(b"x")
+    photos = tmp_path / "photos"
+    assert save_photos([img], "TOP-001", photos) == ["TOP-001-1.jpg"]
+    assert save_photos([img], "TOP-001", photos) == ["TOP-001-2.jpg"]  # never overwrites
+
+
+def test_unsure_as_a_string(stocked):
+    chain = FakeChain({"name": "Red scarf", "category": "accessory", "unsure": "size"})
+    assert propose([], "red scarf", [], chain).unsure == ["size"]
+
+
+# ---- CLI ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text(
+        f"OUTFIT_ZIP=05401\nOUTFIT_CALENDARS={tmp_path / 'missing.ics'}\n"
+        "OUTFIT_NTFY_TOPIC=test-topic-123\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        weather, "geocode", lambda q, c="US": weather.Place("Burlington, VT", 44, -73)
+    )
+    monkeypatch.setattr(weather, "fetch_day", lambda place, day: hourly(day, 70))
+    closet = Closet(tmp_path / "data" / "closet.db")
+    closet.add({"name": "Grey tee", "category": "top"})
+    closet.add({"name": "Dark jeans", "category": "bottom"})
+    closet.add({"name": "Grey hoodie", "category": "layer"})
+    closet.close()
+    return tmp_path
+
+
+def test_scheduled_run_still_pushes_a_pick_made_last_night(home, monkeypatch, capsys):
+    sent = []
+    monkeypatch.setattr(cli.notify, "send", lambda *a: sent.append(a))
+    assert cli.main(["--home", str(home), "today", "--date", "2026-11-24", "--no-llm"]) == 0
+    assert sent == []
+    assert (
+        cli.main(["--home", str(home), "today", "--date", "2026-11-24", "--notify", "--no-llm"])
+        == 0
+    )
+    assert len(sent) == 1 and "Grey tee" in sent[0][3]
+
+
+def test_check_fails_on_a_missing_calendar(home, capsys, monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda n: None)
+    monkeypatch.setattr(cli, "_find_agy", lambda: None)
+    assert cli.main(["--home", str(home), "check"]) == 1
+    out = capsys.readouterr().out
+    assert "Calendar 1: FAILED" in out and "missing.ics" not in out
+
+
+def test_with_wear_refuses_an_empty_outfit(home, capsys):
+    cli.main(["--home", str(home), "today", "--date", "2026-11-24", "--no-llm"])
+    code = cli.main(
+        [
+            "--home",
+            str(home),
+            "with",
+            "hoodie",
+            "--date",
+            "2026-11-24",
+            "--no-llm",
+            "--no-calendar",
+            "--wear",
+        ]
+    )
+    assert code == 1 and "nothing was saved" in capsys.readouterr().err
+    closet = Closet(home / "data" / "closet.db")
+    assert closet.outfit_for("2026-11-24").items  # the day's real pick is still there
+    closet.close()
+
+
+def test_add_rejects_a_typo_before_asking_the_model(home, capsys, monkeypatch):
+    chain = FakeChain()
+    monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+    code = cli.main(["--home", str(home), "add", "--text", "red scarf", "--set", "note=itchy"])
+    assert code == 1 and "unknown field" in capsys.readouterr().err and chain.prompts == []
+
+
+def test_schedule_doesnt_create_a_database(tmp_path, capsys):
+    assert cli.main(["--home", str(tmp_path), "schedule"]) == 0
+    out = capsys.readouterr().out
+    assert "--home" in out and str(tmp_path) in out
+    assert not (tmp_path / "data").exists()
+
+
+def test_schedule_snippets_escape_paths():
+    odd = Path("/Users/o'neil/R&D 100%/outfit-agent")
+    win = schedule.instructions(odd, platform="win32", home=odd)
+    assert "o''neil" in win and "-AllowStartIfOnBatteries" in win
+    mac = schedule.instructions(odd, platform="darwin", path_env="/opt/homebrew/bin:/usr/bin")
+    assert "R&amp;D" in mac and "/opt/homebrew/bin" in mac
+    cron = schedule.instructions(odd, platform="linux", path_env="/usr/local/bin:/usr/bin")
+    assert "PATH=/usr/local/bin:/usr/bin" in cron and "100\\%" in cron
+
+
+def test_history_planned_outfit_counts(closet):
+    closet.save_outfit(Outfit(day="2026-11-23", items=["TOP-001"]))
+    assert closet.history(TUE)[0].items == ["TOP-001"]

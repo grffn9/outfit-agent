@@ -1,0 +1,133 @@
+"""Turn photos of a clothing item and/or its tags into a proposed closet entry."""
+
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .items import CATEGORIES, FORMALITY_HELP, WARMTH_HELP, Item, ItemError, clean_fields, describe
+from .llm import Chain, LLMError
+
+ANSWER_SHAPE = """{
+  "name": "Navy Patagonia fleece",
+  "category": "layer",
+  "kind": "fleece pullover",
+  "colors": ["navy"],
+  "pattern": "solid",
+  "material": "100% polyester",
+  "brand": "Patagonia",
+  "size": "M",
+  "warmth": 3,
+  "formality": 2,
+  "waterproof": false,
+  "care": "machine wash cold, tumble dry low",
+  "notes": "",
+  "tag_text": "every line you can read on the tags",
+  "unsure": ["size"],
+  "match_id": null,
+  "match_reason": ""
+}"""
+
+
+@dataclass
+class Proposal:
+    fields: dict
+    tag_text: str = ""
+    unsure: list[str] = field(default_factory=list)
+    match_id: str | None = None
+    match_reason: str = ""
+    source: str = ""
+
+
+def intake_prompt(text: str, existing: list[Item], n_images: int) -> str:
+    seen = "\n".join(f"{it.id} | {it.name} | {describe(it)}" for it in existing) or "(none yet)"
+    photos = (
+        f"The {n_images} attached image(s) show a clothing item and/or its tags (brand, size, "
+        "material and care labels). Read every tag you can."
+        if n_images
+        else "There are no photos; work from the description."
+    )
+    return f"""You are cataloguing one clothing item for the user's digital closet.
+{photos}
+The user says: {text or "(nothing)"}
+
+Fill in what the item is. Rules:
+- category is one of: {", ".join(CATEGORIES)}. A "layer" goes over a top (sweater, hoodie,
+  cardigan, fleece); "outerwear" is a jacket or coat.
+- {WARMTH_HELP}; {FORMALITY_HELP}.
+- Take brand, size, material and care from the tags when visible; otherwise leave them "".
+  Never invent a brand or size. List fields you guessed in "unsure".
+- notes: only what the user said about fit or use (e.g. "runs a bit large"), else "".
+- name: short and recognisable, e.g. color + brand + kind.
+- If this is clearly one of the existing items below (same item, e.g. a photo of its tag),
+  set match_id to its ID and say why in match_reason; otherwise null.
+
+Existing items:
+{seen}
+
+Reply with ONLY a JSON object like:
+{ANSWER_SHAPE}"""
+
+
+def propose(images: list[Path], text: str, existing: list[Item], chain: Chain) -> Proposal:
+    if not images and not text.strip():
+        raise ItemError("give at least one photo or a --text description")
+    prompt = intake_prompt(text, existing, len(images))
+    errors = []
+    for _ in range(2):
+        answer = chain.ask_json(prompt, images)
+        if not isinstance(answer, dict):
+            errors.append("answer is not a JSON object")
+            continue
+        try:
+            fields = clean_fields(answer)
+        except ItemError as e:
+            errors.append(str(e))
+            prompt += f"\n\nYour previous answer was invalid ({e}). Answer again."
+            continue
+        match = answer.get("match_id")
+        known = {it.id for it in existing}
+        match_id = str(match).strip().upper() if match else None
+        unsure = answer.get("unsure")
+        unsure = [unsure] if isinstance(unsure, str) else unsure if isinstance(unsure, list) else []
+        return Proposal(
+            fields=fields,
+            tag_text=str(answer.get("tag_text") or "").strip(),
+            unsure=[str(u).strip() for u in unsure if str(u).strip()],
+            match_id=match_id if match_id in known else None,
+            match_reason=str(answer.get("match_reason") or "").strip(),
+            source=chain.last_backend,
+        )
+    raise LLMError("the model's item description didn't validate: " + "; ".join(errors))
+
+
+def merge_update(item: Item, fields: dict) -> dict:
+    """Fields to apply when new photos/tags describe an existing item: new non-empty values
+    win (tags are more reliable than an earlier guess), notes are appended."""
+    update = {}
+    for key, value in fields.items():
+        if key in ("category", "status"):
+            continue
+        if key == "notes":
+            if value and value.lower() not in item.notes.lower():
+                update["notes"] = f"{item.notes}; {value}" if item.notes else value
+            continue
+        if value in ("", [], None) or value is False:
+            continue  # a tag photo can't show the item isn't waterproof: keep what we know
+        update[key] = value
+    return update
+
+
+def save_photos(images: list[Path], item_id: str, photos_dir: Path, start: int = 1) -> list[str]:
+    """Copy photos into the closet's photo folder as <ID>-<n>.<ext>, numbered after any photos
+    already there so none is overwritten; returns the file names."""
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    taken = [p.stem.rsplit("-", 1)[-1] for p in photos_dir.glob(f"{item_id}-*")]
+    start = max([start] + [int(t) + 1 for t in taken if t.isdigit()])
+    names = []
+    for n, img in enumerate(images, start):
+        name = f"{item_id}-{n}{img.suffix.lower()}"
+        shutil.copyfile(img, photos_dir / name)
+        names.append(name)
+    return names
