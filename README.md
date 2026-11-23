@@ -35,6 +35,9 @@ For photo intake and smarter picks, have at least one of these logged in: `copil
 ([GitHub Copilot CLI](https://github.com/features/copilot/cli)), `agy` (Antigravity, for
 Gemini) or `claude` (Claude Code). No CLI? Use an API key instead.
 
+`agy` runs with no tools because prompts include calendar text other people can write. It can't
+see photos that way, so photo intake needs `copilot`, `claude` or an API key.
+
 ### API keys
 
 Add a key to `.env` and name the provider in `OUTFIT_LLM`. API and CLI backends mix in any
