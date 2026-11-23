@@ -11,15 +11,23 @@ from outfit_agent.db import Closet
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def _is_setting(key: str) -> bool:
+    return key.startswith("OUTFIT_") or key in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+    )
+
+
 @pytest.fixture(autouse=True)
 def clean_env():
     """Commands load .env into os.environ (and --home sets OUTFIT_HOME); start every test
-    without OUTFIT_* settings and put the originals back afterwards."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith("OUTFIT_")}
+    without OUTFIT_* settings or real API keys and put the originals back afterwards."""
+    saved = {k: v for k, v in os.environ.items() if _is_setting(k)}
     for key in saved:
         del os.environ[key]
     yield
-    for key in [k for k in os.environ if k.startswith("OUTFIT_")]:
+    for key in [k for k in os.environ if _is_setting(k)]:
         del os.environ[key]
     os.environ.update(saved)
 

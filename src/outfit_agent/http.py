@@ -31,6 +31,7 @@ def request(
     headers: dict | None = None,
     method: str | None = None,
     retries: int = 3,
+    timeout: int = TIMEOUT,
 ) -> bytes:
     hdrs = {"User-Agent": USER_AGENT}
     hdrs.update(headers or {})
@@ -38,7 +39,7 @@ def request(
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"

@@ -15,7 +15,7 @@ from .db import Outfit, last_worn
 from .events import Event
 from .items import Item, describe
 from .llm import Chain, LLMError
-from .weather import DayWeather
+from .weather import DayWeather, temp_text, unit_note
 
 FORMAL = re.compile(
     r"\b(interview|career fair|present(ation|ing)?|formal|wedding|banquet|gala|funeral|"
@@ -37,6 +37,34 @@ ACTIVE = re.compile(
 ATHLETIC = re.compile(r"athletic|gym|workout|running|sport|performance|jersey|track|legging", re.I)
 TOP_RECENCY = {1: 8.0, 2: 5.0, 3: 3.0, 4: 1.0}  # days since worn -> penalty, tops and dresses
 OTHER_RECENCY = {1: 1.5}
+MAX_STYLE = 200
+STYLE_BONUS = 2.5  # enough to choose between suitable pieces, not to beat weather or recency
+# What the offline rules know about common styles: formality to aim for, and item words.
+STYLE_WORDS: dict[str, tuple[int | None, str]] = {
+    "preppy": (3, "oxford polo chino loafer blazer cardigan button"),
+    "classic": (3, "oxford chino loafer blazer trench"),
+    "business casual": (3, "oxford chino blazer loafer button"),
+    "smart casual": (3, "oxford chino blazer loafer sweater"),
+    "semi-formal": (4, "blazer suit loafer"),
+    "dressy": (4, "blazer suit dress heel loafer"),
+    "formal": (5, "suit blazer tie heel"),
+    "casual": (2, "tee jeans sneaker henley"),
+    "streetwear": (2, "hoodie sneaker graphic cargo bomber oversized"),
+    "athleisure": (1, "athletic jogger legging hoodie running track"),
+    "sporty": (1, "athletic jogger legging running track jersey"),
+    "rugged": (2, "boot denim flannel canvas leather"),
+    "workwear": (2, "boot denim flannel canvas chore"),
+    "grunge": (2, "flannel leather boot black ripped"),
+    "edgy": (2, "leather boot black ripped"),
+    "boho": (2, "linen floral fringe flowy"),
+    "minimalist": (None, "black white grey gray navy beige solid plain"),
+    "minimal": (None, "black white grey gray navy beige solid plain"),
+}
+STYLE_FILLER = frozenset(
+    "style styles look vibe aesthetic outfit clothes wear wearing with and the for something "
+    "very more kind like all but".split()
+)
+NEGATED = re.compile(r"\b(no|not|non|without|avoid|never|except)\b|n't\b", re.I)
 
 
 @dataclass
@@ -48,6 +76,7 @@ class Context:
     event_weather: list[str] = field(default_factory=list)  # conditions at each event start
     occasion: str = ""  # extra context the user typed, e.g. "dinner with friends"
     profile: str = ""
+    style: str = ""  # the look the user is aiming for this run, e.g. "preppy"
 
 
 @dataclass
@@ -65,6 +94,52 @@ class SuggestionError(ValueError):
     pass
 
 
+# ---- intended style ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StyleHint:
+    words: frozenset[str] = frozenset()
+    formality: float | None = None
+
+
+def clean_style(text: str | None) -> str:
+    """The user's style on one line; blank means no style."""
+    style = " ".join((text or "").split())
+    if len(style) > MAX_STYLE:
+        raise SuggestionError(f"--style is limited to {MAX_STYLE} characters")
+    return style
+
+
+def _words(text: str) -> set[str]:
+    return {w.removesuffix("s") for w in re.findall(r"[a-z0-9]{3,}", text.lower())}
+
+
+def _item_words(item: Item) -> set[str]:
+    return _words(
+        " ".join([item.name, item.kind, *item.colors, item.pattern, item.material, item.brand])
+    )
+
+
+def style_hint(style: str) -> StyleHint:
+    """What the offline rules can read from a style. They can't follow "not preppy", so a
+    negated style gives no hint rather than the opposite of what was asked."""
+    text = style.lower()
+    if not text or NEGATED.search(text):
+        return StyleHint()
+    words: set[str] = set()
+    levels: list[int] = []
+    for phrase in sorted(STYLE_WORDS, key=len, reverse=True):  # "smart casual" before "casual"
+        text, hits = re.subn(rf"\b{re.escape(phrase)}\b", " ", text)
+        if hits:
+            level, related = STYLE_WORDS[phrase]
+            words |= _words(f"{phrase} {related}")
+            if level is not None:
+                levels.append(level)
+    words |= _words(text) - {w.removesuffix("s") for w in STYLE_FILLER}
+    return StyleHint(frozenset(words), sum(levels) / len(levels) if levels else None)
+
+
 # ---- the day -----------------------------------------------------------------------------
 
 
@@ -77,6 +152,7 @@ class Needs:
     formality: float
     day_kind: str
     active: list[Event]
+    style_words: frozenset[str] = frozenset()
 
 
 def day_needs(ctx: Context) -> Needs:
@@ -93,6 +169,9 @@ def day_needs(ctx: Context) -> Needs:
         elif CLASS.search(text):
             formality = max(formality, 2.0)
             kind = kind if kind in ("big day", "work day") else "class day"
+    hint = style_hint(ctx.style)
+    if hint.formality is not None:  # a style can't dress the user down for work or an interview
+        formality = max(hint.formality, formality if kind in ("big day", "work day") else 1)
     return Needs(
         feels_low=w.feels_low if w else 60.0,
         feels_high=w.feels_high if w else 70.0,
@@ -101,6 +180,7 @@ def day_needs(ctx: Context) -> Needs:
         formality=formality,
         day_kind=kind,
         active=[e for e in ctx.events if ACTIVE.search(e.title)],
+        style_words=hint.words,
     )
 
 
@@ -138,6 +218,7 @@ def context_lines(ctx: Context) -> str:
     if ctx.place:
         lines.append(f"Location: {ctx.place}")
     if ctx.weather:
+        lines.append(unit_note(ctx.weather.units))
         lines.append(f"Weather while out: {ctx.weather.line()}")
         if ctx.weather.hours:
             lines.append(f"By hour: {ctx.weather.hours}")
@@ -154,12 +235,19 @@ def context_lines(ctx: Context) -> str:
         lines.append(f"The user adds: {ctx.occasion}")
     if ctx.profile:
         lines.append(f"About the user: {ctx.profile}")
+    if ctx.style:
+        lines.append(f"Intended style: {ctx.style}")
     return "\n".join(lines)
 
 
 ANSWER_SHAPE = (
     '{"items": ["TOP-001", "BTM-002", "SHO-001"], "bring": [], "summary": "one short line", '
     '"why": "two or three sentences", "tips": ["Take an umbrella"]}'
+)
+STYLE_RULE = (
+    "- Aim for the intended style: choose the pieces whose cut, color and formality best "
+    "express it.\n  Weather, formal events and item notes still come first. If the closet "
+    "can't reach the style,\n  get as close as you can and say what's missing in tips."
 )
 
 
@@ -171,6 +259,7 @@ def outfit_prompt(ctx: Context, items: list[Item], history: list[Outfit], restri
         if restricted
         else "Pick from the user's closet below (items currently available)."
     )
+    style_rule = f"\n{STYLE_RULE}" if ctx.style else ""
     return f"""You are a practical personal stylist choosing what the user wears today.
 {scope}
 
@@ -193,7 +282,7 @@ Rules:
   last 2 weeks, unless nothing else fits. Bottoms, shoes and outerwear may repeat.
 - Respect each item's notes (fit, care, "not for rain").
 - If an event needs a change of clothes (gym, formal dinner), put those IDs in "bring"
-  and say when in tips.
+  and say when in tips.{style_rule}
 
 Reply with ONLY a JSON object: {ANSWER_SHAPE}"""
 
@@ -329,6 +418,8 @@ def _score(
         score += 3  # on a trip, re-wear bottoms, shoes and outer layers
     if ATHLETIC.search(f"{item.kind} {item.name}") and n.formality >= 2:
         score -= 1.5
+    if n.style_words & _item_words(item):
+        score += STYLE_BONUS
     return score
 
 
@@ -409,14 +500,28 @@ def rules_outfit(
                 bring.append(pick)
         first = n.active[0]
         tips.append(f"{first.title} at {first.when()}: bring workout clothes.")
+    why = (
+        "Picked by the offline rules: pieces that fit today's temperature and plans and "
+        "weren't worn in the last few days."
+    )
+    warnings = []
+    if ctx.style:
+        hint = style_hint(ctx.style)
+        if hint.formality is not None or any(hint.words & _item_words(it) for it in items):
+            why += f" Leaned toward '{ctx.style}' where the closet allowed."
+        else:
+            warnings.append(
+                f"the offline rules can't match the style '{ctx.style}' to your closet; "
+                "picked without it"
+            )
     return Suggestion(
         items=[it.id for it in chosen],
         bring=[it.id for it in bring],
         summary=_summary(n),
-        why="Picked by the offline rules: pieces that fit today's temperature and plans and "
-        "weren't worn in the last few days.",
+        why=why,
         tips=tips,
         source="rules",
+        warnings=warnings,
     )
 
 
@@ -442,7 +547,8 @@ def _tips(n: Needs, chosen: list[Item], ctx: Context) -> list[str]:
     if w and w.uv_max is not None and w.uv_max >= 6:
         tips.append(f"UV {w.uv_max:.0f}: sunscreen and sunglasses.")
     if n.feels_low < 35 and not outer:
-        tips.append(f"Feels like {n.feels_low:.0f}°F and no outerwear was available: bundle up.")
+        feels = temp_text(n.feels_low, w.units if w else "us")
+        tips.append(f"Feels like {feels} and no outerwear was available: bundle up.")
     return tips
 
 

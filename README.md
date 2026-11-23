@@ -18,8 +18,9 @@ Each item gets a short ID like `TOP-003` or `SHO-001`, plus notes such as "runs 
 that every pick takes into account.
 
 It's a small Python CLI with a local SQLite database. LLM calls go through CLIs you're already
-logged in to (GitHub Copilot first, then Gemini through Antigravity `agy`, Claude last). If none
-answers, offline rules still pick a sensible outfit, so the morning run never comes back empty.
+logged in to (GitHub Copilot first, then Gemini through Antigravity `agy`, Claude last) or
+directly to a model API with your own key. If none answers, offline rules still pick a sensible
+outfit, so the morning run never comes back empty.
 
 ## Install
 
@@ -29,12 +30,36 @@ Needs [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 git clone <this repo> outfit-agent && cd outfit-agent
 uv sync
 cp .env.example .env    # then fill in OUTFIT_ZIP and OUTFIT_CALENDARS
-uv run outfit check     # tests the ZIP, each calendar feed and which LLM CLIs are installed
+uv run outfit check     # tests the ZIP, each calendar feed and which LLM backends are ready
 ```
 
 For photo intake and smarter picks, have at least one of these logged in: `copilot`
 ([GitHub Copilot CLI](https://github.com/features/copilot/cli)), `agy` (Antigravity, for
-Gemini) or `claude` (Claude Code).
+Gemini) or `claude` (Claude Code). No CLI? Use an API key instead.
+
+### API keys
+
+Add a key to `.env` and name the provider in `OUTFIT_LLM`. API and CLI backends mix in any
+order, and a missing key or failed call moves on to the next one:
+
+```bash
+OUTFIT_LLM=anthropic,copilot,google:gemini-3.6-flash
+ANTHROPIC_API_KEY=your-key
+GEMINI_API_KEY=your-key
+```
+
+| `OUTFIT_LLM` name | Key in `.env` | Get a key | Default model |
+| --- | --- | --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` | [Claude Console](https://platform.claude.com/settings/keys) | `claude-opus-5-5` |
+| `openai` | `OPENAI_API_KEY` | [OpenAI API keys](https://platform.openai.com/api-keys) | `gpt-6.2-sol` |
+| `google` | `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey) | `gemini-3.8-flash` |
+
+Use `name:model` to pick another model, such as `anthropic:claude-haiku-5-5`. Each call is billed
+to your provider account. `outfit check` shows `key set` or `key missing` without making a call.
+
+Photos go to the provider as base64. Anthropic takes up to 10 MB per encoded image, Gemini up to
+20 MB per request and no GIFs; a photo over the limit skips that backend. Keys in `.env` are not
+passed to the CLIs, so `claude` keeps using your login. A key exported in your shell still is.
 
 ### Calendars
 
@@ -126,6 +151,24 @@ Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any 
 `--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
 exporting as JPEG first.
 
+#### From your phone
+
+Set `OUTFIT_SERVE_TOKEN` in `.env` (`.env.example` has a command that makes one), then:
+
+```bash
+uv run outfit serve
+```
+
+Open the printed address on a phone on the same network and sign in with the token. Send photos
+of the item or its tags and/or a description, wait for the model (usually 30-40 seconds, with a
+progress page), then add it, fix any field first, update the existing item it matched, or cancel.
+If no model answers, you can type the item in and keep the photos.
+
+The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
+and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
+use it on a network you trust. The first run on Windows may ask to allow it through the firewall.
+HEIC photos are rejected with directions for switching to JPEG.
+
 Manage the closet:
 
 ```bash
@@ -188,7 +231,10 @@ saved to `data/shopping/`.
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
-- `--zip 10001` to use another place's weather for one run
+- `--zip 10001` to use another postal code's or place's weather for one run
+- `--style "dark academia"` on `today`, `with` and `pack` to aim for a look. Weather, formal
+  events and item notes still come first. On `today` it picks again, unless the day is already
+  logged as worn (add `--new` to replace it). For a style you always want, use `OUTFIT_PROFILE`.
 - `--no-llm` to use only the offline rules
 
 ## How it decides
@@ -203,16 +249,39 @@ The offline rules match warmth to the feels-like temperature (erring warm when i
 formality to the day (interview > work > class > free day), prefer waterproof outerwear and
 shoes in rain or snow, add a layer below 62°F and outerwear below 50°F or in rain, skip any top
 worn in the last 3 days and any top-and-bottom pair from the last 2 weeks, and pack gym clothes
-when the calendar has a workout.
+when the calendar has a workout. For `--style` they know common styles (preppy, streetwear,
+minimalist...) and match your words against item names, colors and materials; if nothing
+matches, they say so and pick without it.
 
 ## Configuration
 
-All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
+All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
-`OUTFIT_PROFILE` (a line about your style), `OUTFIT_DAY` (hours you're out, default `7-22`),
-`OUTFIT_TZ` (set it on a server that runs in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER` and
-`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
-`OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
+style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
+in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs in to
+`outfit serve`) and `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other
+than this folder, set `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule`
+includes it in the job.
+
+### Outside the US
+
+```env
+OUTFIT_ZIP=10115
+OUTFIT_COUNTRY=DE
+OUTFIT_UNITS=metric
+```
+
+`OUTFIT_UNITS=metric` shows °C, km/h, mm and cm in `today`, `with`, `pack`, `check` and phone
+notifications, and tells the model which units it's reading. The offline rules work in one
+internal unit, so the same real temperature gets the same pick either way.
+
+`OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). Postal codes go to
+[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search.
+For the UK, Canada and the Netherlands only the first part of the code is looked up, so
+`SW1A 1AA` gives the weather for the `SW1A` area. Some codes aren't in either source (Irish
+Eircodes, for example): use a town name such as `Dublin, Ireland` instead, which works from any
+country.
 
 ## Develop
 
@@ -222,4 +291,4 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
-use); US ZIP lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
+use); postal code lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.

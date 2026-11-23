@@ -11,15 +11,15 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import events, notify, render, schedule, weather
+from . import events, notify, render, schedule, serve, weather
 from .config import PACKAGE_ROOT, Config, ConfigError, load_config
 from .db import Closet, Outfit
 from .http import FetchError
-from .intake import merge_update, propose, save_photos
+from .intake import add_item, propose, update_item
 from .items import CATEGORIES, STATUSES, Item, ItemError, clean_fields, describe, parse_assignments
-from .llm import Chain, LLMError, _find_agy, check_images
+from .llm import ApiBackend, Chain, LLMError, _find_agy, check_images
 from .pack import Trip, plan_trip
-from .recommend import Context, Suggestion, SuggestionError, suggest
+from .recommend import Context, Suggestion, SuggestionError, clean_style, suggest
 from .shop import (
     MODES,
     STORES,
@@ -62,7 +62,7 @@ def parse_day(text: str | None, current: date | None = None) -> date:
 
 
 def make_chain(cfg: Config, no_llm: bool) -> Chain | None:
-    return None if no_llm else Chain.parse(cfg.llm)
+    return None if no_llm else Chain.parse(cfg.llm, cfg.api_keys)
 
 
 def resolve_place(cfg: Config, closet: Closet, query: str | None) -> weather.Place:
@@ -85,20 +85,21 @@ def build_context(
     zip_code: str | None,
     occasion: str = "",
     use_calendar: bool = True,
+    style: str = "",
 ) -> Context:
     """Weather and calendar for the day. Either failing only produces a warning."""
     todays = []
     if use_calendar and cfg.calendars:
         todays = events.day_events(cfg.calendars, day, cache=closet, warn=warn, tz=cfg.tz)
-    ctx = Context(day=day, events=todays, occasion=occasion, profile=cfg.profile)
+    ctx = Context(day=day, events=todays, occasion=occasion, profile=cfg.profile, style=style)
     try:
         place = resolve_place(cfg, closet, zip_code)
         ctx.place = place.name
         raw = weather.fetch_day(place, day)
         start, end = events.active_hours(todays, cfg.day_hours)
-        ctx.weather = weather.summarize_day(raw, day, start, end)
+        ctx.weather = weather.summarize_day(raw, day, start, end, cfg.units)
         ctx.event_weather = [
-            "" if e.all_day else weather.at_time(raw, e.start)  # type: ignore[arg-type]
+            "" if e.all_day else weather.at_time(raw, e.start, cfg.units)  # type: ignore[arg-type]
             for e in todays
         ]
     except (weather.WeatherError, FetchError) as e:
@@ -131,8 +132,11 @@ def _push(cfg: Config, closet: Closet, sug: Suggestion, day: date, wx) -> None:
 
 def cmd_today(args, cfg: Config, closet: Closet) -> None:
     day = parse_day(args.date, today(cfg))
+    style = clean_style(args.style)
     existing = closet.outfit_for(day)
-    if existing and not args.new:
+    if existing and style and not args.new and existing.status == "worn":
+        raise CLIError(f"{day}'s outfit is already logged as worn; add --new to replace it")
+    if existing and not args.new and not style:  # a new style is a request to pick again
         sug = Suggestion(
             existing.items,
             existing.bring,
@@ -149,7 +153,7 @@ def cmd_today(args, cfg: Config, closet: Closet) -> None:
     items = closet.items()
     if not items:
         raise CLIError("your closet is empty: add items with `outfit add photo.jpg`")
-    ctx = build_context(cfg, closet, day, args.zip)
+    ctx = build_context(cfg, closet, day, args.zip, style=style)
     history = closet.history(day)
     sug = suggest(ctx, items, history, make_chain(cfg, args.no_llm))
     _show_warnings(sug)
@@ -176,9 +180,16 @@ def cmd_today(args, cfg: Config, closet: Closet) -> None:
 
 def cmd_with(args, cfg: Config, closet: Closet) -> None:
     day = parse_day(args.date, today(cfg))
+    style = clean_style(args.style)
     chosen = [closet.resolve(ref) for ref in args.items]
     ctx = build_context(
-        cfg, closet, day, args.zip, occasion=args.occasion or "", use_calendar=not args.no_calendar
+        cfg,
+        closet,
+        day,
+        args.zip,
+        occasion=args.occasion or "",
+        use_calendar=not args.no_calendar,
+        style=style,
     )
     sug = suggest(ctx, chosen, closet.history(day), make_chain(cfg, args.no_llm), restricted=True)
     _show_warnings(sug)
@@ -310,20 +321,28 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
             match = None
             continue
         if choice in ("u", "update") and match:
-            update = merge_update(match, fields)
-            photos = save_photos(images, match.id, cfg.photos, start=len(match.photos) + 1)
-            update["photos"] = match.photos + photos
-            item = closet.update(match.id, update)
+            item = update_item(closet, match, fields, images, cfg.photos)
             print(f"Updated {item.label()}.")
             return
         if choice in ("a", "add", "y", "yes") and not match:
-            item = closet.add(fields)
-            if images:
-                closet.update(item.id, {"photos": save_photos(images, item.id, cfg.photos)})
+            item = add_item(closet, fields, images, cfg.photos)
             print(f"Added {item.label()}.")
             return
         print("Nothing saved.")
         return
+
+
+def cmd_serve(args, cfg: Config, closet: Closet) -> None:
+    app = serve.App(
+        cfg.serve_token,
+        lambda: Closet(cfg.db_path),
+        lambda: Chain.parse(cfg.llm, cfg.api_keys),
+        cfg.photos,
+    )
+    try:
+        serve.run(app, args.host or serve.lan_address(), args.port)
+    finally:
+        app.close()
 
 
 def cmd_items(args, cfg: Config, closet: Closet) -> None:
@@ -371,6 +390,7 @@ def cmd_status(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_pack(args, cfg: Config, closet: Closet) -> None:
+    style = clean_style(args.style)
     now = today(cfg)
     start, end = parse_day(args.start, now), parse_day(args.end, now)
     if end < start:
@@ -379,7 +399,7 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
         raise CLIError("trips are limited to 31 days")
     place = resolve_place(cfg, closet, args.destination)
     try:
-        forecast = weather.trip_weather(place, start, end, now)
+        forecast = weather.trip_weather(place, start, end, now, units=cfg.units)
     except (weather.WeatherError, FetchError) as e:
         warn(f"{e}; planning without weather")
         forecast = []
@@ -397,6 +417,7 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
         weather=forecast,
         events=trip_events,
         profile=cfg.profile,
+        style=style,
     )
     items = closet.items(("available", "laundry"))
     plan = plan_trip(trip, items, closet.history(start), make_chain(cfg, args.no_llm))
@@ -531,7 +552,7 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
     try:
         place = resolve_place(cfg, closet, None)
         print(f"Location: {cfg.zip} -> {place.name} ({place.lat:.3f}, {place.lon:.3f})")
-        w = weather.summarize_day(weather.fetch_day(place, now), now)
+        w = weather.summarize_day(weather.fetch_day(place, now), now, units=cfg.units)
         print(f"Weather today: {w.line()}")
     except (CLIError, weather.WeatherError, FetchError) as e:
         ok = False
@@ -554,9 +575,12 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
         "claude": lambda: shutil.which("claude"),
     }
     try:
-        chain = Chain.parse(cfg.llm)
+        chain = Chain.parse(cfg.llm, cfg.api_keys)
         for b in chain.backends:
-            print(f"LLM {b.name}: {'found' if finders[b.name]() else 'NOT FOUND'}")
+            if isinstance(b, ApiBackend):  # no test call: it would cost money
+                print(f"LLM {b.name}: {'key set' if b.key else 'key missing'}")
+            else:
+                print(f"LLM {b.name}: {'found' if finders[b.name]() else 'NOT FOUND'}")
     except LLMError as e:
         ok = False
         print(f"LLM: {e}")
@@ -584,11 +608,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    def style_opt(sp):
+        sp.add_argument("--style", help="the look you're going for, e.g. 'preppy' or 'all black'")
+
     def day_opts(sp, zip_opt: bool = True):
         sp.add_argument("--date", help="YYYY-MM-DD, today or tomorrow (default: today)")
         if zip_opt:
-            sp.add_argument("--zip", help="ZIP or place for weather (default: OUTFIT_ZIP)")
+            sp.add_argument("--zip", help="postal code or place for weather (default: OUTFIT_ZIP)")
         sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
+        style_opt(sp)
 
     sp = sub.add_parser("today", help="pick today's outfit (the daily run)")
     day_opts(sp)
@@ -605,13 +633,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_with)
 
     sp = sub.add_parser("pack", help="what to bring on a trip")
-    sp.add_argument("destination", help="ZIP code or place, e.g. 'Burlington, VT'")
+    sp.add_argument("destination", help="postal code or place, e.g. 'Burlington, VT'")
     sp.add_argument("--from", dest="start", required=True, help="first day, YYYY-MM-DD")
     sp.add_argument("--to", dest="end", required=True, help="last day, YYYY-MM-DD")
     sp.add_argument("--plans", help="e.g. 'wedding Saturday, hiking Sunday'")
     sp.add_argument("--carry-on", action="store_true", help="pack light")
     sp.add_argument("--no-calendar", action="store_true", help="ignore the calendar")
     sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
+    style_opt(sp)
     sp.set_defaults(func=cmd_pack)
 
     sp = sub.add_parser("shop", help="spend a budget well, in stores or online")
@@ -634,6 +663,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--yes", action="store_true", help="accept the proposal without asking")
     sp.add_argument("--no-llm", action="store_true", help="add from --set fields only")
     sp.set_defaults(func=cmd_add)
+
+    sp = sub.add_parser("serve", help="a phone page for adding clothes, on your local network")
+    sp.add_argument("--host", help="private address to listen on (default: this computer's)")
+    sp.add_argument("--port", type=int, default=8787, help="port (default 8787)")
+    sp.set_defaults(func=cmd_serve)
 
     sp = sub.add_parser("items", help="list the closet")
     sp.add_argument("--category", choices=list(CATEGORIES))
@@ -679,7 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=14)
     sp.set_defaults(func=cmd_history)
 
-    sp = sub.add_parser("check", help="test the ZIP, calendars and LLM CLIs")
+    sp = sub.add_parser("check", help="test the ZIP, calendars and LLM backends")
     sp.set_defaults(func=cmd_check)
 
     sp = sub.add_parser("schedule", help="print the command that runs `today` every morning")
@@ -713,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
         weather.WeatherError,
         events.CalendarError,
         FetchError,
+        serve.ServeError,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
