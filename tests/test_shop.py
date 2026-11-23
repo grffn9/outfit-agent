@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from outfit_agent import links, llm, shop
+from tests.conftest import FakeChain
 
 
 @pytest.mark.parametrize(
@@ -276,3 +277,123 @@ def test_offline_in_person_plan_stays_in_the_named_stores():
 def test_offline_plan_says_what_a_tiny_budget_cannot_cover():
     plan = shop.rules_plan(request(budget=5_00, wants="winter coat"))
     assert plan.picks == [] and any("winter coat" in t for t in plan.tips)
+
+
+# ---- model plans -------------------------------------------------------------------------
+
+
+PRODUCT = "https://www.uniqlo.com/us/en/products/E1"
+
+
+def pick(**changes):
+    return {
+        "name": "Uniqlo selvedge jeans",
+        "category": "jeans",
+        "store": "uniqlo",
+        "price": 49.9,
+        "why": "goes with your white oxford",
+        "pairs_with": ["top-001"],
+        "url": PRODUCT,
+    } | changes
+
+
+def test_model_plan_is_cleaned_against_the_closet_and_stores(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    answer = {"picks": [pick(name="Selvedge\x1b[31m jeans")], "tips": ["Check the sale rack"]}
+    plan = shop.check_plan_answer(answer, req)
+    got = plan.picks[0]
+    assert (got.store, got.category, got.price) == ("Uniqlo", "bottom", 4990)
+    assert got.pairs_with == ["TOP-001"] and got.url == PRODUCT
+    assert "\x1b" not in got.name and plan.tips == ["Check the sale rack"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        ("nope", "JSON object"),
+        ({"picks": []}, "no picks"),
+        ({"picks": ["x"]}, "not an object"),
+        ({"picks": [pick(name="")]}, "name"),
+        ({"picks": [pick(store="Gucci")]}, "Gucci"),
+        ({"picks": [pick(category="spaceship")]}, "spaceship"),
+        ({"picks": [pick(price=0)]}, "amount"),
+        ({"picks": [pick(price=True)]}, "amount"),
+        ({"picks": [pick(price=float("nan"))]}, "amount"),
+        ({"picks": [pick(pairs_with=["TOP-999"])]}, "TOP-999"),
+        ({"picks": [pick(category="shoes", name="boots")]}, "didn't ask"),
+        ({"picks": [pick(price=100), pick(price=60)]}, "over the"),
+    ],
+)
+def test_model_plan_problems_are_rejected(stocked, answer, message):
+    req = request(wants="jeans", items=stocked.items())
+    with pytest.raises(shop.SuggestionError, match=message):
+        shop.check_plan_answer(answer, req)
+
+
+def test_a_link_off_the_store_is_dropped_before_any_fetch(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    plan = shop.check_plan_answer({"picks": [pick(url="https://evil.example/p/1")]}, req)
+    assert plan.picks[0].url == ""
+
+
+def test_in_person_plan_has_no_links_and_stays_in_named_stores(stocked):
+    req = request("in-person", stores=shop.parse_stores("Uniqlo, Bob's Thrift"))
+    req.items = stocked.items()
+    plan = shop.check_plan_answer({"picks": [pick(store="bob's thrift")]}, req)
+    assert plan.picks[0].store == "Bob's Thrift" and plan.picks[0].url == ""
+    with pytest.raises(shop.SuggestionError, match="Target"):
+        shop.check_plan_answer({"picks": [pick(store="Target")]}, req)
+
+
+def test_online_plan_searches_the_web_and_checks_each_link(stocked):
+    req = request(wants="jeans, boots", items=stocked.items())
+    req.profile = "likes dark colors"
+    gone = "https://www.quince.com/p/gone"
+    blocked = "https://www.quince.com/p/blocked"
+    chain = FakeChain(
+        {
+            "picks": [
+                pick(),
+                pick(name="Leather boots", category="boots", store="Quince", price=60, url=gone),
+                pick(name="Suede boots", category="boots", store="Quince", price=30, url=blocked),
+            ]
+        },
+        name="gemini",
+    )
+    results = {PRODUCT: "ok", gone: "dead", blocked: "unchecked"}
+    plan = shop.plan_shopping(req, chain, check=lambda url, domain, name: results[url])
+    assert chain.web == [True] and plan.source == "gemini"
+    prompt = chain.prompts[0]
+    assert "$150" in prompt and "jeans" in prompt and "uniqlo.com" in prompt
+    assert "TOP-001" in prompt and "likes dark colors" in prompt
+    assert "never put" in prompt.lower()  # search queries stay free of personal details
+    assert [p.link for p in plan.picks] == ["ok", "search", "unchecked"]
+    assert plan.picks[1].url == "https://www.quince.com/search?q=Leather+boots"
+    assert any("Leather boots" in w for w in plan.warnings)
+
+
+def test_in_person_plan_does_not_search_the_web_or_claim_stock(stocked):
+    req = request("in-person", stores=shop.parse_stores("Uniqlo"))
+    req.items = stocked.items()
+    chain = FakeChain({"picks": [pick()]})
+
+    def no_check(*args):
+        raise AssertionError("in-person plans have no links to check")
+
+    plan = shop.plan_shopping(req, chain, check=no_check)
+    assert chain.web == [False] and plan.picks[0].url == ""
+    assert "usually carry" in chain.prompts[0] and "live inventory" in chain.prompts[0]
+
+
+def test_a_bad_model_plan_is_sent_back_once_then_the_rules_take_over(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    chain = FakeChain({"picks": [pick(store="Gucci")]}, {"picks": [pick(store="Gucci")]})
+    plan = shop.plan_shopping(req, chain, check=lambda *a: "ok")
+    assert "Gucci" in chain.prompts[1] and plan.source == "rules"
+    assert len(plan.warnings) == 2
+
+
+def test_no_llm_answer_falls_back_to_the_rules(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    plan = shop.plan_shopping(req, FakeChain(llm.LLMError("all failed")))
+    assert plan.source == "rules" and plan.picks and "all failed" in plan.warnings[0]
