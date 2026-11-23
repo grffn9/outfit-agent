@@ -375,7 +375,11 @@ class App:
             return notice("That didn't work", err.message, err.status)
         except Exception as err:  # the type only: messages could quote what was sent
             print(f"outfit serve: {req.method} failed: {type(err).__name__}", file=sys.stderr)
-            return notice("Something went wrong", "Nothing was saved. Try again.", 500)
+            return notice(
+                "Something went wrong",
+                "That didn't finish. Check your closet before trying again.",
+                500,
+            )
 
     def _route(self, req: Request) -> Response:
         path, _, query = req.path.partition("?")
@@ -544,6 +548,9 @@ class App:
                 notes.append(f'<p class="muted">Tags read: {e(" / ".join(lines)[:300])}</p>')
         match = self._match(draft)
         if match:
+            # The form always sends these, so start from the item's own: an answer that left
+            # them out must not reset them to the defaults on update.
+            values = {"warmth": match.warmth, "formality": match.formality} | values
             why = f" ({proposal.match_reason})" if proposal and proposal.match_reason else ""
             notes.append(f'<p class="note">This looks like {e(match.label())}{e(why)}.</p>')
             buttons = (

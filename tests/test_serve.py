@@ -1,6 +1,7 @@
 """The phone intake page, driven through its handlers: no sockets, network or LLM calls."""
 
 import io
+import re
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -396,6 +397,28 @@ def test_a_match_can_be_added_as_new_instead(build, db):
     _, phone, draft = reviewed(build, JEANS | {"match_id": "BTM-001"})
     assert location(phone.post(draft, SENT | {"action": "add"})) == "/?added=BTM-004"
     assert next(i for i in items(db) if i.id == "BTM-001").name == "Dark jeans"
+
+
+def test_updating_a_match_keeps_levels_the_model_left_out(build, db):
+    answer = {k: v for k, v in JEANS.items() if k not in ("warmth", "formality")}
+    _, phone, draft = reviewed(build, answer | {"category": "layer", "match_id": "LYR-001"})
+    body = text(phone.get(draft))
+    shown = {
+        name: re.search(rf'id="{name}".*?value="(\d)" selected', body, re.S).group(1)
+        for name in ("warmth", "formality")
+    }
+    assert shown == {"warmth": "3", "formality": "3"}  # the item's own, not the defaults
+    phone.post(draft, SENT | shown | {"category": "layer", "action": "update"})
+    item = next(i for i in items(db) if i.id == "LYR-001")
+    assert (item.warmth, item.formality) == (3, 3)
+
+
+def test_a_failed_save_does_not_claim_nothing_was_saved(build, tmp_path):
+    (tmp_path / "photos").write_text("a file where the folder should be", encoding="utf-8")
+    _, phone, draft = reviewed(build)  # the item row is written before the photo copy fails
+    res = phone.post(draft, SENT | {"action": "add"})
+    assert res.status == 500 and "Nothing was saved" not in text(res)
+    assert "Check your closet" in text(res)
 
 
 def test_update_needs_a_match(build, db):
