@@ -11,11 +11,11 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import events, notify, render, schedule, weather
+from . import events, notify, render, schedule, serve, weather
 from .config import PACKAGE_ROOT, Config, ConfigError, load_config
 from .db import Closet, Outfit
 from .http import FetchError
-from .intake import merge_update, propose, save_photos
+from .intake import add_item, propose, update_item
 from .items import CATEGORIES, STATUSES, Item, ItemError, clean_fields, describe, parse_assignments
 from .llm import Chain, LLMError, _find_agy, check_images
 from .pack import Trip, plan_trip
@@ -296,20 +296,25 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
             match = None
             continue
         if choice in ("u", "update") and match:
-            update = merge_update(match, fields)
-            photos = save_photos(images, match.id, cfg.photos, start=len(match.photos) + 1)
-            update["photos"] = match.photos + photos
-            item = closet.update(match.id, update)
+            item = update_item(closet, match, fields, images, cfg.photos)
             print(f"Updated {item.label()}.")
             return
         if choice in ("a", "add", "y", "yes") and not match:
-            item = closet.add(fields)
-            if images:
-                closet.update(item.id, {"photos": save_photos(images, item.id, cfg.photos)})
+            item = add_item(closet, fields, images, cfg.photos)
             print(f"Added {item.label()}.")
             return
         print("Nothing saved.")
         return
+
+
+def cmd_serve(args, cfg: Config, closet: Closet) -> None:
+    app = serve.App(
+        cfg.serve_token, lambda: Closet(cfg.db_path), lambda: Chain.parse(cfg.llm), cfg.photos
+    )
+    try:
+        serve.run(app, args.host or serve.lan_address(), args.port)
+    finally:
+        app.close()
 
 
 def cmd_items(args, cfg: Config, closet: Closet) -> None:
@@ -497,6 +502,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-llm", action="store_true", help="add from --set fields only")
     sp.set_defaults(func=cmd_add)
 
+    sp = sub.add_parser("serve", help="a phone page for adding clothes, on your local network")
+    sp.add_argument("--host", help="private address to listen on (default: this computer's)")
+    sp.add_argument("--port", type=int, default=8787, help="port (default 8787)")
+    sp.set_defaults(func=cmd_serve)
+
     sp = sub.add_parser("items", help="list the closet")
     sp.add_argument("--category", choices=list(CATEGORIES))
     sp.add_argument("--status", choices=list(STATUSES))
@@ -575,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         weather.WeatherError,
         events.CalendarError,
         FetchError,
+        serve.ServeError,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

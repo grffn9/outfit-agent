@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from outfit_agent import cli, schedule, weather
+from outfit_agent import cli, schedule, serve, weather
 from outfit_agent.db import Closet
 from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
 
@@ -43,6 +43,28 @@ def run(capsys, *argv):
     code = cli.main(list(argv))
     out = capsys.readouterr()
     return code, out.out, out.err
+
+
+def test_serve_needs_a_token(home, capsys):
+    code, _, err = run(capsys, "serve", "--host", "127.0.0.1")
+    assert code == 1 and "OUTFIT_SERVE_TOKEN" in err
+
+
+def test_serve_refuses_a_public_address(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+    code, _, err = run(capsys, "serve", "--host", "0.0.0.0")
+    assert code == 1 and "0.0.0.0" in err
+
+
+def test_serve_listens_on_the_lan_address_by_default(home, capsys, monkeypatch):
+    token = "correct-horse-battery-staple"
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", token)
+    monkeypatch.setattr(serve, "lan_address", lambda: "192.168.1.20")
+    calls = []
+    monkeypatch.setattr(serve, "run", lambda app, host, port: calls.append((host, port)))
+    code, out, err = run(capsys, "serve", "--port", "9000")
+    assert code == 0, err
+    assert calls == [("192.168.1.20", 9000)] and token not in out + err
 
 
 def test_daily_pick_is_saved_and_shown_again(home, capsys):

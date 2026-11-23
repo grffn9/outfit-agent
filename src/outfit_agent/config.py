@@ -61,6 +61,7 @@ class Config:
     ntfy_topic: str
     ntfy_server: str
     tz: tzinfo | None = None  # None: the machine's timezone
+    serve_token: str = ""  # signs the phone in to `outfit serve`
 
     @property
     def db_path(self) -> Path:
@@ -129,4 +130,5 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         ntfy_topic=env.get("OUTFIT_NTFY_TOPIC", "").strip(),
         ntfy_server=(env.get("OUTFIT_NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/"),
         tz=_tz(env.get("OUTFIT_TZ", "")),
+        serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
     )
