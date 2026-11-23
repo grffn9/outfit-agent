@@ -1,4 +1,5 @@
-"""Call a logged-in LLM CLI (GitHub Copilot, Gemini via Antigravity `agy`, or Claude Code).
+"""Call a model through a logged-in CLI (GitHub Copilot, Gemini via Antigravity `agy`, Claude
+Code) or directly over HTTP with an API key (Anthropic, OpenAI, Google).
 
 Backends are tried in order (Claude last by default). Each call can attach images, which the
 intake step uses to read photos of clothes and their tags.
@@ -6,6 +7,7 @@ intake step uses to read photos of clothes and their tags.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -13,14 +15,49 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-BACKENDS = ("copilot", "gemini", "claude")
+from .http import FetchError, request
+
+API_KEY_VARS = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "google": "GEMINI_API_KEY",
+}
+API_MODELS = {  # from each provider's model docs, November 2026
+    "anthropic": "claude-opus-5-5",
+    "openai": "gpt-6.2-sol",
+    "google": "gemini-3.8-flash",
+}
+BACKENDS = ("copilot", "gemini", "claude", *API_KEY_VARS)
 DEFAULT_CHAIN = "copilot,gemini,claude"
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
-IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+IMAGE_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+IMAGE_TYPES = set(IMAGE_MIME)
 ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
+API_TIMEOUT = 300  # seconds, the same as a CLI call: reasoning over photos can take minutes
+MAX_ANTHROPIC_IMAGE = 10_000_000  # base64 characters per image
+MAX_GOOGLE_REQUEST = 20_000_000  # prompt plus inline images
+ANTHROPIC_MAX_TOKENS = 16_000
+REASONING_MAX_TOKENS = 25_000  # reasoning counts against the cap on OpenAI and Gemini
+ANTHROPIC_VERSION = "2026-10-21"
+ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+ANTHROPIC_FALLBACK_MODELS = {
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+}
 HEIC_HELP = (
     "export it as JPEG first (iPhone: Settings > Camera > Formats > Most Compatible, "
     "or share the photo as JPEG)"
@@ -162,23 +199,180 @@ class Backend:
         return out
 
 
+def _encode_images(paths: list[Path]) -> list[tuple[str, str]]:
+    """(media type, base64 data) for each image."""
+    encoded = []
+    for path in paths:
+        mime = IMAGE_MIME.get(path.suffix.lower())
+        if not mime:
+            raise LLMError(f"{path.name}: use a .jpg, .png, .webp or .gif image")
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise LLMError(f"could not read {path.name}") from None
+        encoded.append((mime, base64.b64encode(data).decode("ascii")))
+    return encoded
+
+
+def _anthropic_request(
+    model: str, prompt: str, images: list[tuple[str, str]], key: str
+) -> tuple[str, dict, dict]:
+    if any(len(data) > MAX_ANTHROPIC_IMAGE for _, data in images):
+        raise LLMError("photo too large (10 MB limit per image once encoded)")
+    content: list[dict] = [
+        {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}
+        for mime, data in images
+    ]
+    content.append({"type": "text", "text": prompt})
+    body: dict = {
+        "model": model,
+        "max_tokens": ANTHROPIC_MAX_TOKENS,
+        "messages": [{"role": "user", "content": content}],
+    }
+    headers = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}
+    if model in ANTHROPIC_FALLBACK_MODELS:
+        body["fallbacks"] = "default"
+        headers["anthropic-beta"] = ANTHROPIC_FALLBACK_BETA
+    return "https://api.anthropic.com/v1/messages", headers, body
+
+
+def _anthropic_text(reply: dict) -> str:
+    stop = reply.get("stop_reason")
+    if stop in ("refusal", "max_tokens"):
+        raise LLMError(f"stopped early ({stop})")
+    return "".join(b["text"] for b in reply["content"] if b.get("type") == "text")
+
+
+def _openai_request(
+    model: str, prompt: str, images: list[tuple[str, str]], key: str
+) -> tuple[str, dict, dict]:
+    content: list[dict] = [{"type": "input_text", "text": prompt}]
+    content += [
+        {"type": "input_image", "image_url": f"data:{mime};base64,{data}"} for mime, data in images
+    ]
+    body = {
+        "model": model,
+        "max_output_tokens": REASONING_MAX_TOKENS,
+        "input": [{"role": "user", "content": content}],
+    }
+    return "https://api.openai.com/v1/responses", {"Authorization": f"Bearer {key}"}, body
+
+
+def _openai_text(reply: dict) -> str:
+    if reply.get("status") != "completed":
+        reason = (reply.get("incomplete_details") or {}).get("reason") or reply.get("status")
+        raise LLMError(f"stopped early ({reason})")
+    parts = [
+        p for item in reply["output"] if item.get("type") == "message" for p in item["content"]
+    ]
+    if any(p.get("type") == "refusal" for p in parts):
+        raise LLMError("stopped early (refusal)")
+    return "".join(p["text"] for p in parts if p.get("type") == "output_text")
+
+
+def _google_request(
+    model: str, prompt: str, images: list[tuple[str, str]], key: str
+) -> tuple[str, dict, dict]:
+    if any(mime == "image/gif" for mime, _ in images):
+        raise LLMError("Gemini can't read GIF images; use JPEG, PNG or WebP")
+    if len(prompt) + sum(len(data) for _, data in images) > MAX_GOOGLE_REQUEST:
+        raise LLMError("photos too large (20 MB limit per request once encoded)")
+    parts: list[dict] = [{"inlineData": {"mimeType": mime, "data": data}} for mime, data in images]
+    parts.append({"text": prompt})
+    body = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"maxOutputTokens": REASONING_MAX_TOKENS},
+    }
+    name = urllib.parse.quote(model, safe="")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
+    return url, {"x-goog-api-key": key}, body
+
+
+def _google_text(reply: dict) -> str:
+    blocked = (reply.get("promptFeedback") or {}).get("blockReason")
+    if blocked:
+        raise LLMError(f"prompt blocked ({blocked})")
+    candidate = reply["candidates"][0]
+    finish = candidate.get("finishReason")
+    if finish != "STOP":
+        raise LLMError(f"stopped early ({finish})")
+    parts = candidate["content"]["parts"]
+    return "".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
+
+
+_API_CALLS = {
+    "anthropic": (_anthropic_request, _anthropic_text),
+    "openai": (_openai_request, _openai_text),
+    "google": (_google_request, _google_text),
+}
+
+
+@dataclass
+class ApiBackend:
+    """A model called directly with an API key. Errors never include the key or a reply body,
+    which can quote it. A paid call is tried once; the chain's next backend is the retry."""
+
+    name: str  # anthropic | openai | google
+    model: str | None = None
+    key: str = field(default="", repr=False)
+    timeout: int = API_TIMEOUT
+    post: Callable[..., bytes] | None = field(default=None, repr=False)  # tests inject a fake
+
+    def run(self, prompt: str, images: list[Path] | None = None) -> str:
+        if not self.key:
+            raise LLMError(f"{API_KEY_VARS[self.name]} is not set")
+        build, read = _API_CALLS[self.name]
+        model = self.model or API_MODELS[self.name]
+        url, headers, body = build(model, prompt, _encode_images(images or []), self.key)
+        try:
+            raw = (self.post or request)(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+                retries=1,
+                timeout=self.timeout,
+            )
+        except FetchError as e:
+            raise LLMError(str(e)) from None
+        except OSError as e:
+            raise LLMError(f"request failed ({type(e).__name__})") from None
+        try:
+            text = read(json.loads(raw)).strip()
+        except (ValueError, AttributeError, KeyError, TypeError, IndexError):
+            raise LLMError("sent a reply that couldn't be read") from None
+        if not text:
+            raise LLMError("returned nothing")
+        return text
+
+
 @dataclass
 class Chain:
     """Try backends in order until one returns parseable JSON."""
 
-    backends: list[Backend]
+    backends: list[Backend | ApiBackend]
     calls: dict[str, int] = field(default_factory=dict)
     last_backend: str = ""
 
     @classmethod
-    def parse(cls, spec: str) -> Chain:
-        """'copilot,gemini:gemini-3.8-flash-high,claude' -> Chain."""
-        backends = []
+    def parse(
+        cls,
+        spec: str,
+        keys: dict[str, str] | None = None,
+        post: Callable[..., bytes] | None = None,
+    ) -> Chain:
+        """'copilot,anthropic:claude-opus-5-5,gemini' -> Chain. `keys` maps env names to keys."""
+        keys = keys or {}
+        backends: list[Backend | ApiBackend] = []
         for part in (p.strip() for p in spec.split(",") if p.strip()):
             name, _, model = part.partition(":")
             if name not in BACKENDS:
                 raise LLMError(f"unknown LLM '{name}' (choose from {', '.join(BACKENDS)})")
-            backends.append(Backend(name, model or None))
+            if name in API_KEY_VARS:
+                key = keys.get(API_KEY_VARS[name], "")
+                backends.append(ApiBackend(name, model or None, key, post=post))
+            else:
+                backends.append(Backend(name, model or None))
         if not backends:
             raise LLMError("no LLM backends configured (set OUTFIT_LLM)")
         return cls(backends)

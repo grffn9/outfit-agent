@@ -17,7 +17,7 @@ from .db import Closet, Outfit
 from .http import FetchError
 from .intake import add_item, propose, update_item
 from .items import CATEGORIES, STATUSES, Item, ItemError, clean_fields, describe, parse_assignments
-from .llm import Chain, LLMError, _find_agy, check_images
+from .llm import ApiBackend, Chain, LLMError, _find_agy, check_images
 from .pack import Trip, plan_trip
 from .recommend import Context, Suggestion, SuggestionError, clean_style, suggest
 
@@ -48,7 +48,7 @@ def parse_day(text: str | None, current: date | None = None) -> date:
 
 
 def make_chain(cfg: Config, no_llm: bool) -> Chain | None:
-    return None if no_llm else Chain.parse(cfg.llm)
+    return None if no_llm else Chain.parse(cfg.llm, cfg.api_keys)
 
 
 def resolve_place(cfg: Config, closet: Closet, query: str | None) -> weather.Place:
@@ -320,7 +320,10 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
 
 def cmd_serve(args, cfg: Config, closet: Closet) -> None:
     app = serve.App(
-        cfg.serve_token, lambda: Closet(cfg.db_path), lambda: Chain.parse(cfg.llm), cfg.photos
+        cfg.serve_token,
+        lambda: Closet(cfg.db_path),
+        lambda: Chain.parse(cfg.llm, cfg.api_keys),
+        cfg.photos,
     )
     try:
         serve.run(app, args.host or serve.lan_address(), args.port)
@@ -447,9 +450,12 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
         "claude": lambda: shutil.which("claude"),
     }
     try:
-        chain = Chain.parse(cfg.llm)
+        chain = Chain.parse(cfg.llm, cfg.api_keys)
         for b in chain.backends:
-            print(f"LLM {b.name}: {'found' if finders[b.name]() else 'NOT FOUND'}")
+            if isinstance(b, ApiBackend):  # no test call: it would cost money
+                print(f"LLM {b.name}: {'key set' if b.key else 'key missing'}")
+            else:
+                print(f"LLM {b.name}: {'found' if finders[b.name]() else 'NOT FOUND'}")
     except LLMError as e:
         ok = False
         print(f"LLM: {e}")
@@ -569,7 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=14)
     sp.set_defaults(func=cmd_history)
 
-    sp = sub.add_parser("check", help="test the ZIP, calendars and LLM CLIs")
+    sp = sub.add_parser("check", help="test the ZIP, calendars and LLM backends")
     sp.set_defaults(func=cmd_check)
 
     sp = sub.add_parser("schedule", help="print the command that runs `today` every morning")

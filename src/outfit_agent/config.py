@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .llm import DEFAULT_CHAIN
+from .llm import API_KEY_VARS, DEFAULT_CHAIN
 from .weather import UNIT_SYSTEMS
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]  # the repo folder when run with uv
@@ -29,10 +29,14 @@ def project_root() -> Path:
     return Path.cwd()
 
 
-def load_env(path: Path) -> None:
-    """KEY=value lines into os.environ; variables already set win over the file."""
+def load_env(path: Path) -> dict[str, str]:
+    """KEY=value lines into os.environ; variables already set win over the file.
+
+    Model API keys are returned instead of exported: a CLI we start (`claude`, say) would
+    otherwise bill the key rather than use its own login."""
+    api_keys: dict[str, str] = {}
     if not path.is_file():
-        return
+        return api_keys
     try:
         text = path.read_text(encoding="utf-8-sig")  # Notepad may add a byte-order mark
     except UnicodeDecodeError as e:
@@ -46,7 +50,11 @@ def load_env(path: Path) -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        os.environ.setdefault(key, value)
+        if key in API_KEY_VARS.values():
+            api_keys[key] = value
+        else:
+            os.environ.setdefault(key, value)
+    return api_keys
 
 
 @dataclass
@@ -64,6 +72,7 @@ class Config:
     tz: tzinfo | None = None  # None: the machine's timezone
     units: str = "us"  # how weather is shown: "us" or "metric"
     serve_token: str = ""  # signs the phone in to `outfit serve`
+    api_keys: dict[str, str] = field(default_factory=dict, repr=False)  # env name -> key
 
     @property
     def db_path(self) -> Path:
@@ -122,11 +131,17 @@ def split_calendars(text: str) -> list[str]:
 
 def load_config(root: Path | None = None, env: dict | None = None) -> Config:
     root = root or project_root()
+    file_keys: dict[str, str] = {}
     if env is None:
-        load_env(root / ".env")
+        file_keys = load_env(root / ".env")
         env = dict(os.environ)
     data = Path(env.get("OUTFIT_DATA") or "data").expanduser()
     calendars = split_calendars(env.get("OUTFIT_CALENDARS", ""))
+    api_keys = {}
+    for var in API_KEY_VARS.values():
+        value = (env.get(var) or file_keys.get(var) or "").strip()
+        if value:
+            api_keys[var] = value
     return Config(
         root=root,
         data=data if data.is_absolute() else root / data,
@@ -141,4 +156,5 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         tz=_tz(env.get("OUTFIT_TZ", "")),
         units=_units(env.get("OUTFIT_UNITS", "")),
         serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
+        api_keys=api_keys,
     )
