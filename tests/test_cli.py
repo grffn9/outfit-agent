@@ -230,6 +230,78 @@ def test_pack_offline(home, capsys, monkeypatch):
     assert list((home / "data" / "trips").glob("2026-12-18-*.md"))
 
 
+def test_today_with_a_style_is_shown_and_saved(home, capsys):
+    code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
+    assert code == 0, err
+    assert "Style: preppy" in out and "TOP-001 White oxford shirt" in out
+    saved = (home / "data" / "outfits" / "2026-11-24.md").read_text(encoding="utf-8")
+    assert "Style: preppy" in saved
+
+
+def test_style_repicks_a_planned_outfit(home, capsys):
+    run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
+    assert code == 0, err
+    assert "already picked" not in out and "Style: preppy" in out
+
+
+def test_blank_style_keeps_the_saved_pick(home, capsys):
+    run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    code, out, _ = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "  ")
+    assert code == 0 and "already picked" in out
+
+
+def test_style_does_not_replace_a_worn_outfit_without_new(home, capsys):
+    run(capsys, "wore", "TOP-003", "jeans", "white sneakers", "--date", "2026-11-24")
+    args = ("today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
+    code, _, err = run(capsys, *args)
+    assert code == 1 and "--new" in err
+    closet = Closet(home / "data" / "closet.db")
+    assert closet.outfit_for("2026-11-24").items == ["TOP-003", "BTM-001", "SHO-001"]
+    closet.close()
+    code, out, err = run(capsys, *args, "--new")
+    assert code == 0 and "Style: preppy" in out, err
+
+
+def test_with_and_pack_take_a_style(home, capsys, monkeypatch):
+    code, out, err = run(
+        capsys,
+        "with",
+        "TOP-001",
+        "TOP-002",
+        "BTM-001",
+        "BTM-002",
+        "--date",
+        "2026-11-24",
+        "--no-llm",
+        "--no-calendar",
+        "--style",
+        "preppy",
+    )
+    assert code == 0, err
+    assert "Style: preppy" in out and "TOP-001" in out and "BTM-002" in out
+    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today, units="us": [])
+    code, out, err = run(
+        capsys,
+        "pack",
+        "Burlington, VT",
+        "--from",
+        "2026-12-18",
+        "--to",
+        "2026-12-19",
+        "--no-llm",
+        "--style",
+        "preppy",
+    )
+    assert code == 0, err
+    assert "Style: preppy" in out
+
+
+def test_overlong_style_is_an_error(home, capsys):
+    code, _, err = run(capsys, "today", "--no-llm", "--style", "x" * 201)
+    assert code == 1 and "200 characters" in err
+
+
 @pytest.mark.parametrize(
     ("platform", "expect"),
     [
