@@ -384,6 +384,7 @@ def test_in_person_plan_does_not_search_the_web_or_claim_stock(stocked):
     plan = shop.plan_shopping(req, chain, check=no_check)
     assert chain.web == [False] and plan.picks[0].url == ""
     assert "usually carry" in chain.prompts[0] and "live inventory" in chain.prompts[0]
+    assert "or each other" in chain.prompts[0]  # three near-identical shirts is a bad plan
 
 
 def test_a_bad_model_plan_is_sent_back_once_then_the_rules_take_over(stocked):

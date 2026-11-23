@@ -395,7 +395,7 @@ Rules:
 - Use only the stores listed. At most {MAX_PICKS} picks, and their prices must add up to no more
   than the budget.
 - category is one of: {", ".join(CATEGORIES)}.
-- Match the user's style, and don't suggest near-duplicates of what they own.
+- Match the user's style, and don't suggest near-duplicates of what they own or each other.
 - pairs_with lists closet IDs each pick goes with; use only IDs from the closet.
 
 Reply with ONLY a JSON object: {PLAN_SHAPE}"""
