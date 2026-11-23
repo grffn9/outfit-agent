@@ -81,6 +81,144 @@ def test_city_and_state_picks_the_right_state():
     assert weather.geocode("Portland, ME", get=get).name == "Portland, Maine"
 
 
+def zippopotam(place, country, state="", abbreviation=""):
+    return {
+        "country": country,
+        "places": [
+            {
+                "place name": place,
+                "state": state,
+                "state abbreviation": abbreviation,
+                "latitude": "52.5",
+                "longitude": "13.4",
+            }
+        ],
+    }
+
+
+def test_non_us_postal_code_uses_zippopotam():
+    def get(url, params=None):
+        assert url == "https://api.zippopotam.us/de/10115"
+        return zippopotam("Berlin", "Germany", "Berlin", "BE")
+
+    place = weather.geocode("10115", "DE", get=get)
+    assert (place.name, place.lat, place.lon) == ("Berlin, Germany", 52.5, 13.4)
+
+
+@pytest.mark.parametrize(
+    ("country", "code", "path"),
+    [
+        ("GB", "SW1A 1AA", "gb/SW1A"),  # Zippopotam only knows the first half of these
+        ("GB", "m1 1ae", "gb/M1"),
+        ("UK", "SW1A", "gb/SW1A"),
+        ("CA", "M5V 3L9", "ca/M5V"),
+        ("NL", "1012 AB", "nl/1012"),
+        ("JP", "100-0001", "jp/100-0001"),
+        ("CZ", "100 00", "cz/100%2000"),
+    ],
+)
+def test_postal_codes_are_sent_in_the_form_zippopotam_knows(country, code, path):
+    urls = []
+
+    def get(url, params=None):
+        urls.append(url)
+        return zippopotam("Somewhere", "Somewhere Land")
+
+    assert weather.geocode(code, country, get=get).name == "Somewhere, Somewhere Land"
+    assert urls == [f"https://api.zippopotam.us/{path}"]
+
+
+def test_long_postal_area_names_are_shortened():
+    def get(url, params=None):
+        return zippopotam("Downtown Toronto (CN Tower / King and Spadina)", "Canada", "Ontario")
+
+    assert weather.geocode("M5V", "CA", get=get).name == "Downtown Toronto, Canada"
+
+
+def test_unknown_non_us_postal_code_falls_back_to_place_search():
+    seen = []
+
+    def get(url, params=None):
+        if "zippopotam" in url:
+            raise http.FetchError("HTTP 404")
+        seen.append(params)
+        return {
+            "results": [
+                {"name": "Dublin 2", "country": "Ireland", "latitude": 53.3, "longitude": -6.2}
+            ]
+        }
+
+    assert weather.geocode("D02 X285", "IE", get=get).name == "Dublin 2, Ireland"
+    assert seen[0]["name"] == "D02 X285" and seen[0]["countryCode"] == "IE"
+
+
+def test_place_names_abroad_skip_the_postal_lookup():
+    def get(url, params=None):
+        assert "zippopotam" not in url
+        assert "countryCode" not in params  # a trip from Germany can go anywhere
+        return {
+            "results": [{"name": "Paris", "country": "France", "latitude": 48.9, "longitude": 2.3}]
+        }
+
+    assert weather.geocode("Paris, France", "DE", get=get).name == "Paris, France"
+
+
+@pytest.mark.parametrize(
+    ("query", "home", "expected"),
+    [
+        ("Berlin, DE", "DE", "Berlin, Land Berlin"),  # DE is also Delaware
+        ("Toronto, CA", "CA", "Toronto, Ontario"),  # CA is also California
+        ("Boston, MA", "DE", "Boston, Massachusetts"),  # a US state still works from abroad
+    ],
+)
+def test_two_letter_qualifiers_abroad(query, home, expected):
+    results = {
+        "Berlin": [("Berlin", "Land Berlin", "Germany", "DE"), ("Berlin", "Delaware", "US", "US")],
+        "Toronto": [("Toronto", "Ontario", "Canada", "CA"), ("Toronto", "Ohio", "US", "US")],
+        "Boston": [("Boston", "England", "UK", "GB"), ("Boston", "Massachusetts", "US", "US")],
+    }
+
+    def get(url, params=None):
+        assert "countryCode" not in params
+        return {
+            "results": [
+                {
+                    "name": name,
+                    "admin1": admin1,
+                    "country": country,
+                    "country_code": code,
+                    "latitude": 1.0,
+                    "longitude": 2.0,
+                }
+                for name, admin1, country, code in results[params["name"]]
+            ]
+        }
+
+    assert weather.geocode(query, home, get=get).name == expected
+
+
+def test_place_name_with_a_number_is_not_a_postal_code():
+    def get(url, params=None):
+        assert "zippopotam" not in url and "countryCode" not in params
+        return {
+            "results": [
+                {"name": "Dublin 2", "country": "Ireland", "latitude": 53.3, "longitude": -6.2}
+            ]
+        }
+
+    assert weather.geocode("Dublin 2", "DE", get=get).name == "Dublin 2, Ireland"
+
+
+def test_postal_code_nobody_knows_suggests_a_town_name():
+    def get(url, params=None):
+        if "zippopotam" in url:
+            raise http.FetchError("HTTP 404")
+        return {}
+
+    with pytest.raises(weather.WeatherError, match="try a town name"):
+        weather.geocode("D02 X285", "IE", get=get)
+
+
 def test_trip_uses_forecast_then_past_years():
     today, start, end = date(2026, 11, 22), date(2026, 12, 6), date(2026, 12, 9)
     calls = []

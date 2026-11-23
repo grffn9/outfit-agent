@@ -1,6 +1,6 @@
-"""Weather from Open-Meteo (free, no key) and place lookup from a ZIP code or city name.
+"""Weather from Open-Meteo (free, no key) and place lookup from a postal code or city name.
 
-Weather data by Open-Meteo.com (CC BY 4.0); ZIP lookup by Zippopotam.us; place names by
+Weather data by Open-Meteo.com (CC BY 4.0); postal codes by Zippopotam.us; place names by
 GeoNames via Open-Meteo.
 """
 
@@ -11,6 +11,7 @@ import statistics
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
 
 from . import http
 
@@ -66,6 +67,8 @@ US_STATES = {
     "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
     "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming", "PR": "Puerto Rico",
 }  # fmt: skip
+
+COUNTRY_ALIASES = {"UK": "GB"}  # the common name for the ISO code both lookups expect
 
 Getter = Callable[..., object]
 
@@ -164,23 +167,65 @@ class DayWeather:
 
 
 def geocode(query: str, country: str = "US", get: Getter = http.get_json) -> Place:
-    """A ZIP code ('10001') or place ('Boston, MA', 'Paris, France') -> Place."""
+    """A postal code ('10001', 'SW1A 1AA') or place ('Boston, MA', 'Paris, France') -> Place."""
     query = query.strip()
     if not query:
         raise WeatherError("no location given (set OUTFIT_ZIP or pass --zip)")
-    if re.fullmatch(r"\d{5}(-\d{4})?", query) and country.upper() == "US":
+    country = country.strip().upper()
+    country = COUNTRY_ALIASES.get(country, country)
+    if _is_postal(query, country):
         try:
-            return _zip_lookup(query[:5], get)
-        except (http.FetchError, WeatherError, KeyError, ValueError, IndexError):
-            pass  # fall back to the name search, which also knows many ZIPs
+            return _zip_lookup(_postal_form(query, country), country, get)
+        except (
+            http.FetchError,
+            WeatherError,
+            KeyError,
+            ValueError,
+            IndexError,
+            TypeError,
+            AttributeError,
+        ):
+            pass  # fall back to the name search, which also knows many postal codes
     return _name_lookup(query, country, get)
 
 
-def _zip_lookup(zip_code: str, get: Getter) -> Place:
-    data = get(ZIP_URL.format(country="us", zip=zip_code))
+def _is_postal(text: str, country: str) -> bool:
+    """Whether this looks like a postal code for the country rather than a place name."""
+    if country == "US":
+        return re.fullmatch(r"\d{5}(-\d{4})?", text) is not None
+    return (
+        re.fullmatch(r"[A-Z]{2}", country) is not None
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 -]{1,9}", text) is not None
+        and re.search(r"\d", text) is not None
+        and re.search(r"[A-Za-z]{4}", text) is None  # 'Dublin 2' is a place
+    )
+
+
+def _postal_form(code: str, country: str) -> str:
+    """The code as Zippopotam lists it: it has only the first part for GB, CA and NL."""
+    if country == "US":
+        return code[:5]
+    code = code.upper()
+    compact = re.sub(r"[ -]", "", code)
+    if country == "GB":
+        return compact[:-3] if len(compact) > 4 else compact  # 'SW1A 1AA' -> 'SW1A'
+    if country == "CA":
+        return compact[:3]  # 'M5V 3L9' -> 'M5V'
+    if country == "NL":
+        return compact[:4]  # '1012 AB' -> '1012'
+    return code
+
+
+def _zip_lookup(code: str, country: str, get: Getter) -> Place:
+    data = get(ZIP_URL.format(country=country.lower(), zip=quote(code, safe="")))
     place = data["places"][0]  # type: ignore[index]
+    name = place["place name"].split(" (")[0].strip()  # Canada lists whole districts in brackets
+    if country == "US":
+        region = place["state abbreviation"]
+    else:
+        region = data.get("country") or place.get("state") or ""  # type: ignore[union-attr]
     return Place(
-        name=f"{place['place name']}, {place['state abbreviation']}",
+        name=f"{name}, {region}" if region else name,
         lat=float(place["latitude"]),
         lon=float(place["longitude"]),
     )
@@ -190,20 +235,25 @@ def _name_lookup(query: str, country: str, get: Getter) -> Place:
     name, _, qualifier = (s.strip() for s in query.partition(","))
     params: dict = {"name": name, "count": 10, "language": "en", "format": "json"}
     state = US_STATES.get(qualifier.upper())
-    if state or re.fullmatch(r"\d{5}", name):
-        params["countryCode"] = "US" if state else country.upper()
+    # Outside the US a two-letter qualifier may be a country (DE, CA), so it can't narrow the
+    # search to the US; the loop below matches it against both states and countries.
+    if country == "US" and state:
+        params["countryCode"] = "US"
+    elif _is_postal(name, country):
+        params["countryCode"] = country
     try:
         results = get(GEOCODE_URL, params).get("results") or []  # type: ignore[union-attr]
     except http.FetchError as e:
         raise WeatherError(f"could not look up '{query}': {e}") from e
     if not results:
-        raise WeatherError(f"no place found for '{query}'")
-    wanted = (state or qualifier).lower()
+        hint = "; try a town name instead" if _is_postal(name, country) else ""
+        raise WeatherError(f"no place found for '{query}'{hint}")
+    wanted = {w.lower() for w in (qualifier, state) if w}
     pick = results[0]
     if wanted:
         for r in results:
             fields = (r.get("admin1", ""), r.get("country", ""), r.get("country_code", ""))
-            if any(str(f).lower() == wanted for f in fields):
+            if any(str(f).lower() in wanted for f in fields):
                 pick = r
                 break
     region = pick.get("admin1") or pick.get("country") or ""
