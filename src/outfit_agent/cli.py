@@ -320,7 +320,10 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
 
 def cmd_serve(args, cfg: Config, closet: Closet) -> None:
     app = serve.App(
-        cfg.serve_token, lambda: Closet(cfg.db_path), lambda: Chain.parse(cfg.llm), cfg.photos
+        cfg.serve_token,
+        lambda: Closet(cfg.db_path),
+        lambda: Chain.parse(cfg.llm, cfg.api_keys),
+        cfg.photos,
     )
     try:
         serve.run(app, args.host or serve.lan_address(), args.port)

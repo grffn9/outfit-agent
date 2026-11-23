@@ -387,6 +387,22 @@ def test_check_reports_keys_without_calling_anything(home, monkeypatch, capsys):
     assert "sk-ant-secret" not in out
 
 
+def test_phone_page_chain_gets_the_api_keys(home, monkeypatch):
+    built = {}
+
+    class FakeApp:
+        def __init__(self, token, open_closet, make_chain, photos):
+            built["chain"] = make_chain()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli.serve, "App", FakeApp)
+    monkeypatch.setattr(cli.serve, "run", lambda *a: None)
+    assert cli.main(["--home", str(home), "serve", "--host", "127.0.0.1"]) == 0
+    assert built["chain"].backends[0].key == "sk-ant-secret"
+
+
 def test_add_from_a_photo_through_an_api_backend(home, monkeypatch, capsys):
     answer = json.dumps({"name": "Red scarf", "category": "accessory"})
     reply = {"stop_reason": "end_turn", "content": [{"type": "text", "text": answer}]}
