@@ -90,6 +90,10 @@ class Config:
     def trips_dir(self) -> Path:
         return self.data / "trips"
 
+    @property
+    def shopping_dir(self) -> Path:
+        return self.data / "shopping"
+
 
 def _hours(text: str) -> tuple[int, int]:
     m = re.fullmatch(r"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*", text)

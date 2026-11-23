@@ -7,9 +7,9 @@ Instructions for every AI coding agent in this repo: Claude Code, GitHub Copilot
 `outfit-agent`: a Python CLI (uv, icalendar, recurring-ical-events) that picks a daily outfit
 from the user's own closet using Open-Meteo weather, private ICS calendar feeds and outfit
 history. It also adds items from photos of clothes and tags, picks from a subset of items,
-and plans trip packing. LLM calls shell out to logged-in CLIs (Copilot, then Gemini via
-`agy`, Claude last) or call model APIs with a key (Anthropic, OpenAI, Google); offline rules
-take over when none answers.
+plans trip packing and helps spend a shopping budget. LLM calls shell out to logged-in CLIs
+(Copilot, then Gemini via `agy`, Claude last) or call model APIs with a key (Anthropic, OpenAI,
+Google); offline rules take over when none answers.
 
 ## Commands
 
@@ -23,11 +23,13 @@ take over when none answers.
 
 - `src/outfit_agent/`: `cli.py` commands, `db.py` SQLite closet/outfits/cache, `items.py` item
   model and field cleaning, `intake.py` photo/tag -> proposed item, `recommend.py` prompt,
-  answer checking and offline rules, `pack.py` trips, `weather.py` Open-Meteo and ZIP lookup,
+  answer checking and offline rules, `pack.py` trips, `shop.py` shopping budgets, stores and
+  verdicts, `links.py` product link checks, `weather.py` Open-Meteo and ZIP lookup,
   `events.py` ICS feeds, `llm.py` CLI and API backends, `render.py` text output, `notify.py` ntfy,
   `schedule.py` printed scheduler commands, `serve.py` phone intake page, `config.py` `.env`
   settings.
-- `data/` (gitignored) holds the user's closet database, photos, daily outfits and trips.
+- `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and
+  shopping sessions.
 
 ## Workflow
 
@@ -42,7 +44,8 @@ take over when none answers.
 - Tests never touch the network, an LLM CLI or the user's `data/`: inject fake getters and
   `tests/conftest.py`'s `FakeChain`, and build closets in `tmp_path`.
 - Every model answer is checked against the closet (`check_answer`, `check_plan`,
-  `clean_fields`) before it is saved; keep it that way for new features.
+  `check_plan_answer`, `check_verdict`, `clean_fields`) before it is saved; keep it that way for
+  new features.
 
 ## Learned conventions
 

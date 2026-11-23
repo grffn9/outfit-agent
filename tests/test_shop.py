@@ -1,0 +1,655 @@
+"""Going-shopping mode: budgets, store choice, model answers, product links and the CLI."""
+
+import io
+import urllib.error
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from outfit_agent import cli, links, llm, shop
+from outfit_agent.db import Closet
+from tests.conftest import CLOSET, FakeChain
+
+
+@pytest.mark.parametrize(
+    ("name", "exe", "expected"),
+    [
+        ("claude", "claude", ["--tools", "WebSearch,WebFetch"]),
+        (
+            "gemini",
+            "agy",
+            ["--mode", "plan", "--settings", '{"permissions":{"deny":["command"]}}'],
+        ),
+    ],
+)
+def test_web_calls_get_read_only_search_tools(name, exe, expected, monkeypatch):
+    monkeypatch.setattr(llm.shutil, "which", lambda cmd: f"/bin/{exe}" if cmd == exe else None)
+    cmd, _ = llm.Backend(name).command("find a coat", [], Path("."), web=True)
+    joined = " ".join(cmd)
+    assert " ".join(expected) in joined
+    assert "Bash" not in joined and "Write" not in joined
+
+
+def test_web_calls_skip_backends_without_verified_search(monkeypatch):
+    called = []
+
+    def fake_run(self, prompt, images=None, web=False):
+        called.append((self.name, web))
+        return '{"picks": []}'
+
+    monkeypatch.setattr(llm.Backend, "run", fake_run)
+    chain = llm.Chain.parse("copilot,claude")
+    assert chain.ask_json("find a coat", web=True) == {"picks": []}
+    assert called == [("claude", True)] and chain.last_backend == "claude"
+    with pytest.raises(llm.LLMError, match="web search"):
+        llm.Chain.parse("copilot").ask_json("find a coat", web=True)
+
+
+# ---- product links -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("https://www.uniqlo.com/us/en/products/E422992-000/00", True),
+        ("https://uniqlo.com/us/en/products/E1", True),
+        ("http://www.uniqlo.com/us/en/products/E1", False),  # not https
+        ("https://www.uniqlo.com/", False),  # the home page isn't a product
+        ("https://uniqlo.com.evil.example/products/E1", False),
+        ("https://notuniqlo.com/products/E1", False),
+        ("https://www.uniqlo.com@evil.example/products/E1", False),
+        ("https://user:pw@www.uniqlo.com/products/E1", False),
+        ("https://www.uniqlo.com:8443/products/E1", False),
+        ("https://www.uniqlo.com/products/E1\nhttps://evil.example/", False),
+        ("https://127.0.0.1/products/E1", False),
+        ("not a url", False),
+    ],
+)
+def test_links_must_be_https_product_paths_on_the_store(url, ok):
+    assert links.on_domain(url, "uniqlo.com") is ok
+
+
+URL = "https://www.uniqlo.com/us/en/products/E1"
+NAME = "Crew Neck T-Shirt"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, "<title>Unisex Crew Neck T-Shirt | UNIQLO US</title>", "ok"),
+        (200, '<title data-x="1">Crew &amp; Neck Tee</title>', "ok"),
+        (404, "", "dead"),
+        (410, "", "dead"),
+        (200, "<title>Product not found</title>", "dead"),
+        (200, "<title>This item is no longer available</title>", "dead"),
+        (403, "", "unchecked"),  # many stores block scripts: that says nothing about the page
+        (429, "", "unchecked"),
+        (503, "", "unchecked"),
+        (0, "", "unchecked"),  # network failure
+        (200, "<title>Black Slim Jeans | UNIQLO US</title>", "unchecked"),  # a different product
+        (200, "<html>no title</html>", "unchecked"),
+    ],
+)
+def test_check_link_reports_what_the_page_shows(status, body, expected):
+    assert links.check_link(URL, "uniqlo.com", NAME, lambda u, d: (status, u, body)) == expected
+
+
+def test_check_link_never_fetches_a_url_off_the_store():
+    def explode(url, domain):
+        raise AssertionError("should not fetch")
+
+    assert links.check_link("https://evil.example/p/1", "uniqlo.com", NAME, explode) == "dead"
+
+
+class Page(io.BytesIO):
+    status = 200
+
+
+class FakeOpener:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.urls = []
+
+    def open(self, req, timeout=None):
+        self.urls.append(req.full_url)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def redirect(url, location):
+    return urllib.error.HTTPError(url, 302, "Found", {"Location": location}, io.BytesIO())
+
+
+def test_fetch_follows_redirects_inside_the_store():
+    opener = FakeOpener(redirect(URL, "/us/en/products/E2"), Page(b"<title>Crew</title>"))
+    status, final, body = links.fetch_page(URL, "uniqlo.com", opener)
+    assert (status, final) == (200, "https://www.uniqlo.com/us/en/products/E2")
+    assert "Crew" in body and len(opener.urls) == 2
+
+
+@pytest.mark.parametrize(
+    "location", ["https://evil.example/p", "http://127.0.0.1/admin", "https://www.uniqlo.com/"]
+)
+def test_fetch_stops_at_a_redirect_off_the_store_or_to_the_home_page(location):
+    opener = FakeOpener(redirect(URL, location))
+    assert links.fetch_page(URL, "uniqlo.com", opener)[0] == 404
+    assert opener.urls == [URL]
+
+
+def test_fetch_gives_up_on_a_redirect_loop_and_network_errors():
+    opener = FakeOpener(*[redirect(URL, URL) for _ in range(10)])
+    assert links.fetch_page(URL, "uniqlo.com", opener)[0] == 0
+    assert len(opener.urls) <= 6
+    opener = FakeOpener(urllib.error.URLError("no route"))
+    assert links.fetch_page(URL, "uniqlo.com", opener)[0] == 0
+
+
+# ---- money, stores and wants -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [("200", 20000), ("$200", 20000), ("$ 49.90", 4990), ("1,200.50", 120050), ("0.99", 99)],
+)
+def test_parse_money(text, cents):
+    assert shop.parse_money(text) == cents
+
+
+@pytest.mark.parametrize("text", ["", "0", "-5", "abc", "1e3", "12.345", "1,20", "nan", "inf"])
+def test_parse_money_rejects_anything_but_a_positive_amount(text):
+    with pytest.raises(shop.ShopError):
+        shop.parse_money(text)
+
+
+def test_money_formatting():
+    assert shop.money(20000) == "$200"
+    assert shop.money(4990) == "$49.90"
+    assert shop.money(120050) == "$1,200.50"
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [
+        ("navy chore coat $68", 6800),
+        ("wool scarf $ 24.50 on sale", 2450),
+        ("rain jacket 80 dollars", 8000),
+        ("Levi's 501 jeans", None),  # a model number isn't a price
+    ],
+)
+def test_price_in_text(text, cents):
+    assert shop.price_in_text(text) == cents
+
+
+def test_named_stores_match_the_catalog_and_unknown_ones_are_kept():
+    stores = shop.parse_stores("h&m, LL Bean, Bob's Thrift, H and M")
+    assert [s.name for s in stores] == ["H&M", "L.L.Bean", "Bob's Thrift"]
+    assert stores[1].domain == "llbean.com"
+    assert stores[2].domain == "" and stores[2].search_url("jeans") == ""
+
+
+def test_store_search_links_encode_the_query():
+    uniqlo = shop.find_store("uniqlo")
+    assert uniqlo.search_url("rain jacket & hat") == (
+        "https://www.uniqlo.com/us/en/search?q=rain+jacket+%26+hat"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "category"),
+    [
+        ("jeans", "bottom"),
+        ("winter coat", "outerwear"),
+        ("dress shirt", "top"),
+        ("dress shoes", "shoes"),
+        ("black dresses", "dress"),
+        ("t-shirts", "top"),
+        ("wool beanie", "accessory"),
+        ("chelsea boots", "shoes"),
+        ("navy blazer", "outerwear"),
+        ("mystery thing", "top"),
+    ],
+)
+def test_want_category(text, category):
+    assert shop.want_category(text) == category
+
+
+def test_parse_wants_splits_and_dedupes():
+    wants = shop.parse_wants("jeans, rain jacket and boots; Jeans")
+    assert [(w.kind, w.category) for w in wants] == [
+        ("jeans", "bottom"),
+        ("rain jacket", "outerwear"),
+        ("boots", "shoes"),
+    ]
+
+
+def test_gaps_in_a_full_closet_and_an_empty_one(stocked):
+    assert [g.kind for g in shop.wardrobe_gaps(stocked.items())] == ["dress shirt"]
+    kinds = {g.category for g in shop.wardrobe_gaps([])}
+    assert {"top", "bottom", "shoes", "outerwear", "layer"} <= kinds
+
+
+def test_gaps_notice_missing_rain_and_winter_coats(stocked):
+    stocked.set_status(["OUT-001", "OUT-002"], "retired")
+    kinds = [g.kind for g in shop.wardrobe_gaps(stocked.items())]
+    assert "rain jacket" in kinds and "warm winter coat" in kinds
+
+
+@pytest.mark.parametrize(
+    ("category", "share", "store"),
+    [
+        ("outerwear", 250_00, "L.L.Bean"),  # room for the best quality
+        ("outerwear", 110_00, "Uniqlo"),  # best quality that fits, not the priciest
+        ("outerwear", 60_00, "Old Navy"),
+        ("outerwear", 10_00, None),
+        ("shoes", 80_00, "Quince"),  # Uniqlo doesn't really do shoes
+    ],
+)
+def test_best_store_balances_quality_and_price(category, share, store):
+    pick = shop.best_store(category, share, list(shop.STORES))
+    assert (pick.name if pick else None) == store
+
+
+def request(mode="online", budget=150_00, stores=None, wants="", items=()):
+    return shop.ShopRequest(
+        mode=mode,
+        budget=budget,
+        items=list(items),
+        day=date(2026, 11, 23),
+        stores=list(stores) if stores is not None else list(shop.STORES),
+        wants=shop.parse_wants(wants),
+    )
+
+
+def test_offline_plan_uses_the_budget_without_going_over(stocked):
+    req = request(wants="jeans, rain jacket", items=stocked.items())
+    plan = shop.rules_plan(req)
+    assert [p.category for p in plan.picks] == ["bottom", "outerwear"]
+    assert plan.total <= req.budget and plan.total >= 120_00
+    assert plan.source == "rules"
+    assert all(p.link == "search" and p.url.startswith("https://") for p in plan.picks)
+
+
+def test_offline_in_person_plan_stays_in_the_named_stores():
+    req = request("in-person", 80_00, shop.parse_stores("Target"), "jeans, tee")
+    plan = shop.rules_plan(req)
+    assert {p.store for p in plan.picks} == {"Target"} and plan.total <= 80_00
+    assert all(p.url == "" for p in plan.picks)  # no links for a walk-in plan
+
+
+def test_offline_plan_says_what_a_tiny_budget_cannot_cover():
+    plan = shop.rules_plan(request(budget=5_00, wants="winter coat"))
+    assert plan.picks == [] and any("winter coat" in t for t in plan.tips)
+
+
+# ---- model plans -------------------------------------------------------------------------
+
+
+PRODUCT = "https://www.uniqlo.com/us/en/products/E1"
+
+
+def pick(**changes):
+    return {
+        "name": "Uniqlo selvedge jeans",
+        "category": "jeans",
+        "store": "uniqlo",
+        "price": 49.9,
+        "why": "goes with your white oxford",
+        "pairs_with": ["top-001"],
+        "url": PRODUCT,
+    } | changes
+
+
+def test_model_plan_is_cleaned_against_the_closet_and_stores(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    answer = {"picks": [pick(name="Selvedge\x1b[31m jeans")], "tips": ["Check the sale rack"]}
+    plan = shop.check_plan_answer(answer, req)
+    got = plan.picks[0]
+    assert (got.store, got.category, got.price) == ("Uniqlo", "bottom", 4990)
+    assert got.pairs_with == ["TOP-001"] and got.url == PRODUCT
+    assert "\x1b" not in got.name and plan.tips == ["Check the sale rack"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        ("nope", "JSON object"),
+        ({"picks": []}, "no picks"),
+        ({"picks": ["x"]}, "not an object"),
+        ({"picks": [pick(name="")]}, "name"),
+        ({"picks": [pick(store="Gucci")]}, "Gucci"),
+        ({"picks": [pick(category="spaceship")]}, "spaceship"),
+        ({"picks": [pick(price=0)]}, "amount"),
+        ({"picks": [pick(price=True)]}, "amount"),
+        ({"picks": [pick(price=float("nan"))]}, "amount"),
+        ({"picks": [pick(pairs_with=["TOP-999"])]}, "TOP-999"),
+        ({"picks": [pick(category="shoes", name="boots")]}, "didn't ask"),
+        ({"picks": [pick(price=100), pick(price=60)]}, "over the"),
+    ],
+)
+def test_model_plan_problems_are_rejected(stocked, answer, message):
+    req = request(wants="jeans", items=stocked.items())
+    with pytest.raises(shop.SuggestionError, match=message):
+        shop.check_plan_answer(answer, req)
+
+
+def test_a_link_off_the_store_is_dropped_before_any_fetch(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    plan = shop.check_plan_answer({"picks": [pick(url="https://evil.example/p/1")]}, req)
+    assert plan.picks[0].url == ""
+
+
+def test_in_person_plan_has_no_links_and_stays_in_named_stores(stocked):
+    req = request("in-person", stores=shop.parse_stores("Uniqlo, Bob's Thrift"))
+    req.items = stocked.items()
+    plan = shop.check_plan_answer({"picks": [pick(store="bob's thrift")]}, req)
+    assert plan.picks[0].store == "Bob's Thrift" and plan.picks[0].url == ""
+    with pytest.raises(shop.SuggestionError, match="Target"):
+        shop.check_plan_answer({"picks": [pick(store="Target")]}, req)
+
+
+def test_online_plan_searches_the_web_and_checks_each_link(stocked):
+    req = request(wants="jeans, boots", items=stocked.items())
+    req.profile = "likes dark colors"
+    gone = "https://www.quince.com/p/gone"
+    blocked = "https://www.quince.com/p/blocked"
+    chain = FakeChain(
+        {
+            "picks": [
+                pick(),
+                pick(name="Leather boots", category="boots", store="Quince", price=60, url=gone),
+                pick(name="Suede boots", category="boots", store="Quince", price=30, url=blocked),
+            ]
+        },
+        name="gemini",
+    )
+    results = {PRODUCT: "ok", gone: "dead", blocked: "unchecked"}
+    plan = shop.plan_shopping(req, chain, check=lambda url, domain, name: results[url])
+    assert chain.web == [True] and plan.source == "gemini"
+    prompt = chain.prompts[0]
+    assert "$150" in prompt and "jeans" in prompt and "uniqlo.com" in prompt
+    assert "TOP-001" in prompt and "likes dark colors" in prompt
+    assert "never put" in prompt.lower()  # search queries stay free of personal details
+    assert "never run commands" in prompt.lower()  # agy returns nothing after a denied command
+    assert [p.link for p in plan.picks] == ["ok", "search", "unchecked"]
+    assert plan.picks[1].url == "https://www.quince.com/search?q=Leather+boots"
+    assert any("Leather boots" in w for w in plan.warnings)
+
+
+def test_in_person_plan_does_not_search_the_web_or_claim_stock(stocked):
+    req = request("in-person", stores=shop.parse_stores("Uniqlo"))
+    req.items = stocked.items()
+    chain = FakeChain({"picks": [pick()]})
+
+    def no_check(*args):
+        raise AssertionError("in-person plans have no links to check")
+
+    plan = shop.plan_shopping(req, chain, check=no_check)
+    assert chain.web == [False] and plan.picks[0].url == ""
+    assert "usually carry" in chain.prompts[0] and "live inventory" in chain.prompts[0]
+    assert "or each other" in chain.prompts[0]  # three near-identical shirts is a bad plan
+
+
+def test_a_bad_model_plan_is_sent_back_once_then_the_rules_take_over(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    chain = FakeChain({"picks": [pick(store="Gucci")]}, {"picks": [pick(store="Gucci")]})
+    plan = shop.plan_shopping(req, chain, check=lambda *a: "ok")
+    assert "Gucci" in chain.prompts[1] and plan.source == "rules"
+    assert len(plan.warnings) == 2
+
+
+def test_no_llm_answer_falls_back_to_the_rules(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    plan = shop.plan_shopping(req, FakeChain(llm.LLMError("all failed")))
+    assert plan.source == "rules" and plan.picks and "all failed" in plan.warnings[0]
+
+
+# ---- is this find worth it? --------------------------------------------------------------
+
+
+def in_store(stocked, wants=""):
+    req = request("in-person", 200_00, shop.parse_stores("Uniqlo"), wants, stocked.items())
+    req.profile = "mostly casual"
+    return req
+
+
+def test_model_verdict_is_checked_against_the_closet(stocked):
+    req = in_store(stocked)
+    answer = {
+        "verdict": "BUY",
+        "reason": "Fills your formal gap\x1b[0m.",
+        "pairs_with": ["btm-002"],
+        "similar": ["top-001"],
+    }
+    chain = FakeChain(answer, name="claude")
+    got = shop.judge_find("white dress shirt $40", 40_00, 150_00, req, chain)
+    assert (got.verdict, got.pairs_with, got.similar) == ("buy", ["BTM-002"], ["TOP-001"])
+    assert got.source == "claude" and "\x1b" not in got.reason
+    prompt = chain.prompts[0]
+    assert "white dress shirt" in prompt and "$40" in prompt and "$150" in prompt
+    assert "TOP-001" in prompt and "mostly casual" in prompt and chain.web == [False]
+
+
+def test_a_find_over_the_remaining_budget_is_always_a_skip(stocked):
+    chain = FakeChain({"verdict": "buy", "reason": "Love it."})
+    got = shop.judge_find("wool coat $180", 180_00, 50_00, in_store(stocked), chain)
+    assert got.verdict == "skip" and "$50" in got.reason and "Love it." in got.reason
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "nope",
+        {"verdict": "definitely", "reason": "x"},
+        {"verdict": "buy", "reason": ""},
+        {"verdict": "buy", "reason": "x", "pairs_with": ["TOP-999"]},
+    ],
+)
+def test_a_bad_verdict_is_sent_back_then_the_rules_answer(stocked, answer):
+    chain = FakeChain(answer, answer)
+    got = shop.judge_find("white dress shirt", 40_00, 150_00, in_store(stocked), chain)
+    assert len(chain.prompts) == 2 and got.source == "rules" and len(got.warnings) == 2
+
+
+def test_rules_buy_what_fills_a_gap_at_a_fair_price(stocked):
+    got = shop.judge_find("white dress shirt", 40_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "buy" and got.source == "rules"
+
+
+def test_rules_count_a_piece_the_user_came_for(stocked):
+    got = shop.judge_find("olive chinos", 45_00, 150_00, in_store(stocked, "chinos"), None)
+    assert got.verdict == "buy"
+
+
+def test_rules_skip_a_third_of_the_same_thing(stocked):
+    stocked.add({"name": "Grey oxford", "category": "top", "colors": ["grey"]})
+    got = shop.judge_find("grey t-shirt", 15_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "skip" and set(got.similar) == {"TOP-002", "TOP-005"}
+
+
+def test_rules_skip_a_price_well_above_typical(stocked):
+    got = shop.judge_find("plain red tee", 120_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "skip" and "$70" in got.reason
+
+
+def test_rules_are_unsure_about_a_nice_extra(stocked):
+    got = shop.judge_find("red polo", 25_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "maybe"  # a plain top doesn't fill the formal-shirt gap
+
+
+# ---- `outfit shop` -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUTFIT_HOME", str(tmp_path))
+    closet = Closet(tmp_path / "data" / "closet.db")
+    for fields in CLOSET:
+        closet.add(fields)
+    closet.close()
+    return tmp_path
+
+
+def run(capsys, monkeypatch, argv, answers=()):
+    replies = iter(answers)
+
+    def fake_input(prompt=""):
+        print(prompt, end="")
+        try:
+            reply = next(replies)
+        except StopIteration:
+            raise EOFError from None
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    code = cli.main(["shop", *argv])
+    out = capsys.readouterr()
+    return code, out.out, out.err, list(replies)
+
+
+def saved(home):
+    files = sorted((home / "data" / "shopping").glob("*.md"))
+    return [f.read_text(encoding="utf-8") for f in files]
+
+
+def test_in_person_session_tracks_the_budget(home, capsys, monkeypatch):
+    code, out, err, left = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "Uniqlo, Target", "--want", "dress shirt",
+         "--no-llm"],
+        ["white dress shirt $40", "y", "red polo", "$20", "n", "gold jacket $900", ""],
+    )  # fmt: skip
+    assert code == 0, err
+    assert left == []  # the over-budget jacket never asked "buying it?"
+    assert "# Shopping in person: $100 budget" in out and "not live stock" in out
+    assert "BUY" in out and "MAYBE" in out and "SKIP" in out
+    assert "$60 left" in out and "over the $60 you have left" in out
+    report = saved(home)[0]
+    assert "Bought:" in report and "white dress shirt" in report and "$40" in report
+    assert "red polo" not in report and "Spent $40 of $100, $60 left" in report
+
+
+def test_in_person_session_keeps_purchases_after_ctrl_c(home, capsys, monkeypatch):
+    code, out, err, _ = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "Target", "--no-llm"],
+        ["white dress shirt $40", "y", KeyboardInterrupt()],
+    )
+    assert code == 0, err
+    assert "Spent $40 of $100" in saved(home)[0]
+
+
+def test_a_bad_price_is_asked_again_and_blank_skips_the_find(home, capsys, monkeypatch):
+    code, out, err, left = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "Target", "--no-llm"],
+        ["red polo", "cheap", "", "white dress shirt", "$30", "n", ""],
+    )
+    assert code == 0, err
+    assert left == [] and "enter an amount" in out and out.count("BUY") == 1
+
+
+def test_guided_online_without_suggestions_picks_stores(home, capsys, monkeypatch):
+    code, out, err, left = run(
+        capsys, monkeypatch, ["--no-llm"], ["o", "$150", "jeans, rain jacket", "n"]
+    )
+    assert code == 0, err
+    assert left == [] and "# Shopping online: $150 budget" in out
+    assert "https://www.uniqlo.com/us/en/search?q=jeans" in out and "store search" in out
+
+
+def test_online_suggestions_show_checked_product_links(home, capsys, monkeypatch):
+    chain = FakeChain({"picks": [pick(pairs_with=["TOP-001"])]}, name="claude")
+    monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+    monkeypatch.setattr(shop, "check_link", lambda url, domain, name: "ok")
+    code, out, err, _ = run(
+        capsys, monkeypatch, ["online", "--budget", "150", "--want", "jeans", "--suggest"]
+    )
+    assert code == 0, err
+    assert chain.web == [True]
+    assert PRODUCT in out and "page checked" in out and "$49.90" in out
+    assert "goes with TOP-001" in out and "Planned by claude" in out
+
+
+def test_online_no_suggest_never_calls_a_model(home, capsys, monkeypatch):
+    def no_chain(cfg, no_llm):
+        assert no_llm is True
+        return None
+
+    monkeypatch.setattr(cli, "make_chain", no_chain)
+    code, out, err, _ = run(
+        capsys, monkeypatch, ["online", "--budget", "150", "--want", "jeans", "--no-suggest"]
+    )
+    assert code == 0, err
+    assert "store search" in out
+
+
+def test_no_llm_suggestions_warn_that_direct_links_need_a_model(home, capsys, monkeypatch):
+    code, _, err, _ = run(
+        capsys, monkeypatch, ["online", "--budget", "150", "--want", "jeans", "--no-llm",
+                              "--suggest"]
+    )  # fmt: skip
+    assert code == 0 and "direct product links need" in err
+
+
+def test_reports_never_overwrite_each_other(home, capsys, monkeypatch):
+    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+    assert run(capsys, monkeypatch, argv)[0] == 0
+    assert run(capsys, monkeypatch, argv)[0] == 0
+    assert len(saved(home)) == 2
+
+
+@pytest.mark.parametrize(
+    ("argv", "answers", "message"),
+    [
+        (["online", "--budget", "free"], [], "enter an amount"),
+        (["online"], [], "enter an amount"),  # no answer at the budget prompt
+        ([], ["x"], "in-person or online"),
+        (["in-person", "--budget", "50"], [""], "at least one store"),
+        (["online", "--budget", "50", "--stores", "Target"], [], "only for in-person"),
+        (["in-person", "--budget", "50", "--stores", "Target", "--suggest"], [], "only for online"),
+    ],
+)
+def test_shop_errors(home, capsys, monkeypatch, argv, answers, message):
+    code, _, err, _ = run(capsys, monkeypatch, [*argv, "--no-llm"], answers)
+    assert code == 1 and message in err
+
+
+# ---- with API backends and other countries ------------------------------------------------
+
+
+def test_web_calls_never_reach_an_api_backend():
+    def no_post(*args, **kwargs):
+        raise AssertionError("API backends have no web search set up")
+
+    chain = llm.Chain.parse("anthropic", {"ANTHROPIC_API_KEY": "test-key"}, post=no_post)
+    with pytest.raises(llm.LLMError, match="web search"):
+        chain.ask_json("find a coat", web=True)
+
+
+def test_plain_calls_still_reach_an_api_backend():
+    reply = b'{"stop_reason": "end_turn", "content": [{"type": "text", "text": "{\\"ok\\": 1}"}]}'
+    chain = llm.Chain.parse(
+        "anthropic", {"ANTHROPIC_API_KEY": "test-key"}, post=lambda *a, **k: reply
+    )
+    assert chain.ask_json("hello") == {"ok": 1}
+
+
+def test_online_shopping_outside_the_us_says_the_stores_are_us(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_COUNTRY", "CA")
+    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+    code, _, err, _ = run(capsys, monkeypatch, argv)
+    assert code == 0 and "US retailers" in err
+
+
+def test_online_shopping_in_the_us_has_no_country_warning(home, capsys, monkeypatch):
+    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+    code, _, err, _ = run(capsys, monkeypatch, argv)
+    assert code == 0 and "US retailers" not in err
