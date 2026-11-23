@@ -19,6 +19,8 @@ from pathlib import Path
 BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
+WEB_BACKENDS = ("gemini", "claude")  # run with read-only web search; Copilot's isn't set up yet
+CLAUDE_WEB_TOOLS = "WebSearch,WebFetch"
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
 
@@ -94,10 +96,13 @@ class Backend:
     timeout: int = 300
 
     def command(
-        self, prompt: str, images: list[Path], cwd: Path | None = None
+        self, prompt: str, images: list[Path], cwd: Path | None = None, web: bool = False
     ) -> tuple[list[str], str | None]:
-        """(argv, stdin). Image paths are relative to cwd, the folder the call runs in."""
+        """(argv, stdin). Image paths are relative to cwd, the folder the call runs in. With
+        web=True the model may search the web but gets no shell or file-writing tools."""
         model = self.model or DEFAULT_MODELS.get(self.name)
+        if web and self.name not in WEB_BACKENDS:
+            raise LLMError(f"{self.name} has no web search set up")
         if self.name == "copilot":
             exe = shutil.which("copilot")
             if not exe:
@@ -115,6 +120,8 @@ class Backend:
             if len(prompt) > ARGV_PROMPT_LIMIT:
                 raise LLMError(f"prompt too long for agy ({len(prompt)} chars)")
             cmd = [exe, "--print-timeout", f"{self.timeout}s", "-p", prompt]
+            if web:  # plan mode can search but can't edit files or run commands
+                cmd[1:1] = ["--mode", "plan"]
             return ([exe, "--model", model] + cmd[1:] if model else cmd), None
         if self.name == "claude":
             exe = shutil.which("claude")
@@ -126,12 +133,14 @@ class Backend:
                 cmd += ["--tools", "Read", "--allowedTools", "Read", "--add-dir", str(base)]
                 listed = "\n".join(f"- {base / img}" for img in images)
                 prompt = f"First read these image files with the Read tool:\n{listed}\n\n{prompt}"
+            elif web:
+                cmd += ["--tools", CLAUDE_WEB_TOOLS, "--allowedTools", CLAUDE_WEB_TOOLS]
             else:
                 cmd += ["--tools", ""]
             return cmd + (["--model", model] if model else []), prompt
         raise LLMError(f"unknown LLM backend '{self.name}'")
 
-    def run(self, prompt: str, images: list[Path] | None = None) -> str:
+    def run(self, prompt: str, images: list[Path] | None = None, web: bool = False) -> str:
         images = list(images or [])
         with tempfile.TemporaryDirectory(prefix="outfit-") as tmp:
             # Copy images to simple names so no CLI trips over spaces or odd characters.
@@ -140,7 +149,7 @@ class Backend:
                 dest = Path(tmp) / f"image{n}{img.suffix.lower()}"
                 shutil.copyfile(img, dest)
                 local.append(Path(dest.name))
-            cmd, stdin = self.command(prompt, local, Path(tmp))
+            cmd, stdin = self.command(prompt, local, Path(tmp), web=web)
             try:
                 code, stdout, stderr = run_command(cmd, stdin, self.timeout, tmp)
             except subprocess.TimeoutExpired as e:
@@ -179,12 +188,15 @@ class Chain:
             raise LLMError("no LLM backends configured (set OUTFIT_LLM)")
         return cls(backends)
 
-    def ask_json(self, prompt: str, images: list[Path] | None = None):
+    def ask_json(self, prompt: str, images: list[Path] | None = None, web: bool = False):
+        backends = [b for b in self.backends if not web or b.name in WEB_BACKENDS]
+        if not backends:
+            raise LLMError(f"web search needs one of: {', '.join(WEB_BACKENDS)} (see OUTFIT_LLM)")
         errors = []
-        for b in self.backends:
+        for b in backends:
             self.calls[b.name] = self.calls.get(b.name, 0) + 1
             try:
-                result = extract_json(b.run(prompt, images))
+                result = extract_json(b.run(prompt, images, web=web))
             except LLMError as e:
                 errors.append(f"{b.name}: {e}")
                 continue
