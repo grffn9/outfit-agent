@@ -2,11 +2,12 @@
 
 import io
 import urllib.error
+from datetime import date
 from pathlib import Path
 
 import pytest
 
-from outfit_agent import links, llm
+from outfit_agent import links, llm, shop
 
 
 @pytest.mark.parametrize(
@@ -138,3 +139,140 @@ def test_fetch_gives_up_on_a_redirect_loop_and_network_errors():
     assert len(opener.urls) <= 6
     opener = FakeOpener(urllib.error.URLError("no route"))
     assert links.fetch_page(URL, "uniqlo.com", opener)[0] == 0
+
+
+# ---- money, stores and wants -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [("200", 20000), ("$200", 20000), ("$ 49.90", 4990), ("1,200.50", 120050), ("0.99", 99)],
+)
+def test_parse_money(text, cents):
+    assert shop.parse_money(text) == cents
+
+
+@pytest.mark.parametrize("text", ["", "0", "-5", "abc", "1e3", "12.345", "1,20", "nan", "inf"])
+def test_parse_money_rejects_anything_but_a_positive_amount(text):
+    with pytest.raises(shop.ShopError):
+        shop.parse_money(text)
+
+
+def test_money_formatting():
+    assert shop.money(20000) == "$200"
+    assert shop.money(4990) == "$49.90"
+    assert shop.money(120050) == "$1,200.50"
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [
+        ("navy chore coat $68", 6800),
+        ("wool scarf $ 24.50 on sale", 2450),
+        ("rain jacket 80 dollars", 8000),
+        ("Levi's 501 jeans", None),  # a model number isn't a price
+    ],
+)
+def test_price_in_text(text, cents):
+    assert shop.price_in_text(text) == cents
+
+
+def test_named_stores_match_the_catalog_and_unknown_ones_are_kept():
+    stores = shop.parse_stores("h&m, LL Bean, Bob's Thrift, H and M")
+    assert [s.name for s in stores] == ["H&M", "L.L.Bean", "Bob's Thrift"]
+    assert stores[1].domain == "llbean.com"
+    assert stores[2].domain == "" and stores[2].search_url("jeans") == ""
+
+
+def test_store_search_links_encode_the_query():
+    uniqlo = shop.find_store("uniqlo")
+    assert uniqlo.search_url("rain jacket & hat") == (
+        "https://www.uniqlo.com/us/en/search?q=rain+jacket+%26+hat"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "category"),
+    [
+        ("jeans", "bottom"),
+        ("winter coat", "outerwear"),
+        ("dress shirt", "top"),
+        ("dress shoes", "shoes"),
+        ("black dresses", "dress"),
+        ("t-shirts", "top"),
+        ("wool beanie", "accessory"),
+        ("chelsea boots", "shoes"),
+        ("navy blazer", "outerwear"),
+        ("mystery thing", "top"),
+    ],
+)
+def test_want_category(text, category):
+    assert shop.want_category(text) == category
+
+
+def test_parse_wants_splits_and_dedupes():
+    wants = shop.parse_wants("jeans, rain jacket and boots; Jeans")
+    assert [(w.kind, w.category) for w in wants] == [
+        ("jeans", "bottom"),
+        ("rain jacket", "outerwear"),
+        ("boots", "shoes"),
+    ]
+
+
+def test_gaps_in_a_full_closet_and_an_empty_one(stocked):
+    assert [g.kind for g in shop.wardrobe_gaps(stocked.items())] == ["dress shirt"]
+    kinds = {g.category for g in shop.wardrobe_gaps([])}
+    assert {"top", "bottom", "shoes", "outerwear", "layer"} <= kinds
+
+
+def test_gaps_notice_missing_rain_and_winter_coats(stocked):
+    stocked.set_status(["OUT-001", "OUT-002"], "retired")
+    kinds = [g.kind for g in shop.wardrobe_gaps(stocked.items())]
+    assert "rain jacket" in kinds and "warm winter coat" in kinds
+
+
+@pytest.mark.parametrize(
+    ("category", "share", "store"),
+    [
+        ("outerwear", 250_00, "L.L.Bean"),  # room for the best quality
+        ("outerwear", 110_00, "Uniqlo"),  # best quality that fits, not the priciest
+        ("outerwear", 60_00, "Old Navy"),
+        ("outerwear", 10_00, None),
+        ("shoes", 80_00, "Quince"),  # Uniqlo doesn't really do shoes
+    ],
+)
+def test_best_store_balances_quality_and_price(category, share, store):
+    pick = shop.best_store(category, share, list(shop.STORES))
+    assert (pick.name if pick else None) == store
+
+
+def request(mode="online", budget=150_00, stores=None, wants="", items=()):
+    return shop.ShopRequest(
+        mode=mode,
+        budget=budget,
+        items=list(items),
+        day=date(2026, 11, 23),
+        stores=list(stores) if stores is not None else list(shop.STORES),
+        wants=shop.parse_wants(wants),
+    )
+
+
+def test_offline_plan_uses_the_budget_without_going_over(stocked):
+    req = request(wants="jeans, rain jacket", items=stocked.items())
+    plan = shop.rules_plan(req)
+    assert [p.category for p in plan.picks] == ["bottom", "outerwear"]
+    assert plan.total <= req.budget and plan.total >= 120_00
+    assert plan.source == "rules"
+    assert all(p.link == "search" and p.url.startswith("https://") for p in plan.picks)
+
+
+def test_offline_in_person_plan_stays_in_the_named_stores():
+    req = request("in-person", 80_00, shop.parse_stores("Target"), "jeans, tee")
+    plan = shop.rules_plan(req)
+    assert {p.store for p in plan.picks} == {"Target"} and plan.total <= 80_00
+    assert all(p.url == "" for p in plan.picks)  # no links for a walk-in plan
+
+
+def test_offline_plan_says_what_a_tiny_budget_cannot_cover():
+    plan = shop.rules_plan(request(budget=5_00, wants="winter coat"))
+    assert plan.picks == [] and any("winter coat" in t for t in plan.tips)
