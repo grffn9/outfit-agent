@@ -8,7 +8,8 @@ Instructions for every AI coding agent in this repo: Claude Code, GitHub Copilot
 from the user's own closet using Open-Meteo weather, private ICS calendar feeds and outfit
 history. It also adds items from photos of clothes and tags, picks from a subset of items,
 and plans trip packing. LLM calls shell out to logged-in CLIs (Copilot, then Gemini via
-`agy`, Claude last); offline rules take over when none answers.
+`agy`, Claude last) or call model APIs with a key (Anthropic, OpenAI, Google); offline rules
+take over when none answers.
 
 ## Commands
 
@@ -23,7 +24,7 @@ and plans trip packing. LLM calls shell out to logged-in CLIs (Copilot, then Gem
 - `src/outfit_agent/`: `cli.py` commands, `db.py` SQLite closet/outfits/cache, `items.py` item
   model and field cleaning, `intake.py` photo/tag -> proposed item, `recommend.py` prompt,
   answer checking and offline rules, `pack.py` trips, `weather.py` Open-Meteo and ZIP lookup,
-  `events.py` ICS feeds, `llm.py` CLI backends, `render.py` text output, `notify.py` ntfy,
+  `events.py` ICS feeds, `llm.py` CLI and API backends, `render.py` text output, `notify.py` ntfy,
   `schedule.py` printed scheduler commands, `config.py` `.env` settings.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits and trips.
 

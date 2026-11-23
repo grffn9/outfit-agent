@@ -16,8 +16,9 @@ Each item gets a short ID like `TOP-003` or `SHO-001`, plus notes such as "runs 
 that every pick takes into account.
 
 It's a small Python CLI with a local SQLite database. LLM calls go through CLIs you're already
-logged in to (GitHub Copilot first, then Gemini through Antigravity `agy`, Claude last). If none
-answers, offline rules still pick a sensible outfit, so the morning run never comes back empty.
+logged in to (GitHub Copilot first, then Gemini through Antigravity `agy`, Claude last) or
+directly to a model API with your own key. If none answers, offline rules still pick a sensible
+outfit, so the morning run never comes back empty.
 
 ## Install
 
@@ -27,12 +28,36 @@ Needs [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 git clone <this repo> outfit-agent && cd outfit-agent
 uv sync
 cp .env.example .env    # then fill in OUTFIT_ZIP and OUTFIT_CALENDARS
-uv run outfit check     # tests the ZIP, each calendar feed and which LLM CLIs are installed
+uv run outfit check     # tests the ZIP, each calendar feed and which LLM backends are ready
 ```
 
 For photo intake and smarter picks, have at least one of these logged in: `copilot`
 ([GitHub Copilot CLI](https://github.com/features/copilot/cli)), `agy` (Antigravity, for
-Gemini) or `claude` (Claude Code).
+Gemini) or `claude` (Claude Code). No CLI? Use an API key instead.
+
+### API keys
+
+Add a key to `.env` and name the provider in `OUTFIT_LLM`. API and CLI backends mix in any
+order, and a missing key or failed call moves on to the next one:
+
+```bash
+OUTFIT_LLM=anthropic,copilot,google:gemini-3.6-flash
+ANTHROPIC_API_KEY=your-key
+GEMINI_API_KEY=your-key
+```
+
+| `OUTFIT_LLM` name | Key in `.env` | Get a key | Default model |
+| --- | --- | --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` | [Claude Console](https://platform.claude.com/settings/keys) | `claude-opus-5-5` |
+| `openai` | `OPENAI_API_KEY` | [OpenAI API keys](https://platform.openai.com/api-keys) | `gpt-6.2-sol` |
+| `google` | `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey) | `gemini-3.8-flash` |
+
+Use `name:model` to pick another model, such as `anthropic:claude-haiku-5-5`. Each call is billed
+to your provider account. `outfit check` shows `key set` or `key missing` without making a call.
+
+Photos go to the provider as base64. Anthropic takes up to 10 MB per encoded image, Gemini up to
+20 MB per request and no GIFs; a photo over the limit skips that backend. Keys in `.env` are not
+passed to the CLIs, so `claude` keeps using your login. A key exported in your shell still is.
 
 ### Calendars
 
@@ -181,7 +206,7 @@ when the calendar has a workout.
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
-`OUTFIT_PROFILE` (a line about your style), `OUTFIT_DAY` (hours you're out, default `7-22`),
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your style), `OUTFIT_DAY` (hours you're out, default `7-22`),
 `OUTFIT_TZ` (set it on a server that runs in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER` and
 `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
 `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
