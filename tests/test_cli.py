@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from outfit_agent import cli, schedule, serve, weather
+from outfit_agent import cli, notify, schedule, serve, weather
 from outfit_agent.db import Closet
 from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
 
@@ -75,6 +75,59 @@ def test_daily_pick_is_saved_and_shown_again(home, capsys):
     assert (home / "data" / "outfits" / "2026-11-24.md").read_text(encoding="utf-8").strip() in out
     code, again, _ = run(capsys, "today", "--date", "2026-11-24", "--no-llm")
     assert code == 0 and "already picked" in again
+
+
+def use_metric(home):
+    with (home / ".env").open("a", encoding="utf-8") as env:
+        env.write("OUTFIT_UNITS=metric\nOUTFIT_NTFY_TOPIC=test-topic\n")
+
+
+def test_metric_today_and_notification(home, capsys, monkeypatch):
+    use_metric(home)
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda *args: sent.append(args))
+    code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--notify")
+    assert code == 0, err
+    assert "3-3°C (feels -1 to -1°C)" in out and "121.9 mm" in out and "°F" not in out
+    body = sent[0][3]
+    assert "3-3°C (feels -1 to -1°C)" in body and "121.9 mm" in body and "°F" not in body
+
+
+def test_metric_with_and_check(home, capsys):
+    use_metric(home)
+    code, out, err = run(
+        capsys, "with", "grey crew", "BTM-001", "--date", "2026-11-24", "--no-llm", "--no-calendar"
+    )
+    assert code == 0, err
+    assert "3-3°C (feels -1 to -1°C)" in out and "°F" not in out
+    _, out, _ = run(capsys, "check")
+    assert "Weather today: 3-3°C (feels -1 to -1°C)" in out and "°F" not in out
+
+
+def test_metric_pack(home, capsys, monkeypatch):
+    use_metric(home)
+
+    def trip_weather(place, start, end, now, units="us"):
+        return [
+            weather.DayWeather(
+                start.isoformat(), 32, 50, 23, 41, 80, 0.5, 1.0, 20, None, "rain", units=units
+            )
+        ]
+
+    monkeypatch.setattr(weather, "trip_weather", trip_weather)
+    code, out, err = run(
+        capsys, "pack", "10115", "--from", "2026-12-01", "--to", "2026-12-01", "--no-llm"
+    )
+    assert code == 0, err
+    assert "0-10°C (feels -5 to 5°C)" in out and "12.7 mm" in out and "32 km/h" in out
+    assert "°F" not in out
+
+
+def test_bad_units_setting_is_an_error(home, capsys):
+    with (home / ".env").open("a", encoding="utf-8") as env:
+        env.write("OUTFIT_UNITS=kelvin\n")
+    code, _, err = run(capsys, "items")
+    assert code == 1 and "OUTFIT_UNITS" in err
 
 
 def test_logging_what_was_worn_feeds_history(home, capsys):
@@ -168,7 +221,7 @@ def test_add_without_llm_needs_name_and_category(home, capsys):
 
 
 def test_pack_offline(home, capsys, monkeypatch):
-    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today: [])
+    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today, units="us": [])
     code, out, err = run(
         capsys, "pack", "Burlington, VT", "--from", "2026-12-18", "--to", "2026-12-20", "--no-llm"
     )
@@ -227,7 +280,7 @@ def test_with_and_pack_take_a_style(home, capsys, monkeypatch):
     )
     assert code == 0, err
     assert "Style: preppy" in out and "TOP-001" in out and "BTM-002" in out
-    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today: [])
+    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today, units="us": [])
     code, out, err = run(
         capsys,
         "pack",

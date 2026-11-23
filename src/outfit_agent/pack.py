@@ -18,7 +18,7 @@ from .recommend import (
     item_lines,
     rules_outfit,
 )
-from .weather import DayWeather
+from .weather import DayWeather, unit_note
 
 
 @dataclass
@@ -97,6 +97,7 @@ def trip_prompt(trip: Trip, items: list[Item], history: list[Outfit]) -> str:
         about += f"\nIntended style: {trip.style}"
     style_rule = f"\n{STYLE_RULE}" if trip.style else ""
     span = f"{trip.start.isoformat()} to {trip.end.isoformat()} ({len(trip.dates())} days)"
+    units = f"{unit_note(trip.weather[0].units)}\n" if trip.weather else ""
     return f"""You are a practical personal stylist packing the user's trip from their own closet.
 
 Trip: {trip.destination}, {span}
@@ -104,7 +105,7 @@ Plans: {trip.plans or "not given"}
 {bag}{about}
 
 Day by day:
-{chr(10).join(lines)}
+{units}{chr(10).join(lines)}
 
 Closet (id | category | name | details | last worn | notes; items marked laundry must be
 washed before leaving):

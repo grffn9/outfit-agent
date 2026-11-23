@@ -203,7 +203,7 @@ light. Saved to `data/trips/`.
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
-- `--zip 10001` to use another place's weather for one run
+- `--zip 10001` to use another postal code's or place's weather for one run
 - `--style "dark academia"` on `today`, `with` and `pack` to aim for a look. Weather, formal
   events and item notes still come first. On `today` it picks again, unless the day is already
   logged as worn (add `--new` to replace it). For a style you always want, use `OUTFIT_PROFILE`.
@@ -227,7 +227,7 @@ matches, they say so and pick without it.
 
 ## Configuration
 
-All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
+All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
@@ -235,6 +235,25 @@ in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs 
 `outfit serve`) and `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other
 than this folder, set `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule`
 includes it in the job.
+
+### Outside the US
+
+```env
+OUTFIT_ZIP=10115
+OUTFIT_COUNTRY=DE
+OUTFIT_UNITS=metric
+```
+
+`OUTFIT_UNITS=metric` shows °C, km/h, mm and cm in `today`, `with`, `pack`, `check` and phone
+notifications, and tells the model which units it's reading. The offline rules work in one
+internal unit, so the same real temperature gets the same pick either way.
+
+`OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). Postal codes go to
+[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search.
+For the UK, Canada and the Netherlands only the first part of the code is looked up, so
+`SW1A 1AA` gives the weather for the `SW1A` area. Some codes aren't in either source (Irish
+Eircodes, for example): use a town name such as `Dublin, Ireland` instead, which works from any
+country.
 
 ## Develop
 
@@ -244,4 +263,4 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
-use); US ZIP lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
+use); postal code lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
