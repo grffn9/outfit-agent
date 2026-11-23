@@ -5,9 +5,13 @@ from __future__ import annotations
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .items import CATEGORIES, FORMALITY_HELP, WARMTH_HELP, Item, ItemError, clean_fields, describe
 from .llm import Chain, LLMError
+
+if TYPE_CHECKING:
+    from .db import Closet
 
 ANSWER_SHAPE = """{
   "name": "Navy Patagonia fleece",
@@ -131,3 +135,21 @@ def save_photos(images: list[Path], item_id: str, photos_dir: Path, start: int =
         shutil.copyfile(img, photos_dir / name)
         names.append(name)
     return names
+
+
+def add_item(closet: Closet, fields: dict, images: list[Path], photos_dir: Path) -> Item:
+    """Save a new item and copy its photos into the closet."""
+    item = closet.add(fields)
+    if images:
+        item = closet.update(item.id, {"photos": save_photos(images, item.id, photos_dir)})
+    return item
+
+
+def update_item(
+    closet: Closet, match: Item, fields: dict, images: list[Path], photos_dir: Path
+) -> Item:
+    """Merge a proposal into the item it matched and add the new photos after its old ones."""
+    update = merge_update(match, fields)
+    photos = save_photos(images, match.id, photos_dir, start=len(match.photos) + 1)
+    update["photos"] = match.photos + photos
+    return closet.update(match.id, update)

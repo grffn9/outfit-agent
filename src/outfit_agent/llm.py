@@ -21,6 +21,10 @@ DEFAULT_CHAIN = "copilot,gemini,claude"
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
+HEIC_HELP = (
+    "export it as JPEG first (iPhone: Settings > Camera > Formats > Most Compatible, "
+    "or share the photo as JPEG)"
+)
 
 
 class LLMError(RuntimeError):
@@ -222,10 +226,7 @@ def check_images(paths: list[Path]) -> list[Path]:
             raise LLMError(f"no such file: {p}")
         suffix = p.suffix.lower()
         if suffix in (".heic", ".heif"):
-            raise LLMError(
-                f"{p.name} is HEIC; export it as JPEG first (iPhone: Settings > Camera > "
-                "Formats > Most Compatible, or share the photo as JPEG)"
-            )
+            raise LLMError(f"{p.name} is HEIC; {HEIC_HELP}")
         if suffix not in IMAGE_TYPES:
             raise LLMError(f"{p.name}: use a .jpg, .png, .webp or .gif image")
         checked.append(p)
