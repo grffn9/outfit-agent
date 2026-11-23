@@ -16,7 +16,11 @@ from tests.conftest import CLOSET, FakeChain
     ("name", "exe", "expected"),
     [
         ("claude", "claude", ["--tools", "WebSearch,WebFetch"]),
-        ("gemini", "agy", ["--mode", "plan"]),
+        (
+            "gemini",
+            "agy",
+            ["--mode", "plan", "--settings", '{"permissions":{"deny":["command"]}}'],
+        ),
     ],
 )
 def test_web_calls_get_read_only_search_tools(name, exe, expected, monkeypatch):
@@ -368,6 +372,7 @@ def test_online_plan_searches_the_web_and_checks_each_link(stocked):
     assert "$150" in prompt and "jeans" in prompt and "uniqlo.com" in prompt
     assert "TOP-001" in prompt and "likes dark colors" in prompt
     assert "never put" in prompt.lower()  # search queries stay free of personal details
+    assert "never run commands" in prompt.lower()  # agy returns nothing after a denied command
     assert [p.link for p in plan.picks] == ["ok", "search", "unchecked"]
     assert plan.picks[1].url == "https://www.quince.com/search?q=Leather+boots"
     assert any("Leather boots" in w for w in plan.warnings)

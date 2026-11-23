@@ -37,6 +37,7 @@ DEFAULT_CHAIN = "copilot,gemini,claude"
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 WEB_BACKENDS = ("gemini", "claude")  # CLIs with read-only web search; others aren't set up yet
 CLAUDE_WEB_TOOLS = "WebSearch,WebFetch"
+AGY_WEB_SETTINGS = '{"permissions":{"deny":["command"]}}'
 IMAGE_MIME = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -161,8 +162,8 @@ class Backend:
             if len(prompt) > ARGV_PROMPT_LIMIT:
                 raise LLMError(f"prompt too long for agy ({len(prompt)} chars)")
             cmd = [exe, "--print-timeout", f"{self.timeout}s", "-p", prompt]
-            if web:  # plan mode can search but can't edit files or run commands
-                cmd[1:1] = ["--mode", "plan"]
+            if web:  # plan mode can search but can't edit files; commands are denied outright
+                cmd[1:1] = ["--mode", "plan", "--settings", AGY_WEB_SETTINGS]
             return ([exe, "--model", model] + cmd[1:] if model else cmd), None
         if self.name == "claude":
             exe = shutil.which("claude")
