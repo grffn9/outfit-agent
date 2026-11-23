@@ -19,7 +19,7 @@ from .intake import merge_update, propose, save_photos
 from .items import CATEGORIES, STATUSES, Item, ItemError, clean_fields, describe, parse_assignments
 from .llm import Chain, LLMError, _find_agy, check_images
 from .pack import Trip, plan_trip
-from .recommend import Context, Suggestion, SuggestionError, suggest
+from .recommend import Context, Suggestion, SuggestionError, clean_style, suggest
 
 
 class CLIError(RuntimeError):
@@ -71,12 +71,13 @@ def build_context(
     zip_code: str | None,
     occasion: str = "",
     use_calendar: bool = True,
+    style: str = "",
 ) -> Context:
     """Weather and calendar for the day. Either failing only produces a warning."""
     todays = []
     if use_calendar and cfg.calendars:
         todays = events.day_events(cfg.calendars, day, cache=closet, warn=warn, tz=cfg.tz)
-    ctx = Context(day=day, events=todays, occasion=occasion, profile=cfg.profile)
+    ctx = Context(day=day, events=todays, occasion=occasion, profile=cfg.profile, style=style)
     try:
         place = resolve_place(cfg, closet, zip_code)
         ctx.place = place.name
@@ -117,8 +118,11 @@ def _push(cfg: Config, closet: Closet, sug: Suggestion, day: date, wx) -> None:
 
 def cmd_today(args, cfg: Config, closet: Closet) -> None:
     day = parse_day(args.date, today(cfg))
+    style = clean_style(args.style)
     existing = closet.outfit_for(day)
-    if existing and not args.new:
+    if existing and style and not args.new and existing.status == "worn":
+        raise CLIError(f"{day}'s outfit is already logged as worn; add --new to replace it")
+    if existing and not args.new and not style:  # a new style is a request to pick again
         sug = Suggestion(
             existing.items,
             existing.bring,
@@ -135,7 +139,7 @@ def cmd_today(args, cfg: Config, closet: Closet) -> None:
     items = closet.items()
     if not items:
         raise CLIError("your closet is empty: add items with `outfit add photo.jpg`")
-    ctx = build_context(cfg, closet, day, args.zip)
+    ctx = build_context(cfg, closet, day, args.zip, style=style)
     history = closet.history(day)
     sug = suggest(ctx, items, history, make_chain(cfg, args.no_llm))
     _show_warnings(sug)
@@ -162,9 +166,16 @@ def cmd_today(args, cfg: Config, closet: Closet) -> None:
 
 def cmd_with(args, cfg: Config, closet: Closet) -> None:
     day = parse_day(args.date, today(cfg))
+    style = clean_style(args.style)
     chosen = [closet.resolve(ref) for ref in args.items]
     ctx = build_context(
-        cfg, closet, day, args.zip, occasion=args.occasion or "", use_calendar=not args.no_calendar
+        cfg,
+        closet,
+        day,
+        args.zip,
+        occasion=args.occasion or "",
+        use_calendar=not args.no_calendar,
+        style=style,
     )
     sug = suggest(ctx, chosen, closet.history(day), make_chain(cfg, args.no_llm), restricted=True)
     _show_warnings(sug)
@@ -357,6 +368,7 @@ def cmd_status(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_pack(args, cfg: Config, closet: Closet) -> None:
+    style = clean_style(args.style)
     now = today(cfg)
     start, end = parse_day(args.start, now), parse_day(args.end, now)
     if end < start:
@@ -383,6 +395,7 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
         weather=forecast,
         events=trip_events,
         profile=cfg.profile,
+        style=style,
     )
     items = closet.items(("available", "laundry"))
     plan = plan_trip(trip, items, closet.history(start), make_chain(cfg, args.no_llm))
@@ -459,11 +472,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    def style_opt(sp):
+        sp.add_argument("--style", help="the look you're going for, e.g. 'preppy' or 'all black'")
+
     def day_opts(sp, zip_opt: bool = True):
         sp.add_argument("--date", help="YYYY-MM-DD, today or tomorrow (default: today)")
         if zip_opt:
             sp.add_argument("--zip", help="ZIP or place for weather (default: OUTFIT_ZIP)")
         sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
+        style_opt(sp)
 
     sp = sub.add_parser("today", help="pick today's outfit (the daily run)")
     day_opts(sp)
@@ -487,6 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--carry-on", action="store_true", help="pack light")
     sp.add_argument("--no-calendar", action="store_true", help="ignore the calendar")
     sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
+    style_opt(sp)
     sp.set_defaults(func=cmd_pack)
 
     sp = sub.add_parser("add", help="add an item from photos of it and/or its tags")
