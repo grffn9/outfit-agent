@@ -181,6 +181,7 @@ class Want:
     kind: str
     category: str
     reason: str = ""
+    keywords: tuple[str, ...] = ()  # a find must mention one to fill this gap; empty: any piece
 
 
 def _clean(value: object) -> str:
@@ -218,12 +219,33 @@ def wardrobe_gaps(items: list[Item]) -> list[Want]:
     ]
     outer = [it for it in items if it.category == "outerwear"]
     if not any(it.waterproof for it in outer):
-        gaps.append(Want("rain jacket", "outerwear", "nothing in the closet keeps the rain off"))
+        gaps.append(
+            Want(
+                "rain jacket",
+                "outerwear",
+                "nothing in the closet keeps the rain off",
+                ("rain", "waterproof", "shell"),
+            )
+        )
     if not any(it.warmth >= 4 for it in outer):
-        gaps.append(Want("warm winter coat", "outerwear", "no coat for the coldest days"))
+        gaps.append(
+            Want(
+                "warm winter coat",
+                "outerwear",
+                "no coat for the coldest days",
+                ("winter", "parka", "puffer", "down", "wool"),
+            )
+        )
     if not any(it.formality >= 4 for it in items):
-        gaps.append(Want("dress shirt", "top", "nothing for an interview or formal event"))
-    return gaps or [Want("versatile top", "top", "a fresh piece to rotate in")]
+        gaps.append(
+            Want(
+                "dress shirt",
+                "top",
+                "nothing for an interview or formal event",
+                ("dress", "oxford", "button", "formal"),
+            )
+        )
+    return gaps or [Want("versatile top", "top", "a fresh piece to rotate in", ("versatile",))]
 
 
 def style_colors(items: list[Item], limit: int = 3) -> list[str]:
@@ -480,3 +502,111 @@ def plan_shopping(req: ShopRequest, chain: Chain | None, check=check_link) -> Sh
     plan = rules_plan(req)
     plan.warnings = warnings + plan.warnings
     return plan
+
+
+# ---- is this find worth it? --------------------------------------------------------------
+
+
+VERDICTS = ("buy", "maybe", "skip")
+VERDICT_SHAPE = (
+    '{"verdict": "buy", "reason": "one or two short sentences", "pairs_with": ["BTM-001"], '
+    '"similar": ["TOP-002"]}'
+)
+
+
+@dataclass
+class Verdict:
+    verdict: str  # buy | maybe | skip
+    reason: str
+    pairs_with: list[str] = field(default_factory=list)
+    similar: list[str] = field(default_factory=list)
+    source: str = ""
+    warnings: list[str] = field(default_factory=list)
+
+
+def judge_prompt(find: str, price: int, remaining: int, req: ShopRequest) -> str:
+    return f"""You are a practical personal shopper standing next to the user in a store.
+They found: {find}
+Price: {money(price)}. They have {money(remaining)} left of this trip's budget.
+
+{_shopper_lines(req)}
+
+Is it worth buying, given their style and what they already own? Weigh how much it would be
+worn, how many outfits it makes with the closet, whether it duplicates something, and whether
+the price is fair for what it is.
+
+verdict is one of: {", ".join(VERDICTS)}. pairs_with and similar use only closet IDs.
+
+Reply with ONLY a JSON object: {VERDICT_SHAPE}"""
+
+
+def check_verdict(answer: object, req: ShopRequest) -> Verdict:
+    if not isinstance(answer, dict):
+        raise ShopError("answer is not a JSON object")
+    verdict = str(answer.get("verdict") or "").strip().lower()
+    if verdict not in VERDICTS:
+        raise ShopError(f"verdict must be one of {', '.join(VERDICTS)}")
+    reason = _clean(answer.get("reason"))
+    if not reason:
+        raise ShopError("the verdict has no reason")
+    return Verdict(
+        verdict,
+        reason,
+        pairs_with=_check_ids(answer.get("pairs_with"), req),
+        similar=_check_ids(answer.get("similar"), req),
+    )
+
+
+def rules_verdict(find: str, price: int, req: ShopRequest) -> Verdict:
+    category = want_category(find)
+    words = set(re.findall(r"[a-z]+", find.lower()))
+    similar = [it.id for it in req.items if it.category == category and words & set(it.colors)]
+    wanted = any(w.category == category for w in req.wants) or any(
+        g.category == category and (not g.keywords or words & set(g.keywords))
+        for g in wardrobe_gaps(req.items)
+    )
+    high = TYPICAL[category][2] * 100
+
+    def answer(verdict: str, reason: str) -> Verdict:
+        return Verdict(verdict, reason, similar=similar, source="rules")
+
+    if price > high:
+        return answer("skip", f"Even good ones usually cost about {money(high)} or less.")
+    if len(similar) >= 2:
+        return answer("skip", f"You already own {len(similar)} like it.")
+    if wanted:
+        close = " It's close to one you own, so check they differ." if similar else ""
+        return answer("buy", f"It's something your closet needs, at a fair price.{close}")
+    if similar:
+        return answer("maybe", "You have one like it, so only buy it if this one is better.")
+    return answer("maybe", "A fair price, but your closet doesn't need it. Buy it if you love it.")
+
+
+def judge_find(
+    find: str, price: int, remaining: int, req: ShopRequest, chain: Chain | None
+) -> Verdict:
+    """The model's verdict (one retry), else the rules'. Over budget is always a skip."""
+    warnings: list[str] = []
+    verdict = None
+    if chain is not None:
+        prompt = judge_prompt(find, price, remaining, req)
+        for attempt in range(2):
+            try:
+                verdict = check_verdict(chain.ask_json(prompt), req)
+                verdict.source = chain.last_backend
+                break
+            except SuggestionError as e:
+                warnings.append(f"model answer rejected: {e}")
+                if attempt == 0:
+                    prompt += f"\n\nYour previous answer was invalid ({e}). Answer again."
+            except LLMError as e:
+                warnings.append(str(e))
+                break
+    verdict = verdict or rules_verdict(find, price, req)
+    verdict.warnings = warnings
+    if price > remaining:
+        verdict.verdict = "skip"
+        verdict.reason = (
+            f"At {money(price)} it's over the {money(remaining)} you have left. {verdict.reason}"
+        )
+    return verdict

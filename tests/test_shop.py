@@ -397,3 +397,76 @@ def test_no_llm_answer_falls_back_to_the_rules(stocked):
     req = request(wants="jeans", items=stocked.items())
     plan = shop.plan_shopping(req, FakeChain(llm.LLMError("all failed")))
     assert plan.source == "rules" and plan.picks and "all failed" in plan.warnings[0]
+
+
+# ---- is this find worth it? --------------------------------------------------------------
+
+
+def in_store(stocked, wants=""):
+    req = request("in-person", 200_00, shop.parse_stores("Uniqlo"), wants, stocked.items())
+    req.profile = "mostly casual"
+    return req
+
+
+def test_model_verdict_is_checked_against_the_closet(stocked):
+    req = in_store(stocked)
+    answer = {
+        "verdict": "BUY",
+        "reason": "Fills your formal gap\x1b[0m.",
+        "pairs_with": ["btm-002"],
+        "similar": ["top-001"],
+    }
+    chain = FakeChain(answer, name="claude")
+    got = shop.judge_find("white dress shirt $40", 40_00, 150_00, req, chain)
+    assert (got.verdict, got.pairs_with, got.similar) == ("buy", ["BTM-002"], ["TOP-001"])
+    assert got.source == "claude" and "\x1b" not in got.reason
+    prompt = chain.prompts[0]
+    assert "white dress shirt" in prompt and "$40" in prompt and "$150" in prompt
+    assert "TOP-001" in prompt and "mostly casual" in prompt and chain.web == [False]
+
+
+def test_a_find_over_the_remaining_budget_is_always_a_skip(stocked):
+    chain = FakeChain({"verdict": "buy", "reason": "Love it."})
+    got = shop.judge_find("wool coat $180", 180_00, 50_00, in_store(stocked), chain)
+    assert got.verdict == "skip" and "$50" in got.reason and "Love it." in got.reason
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "nope",
+        {"verdict": "definitely", "reason": "x"},
+        {"verdict": "buy", "reason": ""},
+        {"verdict": "buy", "reason": "x", "pairs_with": ["TOP-999"]},
+    ],
+)
+def test_a_bad_verdict_is_sent_back_then_the_rules_answer(stocked, answer):
+    chain = FakeChain(answer, answer)
+    got = shop.judge_find("white dress shirt", 40_00, 150_00, in_store(stocked), chain)
+    assert len(chain.prompts) == 2 and got.source == "rules" and len(got.warnings) == 2
+
+
+def test_rules_buy_what_fills_a_gap_at_a_fair_price(stocked):
+    got = shop.judge_find("white dress shirt", 40_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "buy" and got.source == "rules"
+
+
+def test_rules_count_a_piece_the_user_came_for(stocked):
+    got = shop.judge_find("olive chinos", 45_00, 150_00, in_store(stocked, "chinos"), None)
+    assert got.verdict == "buy"
+
+
+def test_rules_skip_a_third_of_the_same_thing(stocked):
+    stocked.add({"name": "Grey oxford", "category": "top", "colors": ["grey"]})
+    got = shop.judge_find("grey t-shirt", 15_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "skip" and set(got.similar) == {"TOP-002", "TOP-005"}
+
+
+def test_rules_skip_a_price_well_above_typical(stocked):
+    got = shop.judge_find("plain red tee", 120_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "skip" and "$70" in got.reason
+
+
+def test_rules_are_unsure_about_a_nice_extra(stocked):
+    got = shop.judge_find("red polo", 25_00, 150_00, in_store(stocked), None)
+    assert got.verdict == "maybe"  # a plain top doesn't fill the formal-shirt gap
