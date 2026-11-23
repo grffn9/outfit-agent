@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from outfit_agent import cli, schedule, weather
+from outfit_agent import cli, schedule, serve, weather
 from outfit_agent.db import Closet
 from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
 
@@ -43,6 +43,28 @@ def run(capsys, *argv):
     code = cli.main(list(argv))
     out = capsys.readouterr()
     return code, out.out, out.err
+
+
+def test_serve_needs_a_token(home, capsys):
+    code, _, err = run(capsys, "serve", "--host", "127.0.0.1")
+    assert code == 1 and "OUTFIT_SERVE_TOKEN" in err
+
+
+def test_serve_refuses_a_public_address(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+    code, _, err = run(capsys, "serve", "--host", "0.0.0.0")
+    assert code == 1 and "0.0.0.0" in err
+
+
+def test_serve_listens_on_the_lan_address_by_default(home, capsys, monkeypatch):
+    token = "correct-horse-battery-staple"
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", token)
+    monkeypatch.setattr(serve, "lan_address", lambda: "192.168.1.20")
+    calls = []
+    monkeypatch.setattr(serve, "run", lambda app, host, port: calls.append((host, port)))
+    code, out, err = run(capsys, "serve", "--port", "9000")
+    assert code == 0, err
+    assert calls == [("192.168.1.20", 9000)] and token not in out + err
 
 
 def test_daily_pick_is_saved_and_shown_again(home, capsys):
@@ -153,6 +175,78 @@ def test_pack_offline(home, capsys, monkeypatch):
     assert code == 0, err
     assert "# Packing for Springfield, MA" in out and "Day by day:" in out
     assert list((home / "data" / "trips").glob("2026-12-18-*.md"))
+
+
+def test_today_with_a_style_is_shown_and_saved(home, capsys):
+    code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
+    assert code == 0, err
+    assert "Style: preppy" in out and "TOP-001 White oxford shirt" in out
+    saved = (home / "data" / "outfits" / "2026-11-24.md").read_text(encoding="utf-8")
+    assert "Style: preppy" in saved
+
+
+def test_style_repicks_a_planned_outfit(home, capsys):
+    run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
+    assert code == 0, err
+    assert "already picked" not in out and "Style: preppy" in out
+
+
+def test_blank_style_keeps_the_saved_pick(home, capsys):
+    run(capsys, "today", "--date", "2026-11-24", "--no-llm")
+    code, out, _ = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "  ")
+    assert code == 0 and "already picked" in out
+
+
+def test_style_does_not_replace_a_worn_outfit_without_new(home, capsys):
+    run(capsys, "wore", "TOP-003", "jeans", "white sneakers", "--date", "2026-11-24")
+    args = ("today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
+    code, _, err = run(capsys, *args)
+    assert code == 1 and "--new" in err
+    closet = Closet(home / "data" / "closet.db")
+    assert closet.outfit_for("2026-11-24").items == ["TOP-003", "BTM-001", "SHO-001"]
+    closet.close()
+    code, out, err = run(capsys, *args, "--new")
+    assert code == 0 and "Style: preppy" in out, err
+
+
+def test_with_and_pack_take_a_style(home, capsys, monkeypatch):
+    code, out, err = run(
+        capsys,
+        "with",
+        "TOP-001",
+        "TOP-002",
+        "BTM-001",
+        "BTM-002",
+        "--date",
+        "2026-11-24",
+        "--no-llm",
+        "--no-calendar",
+        "--style",
+        "preppy",
+    )
+    assert code == 0, err
+    assert "Style: preppy" in out and "TOP-001" in out and "BTM-002" in out
+    monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today: [])
+    code, out, err = run(
+        capsys,
+        "pack",
+        "Burlington, VT",
+        "--from",
+        "2026-12-18",
+        "--to",
+        "2026-12-19",
+        "--no-llm",
+        "--style",
+        "preppy",
+    )
+    assert code == 0, err
+    assert "Style: preppy" in out
+
+
+def test_overlong_style_is_an_error(home, capsys):
+    code, _, err = run(capsys, "today", "--no-llm", "--style", "x" * 201)
+    assert code == 1 and "200 characters" in err
 
 
 @pytest.mark.parametrize(

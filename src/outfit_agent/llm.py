@@ -58,6 +58,10 @@ ANTHROPIC_FALLBACK_MODELS = {
     "claude-opus-5",
     "claude-sonnet-5-5",
 }
+HEIC_HELP = (
+    "export it as JPEG first (iPhone: Settings > Camera > Formats > Most Compatible, "
+    "or share the photo as JPEG)"
+)
 
 
 class LLMError(RuntimeError):
@@ -416,10 +420,7 @@ def check_images(paths: list[Path]) -> list[Path]:
             raise LLMError(f"no such file: {p}")
         suffix = p.suffix.lower()
         if suffix in (".heic", ".heif"):
-            raise LLMError(
-                f"{p.name} is HEIC; export it as JPEG first (iPhone: Settings > Camera > "
-                "Formats > Most Compatible, or share the photo as JPEG)"
-            )
+            raise LLMError(f"{p.name} is HEIC; {HEIC_HELP}")
         if suffix not in IMAGE_TYPES:
             raise LLMError(f"{p.name}: use a .jpg, .png, .webp or .gif image")
         checked.append(p)

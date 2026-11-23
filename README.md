@@ -149,6 +149,24 @@ Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any 
 `--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
 exporting as JPEG first.
 
+#### From your phone
+
+Set `OUTFIT_SERVE_TOKEN` in `.env` (`.env.example` has a command that makes one), then:
+
+```bash
+uv run outfit serve
+```
+
+Open the printed address on a phone on the same network and sign in with the token. Send photos
+of the item or its tags and/or a description, wait for the model (usually 30-40 seconds, with a
+progress page), then add it, fix any field first, update the existing item it matched, or cancel.
+If no model answers, you can type the item in and keep the photos.
+
+The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
+and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
+use it on a network you trust. The first run on Windows may ask to allow it through the firewall.
+HEIC photos are rejected with directions for switching to JPEG.
+
 Manage the closet:
 
 ```bash
@@ -186,6 +204,9 @@ light. Saved to `data/trips/`.
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
 - `--zip 10001` to use another place's weather for one run
+- `--style "dark academia"` on `today`, `with` and `pack` to aim for a look. Weather, formal
+  events and item notes still come first. On `today` it picks again, unless the day is already
+  logged as worn (add `--new` to replace it). For a style you always want, use `OUTFIT_PROFILE`.
 - `--no-llm` to use only the offline rules
 
 ## How it decides
@@ -200,16 +221,20 @@ The offline rules match warmth to the feels-like temperature (erring warm when i
 formality to the day (interview > work > class > free day), prefer waterproof outerwear and
 shoes in rain or snow, add a layer below 62°F and outerwear below 50°F or in rain, skip any top
 worn in the last 3 days and any top-and-bottom pair from the last 2 weeks, and pack gym clothes
-when the calendar has a workout.
+when the calendar has a workout. For `--style` they know common styles (preppy, streetwear,
+minimalist...) and match your words against item names, colors and materials; if nothing
+matches, they say so and pick without it.
 
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your style), `OUTFIT_DAY` (hours you're out, default `7-22`),
-`OUTFIT_TZ` (set it on a server that runs in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER` and
-`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
-`OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
+style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
+in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs in to
+`outfit serve`) and `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other
+than this folder, set `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule`
+includes it in the job.
 
 ## Develop
 
