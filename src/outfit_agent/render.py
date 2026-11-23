@@ -7,6 +7,7 @@ from datetime import date
 from .items import Item, describe
 from .pack import TripPlan
 from .recommend import Context, Suggestion
+from .shop import ShopPlan, Verdict, money
 from .weather import DayWeather
 
 
@@ -87,6 +88,63 @@ def trip(plan: TripPlan, items: dict[str, Item], weather: list[DayWeather]) -> s
         lines += ["", "Tips:"] + [f"- {t}" for t in plan.tips]
     if plan.source:
         lines += ["", f"Planned by {plan.source}."]
+    return "\n".join(lines)
+
+
+LINK_NOTES = {
+    "ok": "page checked",
+    "unchecked": "couldn't confirm this page, so check it before buying",
+    "search": "store search",
+}
+
+
+def shopping(plan: ShopPlan) -> str:
+    where = "in person" if plan.mode == "in-person" else "online"
+    lines = [f"# Shopping {where}: {money(plan.budget)} budget"]
+    if plan.mode == "in-person":
+        lines += [
+            f"Stores: {', '.join(plan.stores)}",
+            "Likely finds from what these stores usually carry, not live stock.",
+        ]
+    for store in dict.fromkeys(p.store for p in plan.picks):
+        lines += ["", f"{store}:"]
+        for p in (p for p in plan.picks if p.store == store):
+            why = f": {p.why}" if p.why else ""
+            pairs = f" (goes with {', '.join(p.pairs_with)})" if p.pairs_with else ""
+            lines.append(f"- {p.name}, about {money(p.price)}{why}{pairs}")
+            if p.url:
+                lines.append(f"  {p.url} ({LINK_NOTES.get(p.link, 'unchecked')})")
+    if not plan.picks:
+        lines += ["", "Nothing fits this budget at these stores."]
+    left = plan.budget - plan.total
+    lines += [
+        "",
+        f"Plan: about {money(plan.total)} of {money(plan.budget)}, {money(left)} left, "
+        "before tax and shipping.",
+    ]
+    if plan.tips:
+        lines += ["", "Tips:"] + [f"- {t}" for t in plan.tips]
+    if plan.source:
+        lines += ["", f"Planned by {plan.source}."]
+    return "\n".join(lines)
+
+
+def shopping_verdict(verdict: Verdict, items: dict[str, Item]) -> str:
+    def labels(ids: list[str]) -> str:
+        return ", ".join(items[i].label() if i in items else i for i in ids)
+
+    lines = [f"{verdict.verdict.upper()}: {verdict.reason}"]
+    if verdict.pairs_with:
+        lines.append(f"  Goes with: {labels(verdict.pairs_with)}")
+    if verdict.similar:
+        lines.append(f"  Similar to: {labels(verdict.similar)}")
+    return "\n".join(lines)
+
+
+def shopping_receipt(budget: int, bought: list[tuple[str, int]]) -> str:
+    spent = sum(price for _, price in bought)
+    lines = ["Bought:"] + [f"- {name}, {money(price)}" for name, price in bought] if bought else []
+    lines.append(f"Spent {money(spent)} of {money(budget)}, {money(budget - spent)} left.")
     return "\n".join(lines)
 
 

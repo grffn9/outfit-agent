@@ -1,4 +1,4 @@
-"""`outfit` command line: daily pick, closet intake and edits, what-I-have, trip packing."""
+"""`outfit` command line: daily pick, closet intake and edits, what-I-have, trips, shopping."""
 
 from __future__ import annotations
 
@@ -20,6 +20,20 @@ from .items import CATEGORIES, STATUSES, Item, ItemError, clean_fields, describe
 from .llm import Chain, LLMError, _find_agy, check_images
 from .pack import Trip, plan_trip
 from .recommend import Context, Suggestion, SuggestionError, suggest
+from .shop import (
+    MODES,
+    STORES,
+    ShopError,
+    ShopRequest,
+    judge_find,
+    money,
+    parse_money,
+    parse_stores,
+    parse_wants,
+    plan_shopping,
+    price_in_text,
+    without_price,
+)
 
 
 class CLIError(RuntimeError):
@@ -396,6 +410,117 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
     print(f"\nSaved to {path}")
 
 
+def _ask_text(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def _shop_mode(value: str | None) -> str:
+    if value:
+        return value
+    answer = _ask("Shopping [i]n-person or [o]nline? ")
+    if answer in ("i", "in-person", "in person", "store"):
+        return "in-person"
+    if answer in ("o", "online"):
+        return "online"
+    raise CLIError("choose in-person or online")
+
+
+def _shop_finds(req: ShopRequest, chain: Chain | None, items: dict[str, Item]) -> list:
+    """The in-store loop: judge each find, track what's bought. Ctrl+C ends it and keeps it."""
+    bought: list[tuple[str, int]] = []
+    remaining = req.budget
+    print('\nIn the store, type what you find with its price, like "navy chore coat $68".')
+    print("A blank line finishes.")
+    try:
+        while find := _ask_text("found> "):
+            price = price_in_text(find)
+            while price is None:
+                text = _ask_text("Price? (blank to skip this one) ")
+                if not text:
+                    break
+                try:
+                    price = parse_money(text)
+                except ShopError as e:
+                    print(f"  {e}")
+            if price is None:
+                continue
+            verdict = judge_find(find, price, remaining, req, chain)
+            _show_warnings(verdict)
+            print(render.shopping_verdict(verdict, items))
+            if price <= remaining and _ask("Buying it? [y/N] ") in ("y", "yes"):
+                bought.append((without_price(find), price))
+                remaining -= price
+                print(f"{money(remaining)} left of {money(req.budget)}.")
+    except KeyboardInterrupt:
+        print()
+    return bought
+
+
+def _shop_path(cfg: Config, day: date, mode: str) -> Path:
+    cfg.shopping_dir.mkdir(parents=True, exist_ok=True)
+    path = cfg.shopping_dir / f"{day.isoformat()}-{mode}.md"
+    n = 2
+    while path.exists():
+        path = cfg.shopping_dir / f"{day.isoformat()}-{mode}-{n}.md"
+        n += 1
+    return path
+
+
+def cmd_shop(args, cfg: Config, closet: Closet) -> None:
+    mode = _shop_mode(args.mode)
+    if mode == "online" and args.stores:
+        raise CLIError("--stores is only for in-person shopping; online picks the stores for you")
+    if mode == "in-person" and args.suggest is not None:
+        raise CLIError("--suggest and --no-suggest are only for online shopping")
+    budget = parse_money(args.budget or _ask_text("How much do you want to spend? "))
+    wanted = args.want or ""
+    suggestions = True
+    if mode == "in-person":
+        stores = parse_stores(args.stores or _ask_text("Which stores? (commas between them) "))
+        if not stores:
+            raise CLIError("name at least one store")
+    else:
+        stores = list(STORES)
+        if args.want is None:
+            wanted = _ask_text("What kinds of clothes? (blank: what your closet needs) ")
+        suggestions = args.suggest
+        if suggestions is None:
+            suggestions = _ask("Want specific products with links? [Y/n] ") not in ("n", "no")
+        if suggestions and args.no_llm:
+            warn("direct product links need an LLM; showing store searches instead")
+    day = today(cfg)
+    req = ShopRequest(
+        mode=mode,
+        budget=budget,
+        items=closet.items(("available", "laundry", "away")),
+        day=day,
+        stores=stores,
+        wants=parse_wants(wanted),
+        history=closet.history(day),
+        profile=cfg.profile,
+    )
+    chain = make_chain(cfg, args.no_llm or not suggestions)
+    if chain is not None:
+        print("Searching store sites..." if mode == "online" else "Thinking about these stores...")
+    plan = plan_shopping(req, chain)
+    _show_warnings(plan)
+    text = render.shopping(plan)
+    print(text)
+    if mode == "in-person":
+        bought = _shop_finds(req, chain, _by_id(closet))
+        receipt = render.shopping_receipt(budget, bought)
+        text += f"\n\n{receipt}"
+        print(f"\n{receipt}")
+        if bought:
+            print('Add what you bought with `outfit add photo.jpg` or `outfit add --text "..."`.')
+    path = _shop_path(cfg, day, mode)
+    path.write_text(text + "\n", encoding="utf-8")
+    print(f"\nSaved to {path}")
+
+
 def cmd_check(args, cfg: Config, closet: Closet) -> None:
     ok = True
     print(f"Data folder: {cfg.data}")
@@ -488,6 +613,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-calendar", action="store_true", help="ignore the calendar")
     sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
     sp.set_defaults(func=cmd_pack)
+
+    sp = sub.add_parser("shop", help="spend a budget well, in stores or online")
+    sp.add_argument("mode", nargs="?", choices=MODES, help="asked if you leave it out")
+    sp.add_argument("--budget", help="how much you want to spend, e.g. 200")
+    sp.add_argument("--stores", help="in-person: the stores you're going to, comma-separated")
+    sp.add_argument("--want", help="kinds of clothes, e.g. 'jeans, rain jacket'")
+    sp.add_argument(
+        "--suggest",
+        action=argparse.BooleanOptionalAction,
+        help="online: find specific products with links, or only choose stores",
+    )
+    sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
+    sp.set_defaults(func=cmd_shop)
 
     sp = sub.add_parser("add", help="add an item from photos of it and/or its tags")
     sp.add_argument("photos", nargs="*", help=".jpg/.png/.webp photos of the item or its tags")

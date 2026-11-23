@@ -81,6 +81,10 @@ def price_in_text(text: str) -> int | None:
     return None
 
 
+def without_price(text: str) -> str:
+    return _clean(_PRICE_IN_TEXT.sub(" ", text)).strip(" ,-:")
+
+
 # ---- stores ------------------------------------------------------------------------------
 
 
@@ -460,8 +464,9 @@ def check_plan_answer(answer: object, req: ShopRequest) -> ShopPlan:
     return plan
 
 
-def attach_links(plan: ShopPlan, req: ShopRequest, check=check_link) -> None:
+def attach_links(plan: ShopPlan, req: ShopRequest, check=None) -> None:
     """Keep links whose page is there (or can't be checked); swap dead ones for a store search."""
+    check = check or check_link
     stores = {s.name: s for s in req.stores}
 
     def status(pick: Pick) -> str:
@@ -478,7 +483,7 @@ def attach_links(plan: ShopPlan, req: ShopRequest, check=check_link) -> None:
         pick.url, pick.link = stores[pick.store].search_url(pick.name), "search"
 
 
-def plan_shopping(req: ShopRequest, chain: Chain | None, check=check_link) -> ShopPlan:
+def plan_shopping(req: ShopRequest, chain: Chain | None, check=None) -> ShopPlan:
     """The model's plan (one retry if it breaks the rules), else the offline rules' plan."""
     warnings: list[str] = []
     if chain is not None:
@@ -561,7 +566,12 @@ def rules_verdict(find: str, price: int, req: ShopRequest) -> Verdict:
     category = want_category(find)
     words = set(re.findall(r"[a-z]+", find.lower()))
     similar = [it.id for it in req.items if it.category == category and words & set(it.colors)]
-    wanted = any(w.category == category for w in req.wants) or any(
+    asked = any(
+        w.category == category
+        and (words & set(w.kind.split()) or w.kind in (category, f"{category}s"))
+        for w in req.wants
+    )
+    wanted = asked or any(
         g.category == category and (not g.keywords or words & set(g.keywords))
         for g in wardrobe_gaps(req.items)
     )

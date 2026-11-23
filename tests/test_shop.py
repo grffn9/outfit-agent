@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from outfit_agent import links, llm, shop
-from tests.conftest import FakeChain
+from outfit_agent import cli, links, llm, shop
+from outfit_agent.db import Closet
+from tests.conftest import CLOSET, FakeChain
 
 
 @pytest.mark.parametrize(
@@ -470,3 +471,146 @@ def test_rules_skip_a_price_well_above_typical(stocked):
 def test_rules_are_unsure_about_a_nice_extra(stocked):
     got = shop.judge_find("red polo", 25_00, 150_00, in_store(stocked), None)
     assert got.verdict == "maybe"  # a plain top doesn't fill the formal-shirt gap
+
+
+# ---- `outfit shop` -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUTFIT_HOME", str(tmp_path))
+    closet = Closet(tmp_path / "data" / "closet.db")
+    for fields in CLOSET:
+        closet.add(fields)
+    closet.close()
+    return tmp_path
+
+
+def run(capsys, monkeypatch, argv, answers=()):
+    replies = iter(answers)
+
+    def fake_input(prompt=""):
+        print(prompt, end="")
+        try:
+            reply = next(replies)
+        except StopIteration:
+            raise EOFError from None
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    code = cli.main(["shop", *argv])
+    out = capsys.readouterr()
+    return code, out.out, out.err, list(replies)
+
+
+def saved(home):
+    files = sorted((home / "data" / "shopping").glob("*.md"))
+    return [f.read_text(encoding="utf-8") for f in files]
+
+
+def test_in_person_session_tracks_the_budget(home, capsys, monkeypatch):
+    code, out, err, left = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "Uniqlo, Target", "--want", "dress shirt",
+         "--no-llm"],
+        ["white dress shirt $40", "y", "red polo", "$20", "n", "gold jacket $900", ""],
+    )  # fmt: skip
+    assert code == 0, err
+    assert left == []  # the over-budget jacket never asked "buying it?"
+    assert "# Shopping in person: $100 budget" in out and "not live stock" in out
+    assert "BUY" in out and "MAYBE" in out and "SKIP" in out
+    assert "$60 left" in out and "over the $60 you have left" in out
+    report = saved(home)[0]
+    assert "Bought:" in report and "white dress shirt" in report and "$40" in report
+    assert "red polo" not in report and "Spent $40 of $100, $60 left" in report
+
+
+def test_in_person_session_keeps_purchases_after_ctrl_c(home, capsys, monkeypatch):
+    code, out, err, _ = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "Target", "--no-llm"],
+        ["white dress shirt $40", "y", KeyboardInterrupt()],
+    )
+    assert code == 0, err
+    assert "Spent $40 of $100" in saved(home)[0]
+
+
+def test_a_bad_price_is_asked_again_and_blank_skips_the_find(home, capsys, monkeypatch):
+    code, out, err, left = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "Target", "--no-llm"],
+        ["red polo", "cheap", "", "white dress shirt", "$30", "n", ""],
+    )
+    assert code == 0, err
+    assert left == [] and "enter an amount" in out and out.count("BUY") == 1
+
+
+def test_guided_online_without_suggestions_picks_stores(home, capsys, monkeypatch):
+    code, out, err, left = run(
+        capsys, monkeypatch, ["--no-llm"], ["o", "$150", "jeans, rain jacket", "n"]
+    )
+    assert code == 0, err
+    assert left == [] and "# Shopping online: $150 budget" in out
+    assert "https://www.uniqlo.com/us/en/search?q=jeans" in out and "store search" in out
+
+
+def test_online_suggestions_show_checked_product_links(home, capsys, monkeypatch):
+    chain = FakeChain({"picks": [pick(pairs_with=["TOP-001"])]}, name="claude")
+    monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+    monkeypatch.setattr(shop, "check_link", lambda url, domain, name: "ok")
+    code, out, err, _ = run(
+        capsys, monkeypatch, ["online", "--budget", "150", "--want", "jeans", "--suggest"]
+    )
+    assert code == 0, err
+    assert chain.web == [True]
+    assert PRODUCT in out and "page checked" in out and "$49.90" in out
+    assert "goes with TOP-001" in out and "Planned by claude" in out
+
+
+def test_online_no_suggest_never_calls_a_model(home, capsys, monkeypatch):
+    def no_chain(cfg, no_llm):
+        assert no_llm is True
+        return None
+
+    monkeypatch.setattr(cli, "make_chain", no_chain)
+    code, out, err, _ = run(
+        capsys, monkeypatch, ["online", "--budget", "150", "--want", "jeans", "--no-suggest"]
+    )
+    assert code == 0, err
+    assert "store search" in out
+
+
+def test_no_llm_suggestions_warn_that_direct_links_need_a_model(home, capsys, monkeypatch):
+    code, _, err, _ = run(
+        capsys, monkeypatch, ["online", "--budget", "150", "--want", "jeans", "--no-llm",
+                              "--suggest"]
+    )  # fmt: skip
+    assert code == 0 and "direct product links need" in err
+
+
+def test_reports_never_overwrite_each_other(home, capsys, monkeypatch):
+    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+    assert run(capsys, monkeypatch, argv)[0] == 0
+    assert run(capsys, monkeypatch, argv)[0] == 0
+    assert len(saved(home)) == 2
+
+
+@pytest.mark.parametrize(
+    ("argv", "answers", "message"),
+    [
+        (["online", "--budget", "free"], [], "enter an amount"),
+        (["online"], [], "enter an amount"),  # no answer at the budget prompt
+        ([], ["x"], "in-person or online"),
+        (["in-person", "--budget", "50"], [""], "at least one store"),
+        (["online", "--budget", "50", "--stores", "Target"], [], "only for in-person"),
+        (["in-person", "--budget", "50", "--stores", "Target", "--suggest"], [], "only for online"),
+    ],
+)
+def test_shop_errors(home, capsys, monkeypatch, argv, answers, message):
+    code, _, err, _ = run(capsys, monkeypatch, [*argv, "--no-llm"], answers)
+    assert code == 1 and message in err
