@@ -179,6 +179,9 @@ light. Saved to `data/trips/`.
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
 - `--zip 10001` to use another place's weather for one run
+- `--style "dark academia"` on `today`, `with` and `pack` to aim for a look. Weather, formal
+  events and item notes still come first. On `today` it picks again, unless the day is already
+  logged as worn (add `--new` to replace it). For a style you always want, use `OUTFIT_PROFILE`.
 - `--no-llm` to use only the offline rules
 
 ## How it decides
@@ -193,7 +196,9 @@ The offline rules match warmth to the feels-like temperature (erring warm when i
 formality to the day (interview > work > class > free day), prefer waterproof outerwear and
 shoes in rain or snow, add a layer below 62°F and outerwear below 50°F or in rain, skip any top
 worn in the last 3 days and any top-and-bottom pair from the last 2 weeks, and pack gym clothes
-when the calendar has a workout.
+when the calendar has a workout. For `--style` they know common styles (preppy, streetwear,
+minimalist...) and match your words against item names, colors and materials; if nothing
+matches, they say so and pick without it.
 
 ## Configuration
 

@@ -9,7 +9,15 @@ from .db import Outfit
 from .events import Event
 from .items import Item
 from .llm import Chain, LLMError
-from .recommend import Context, SuggestionError, _ids, _texts, item_lines, rules_outfit
+from .recommend import (
+    STYLE_RULE,
+    Context,
+    SuggestionError,
+    _ids,
+    _texts,
+    item_lines,
+    rules_outfit,
+)
 from .weather import DayWeather
 
 
@@ -32,6 +40,7 @@ class TripPlan:
     tips: list[str] = field(default_factory=list)
     source: str = ""
     warnings: list[str] = field(default_factory=list)
+    style: str = ""
 
 
 @dataclass
@@ -44,6 +53,7 @@ class Trip:
     weather: list[DayWeather] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
     profile: str = ""
+    style: str = ""
 
     def dates(self) -> list[date]:
         return [self.start + timedelta(days=i) for i in range((self.end - self.start).days + 1)]
@@ -83,6 +93,9 @@ def trip_prompt(trip: Trip, items: list[Item], history: list[Outfit]) -> str:
         else "Normal luggage."
     )
     about = f"\nAbout the user: {trip.profile}" if trip.profile else ""
+    if trip.style:
+        about += f"\nIntended style: {trip.style}"
+    style_rule = f"\n{STYLE_RULE}" if trip.style else ""
     span = f"{trip.start.isoformat()} to {trip.end.isoformat()} ({len(trip.dates())} days)"
     return f"""You are a practical personal stylist packing the user's trip from their own closet.
 
@@ -104,7 +117,7 @@ Rules:
 - Cover the coldest and wettest day, and every plan (formal events, hiking, swimming...). If
   the closet has nothing for a plan, list it in "missing".
 - Put the bulkiest pieces in "wear_travel" (worn on the travel day, not packed).
-- Every ID in "days" must be in "pack" or "wear_travel".
+- Every ID in "days" must be in "pack" or "wear_travel".{style_rule}
 
 Reply with ONLY a JSON object: {ANSWER_SHAPE}"""
 
@@ -136,6 +149,7 @@ def check_plan(answer: object, trip: Trip, allowed: dict[str, Item]) -> TripPlan
         days=sorted(days, key=lambda d: d.day),
         missing=_texts(answer.get("missing")),
         tips=_texts(answer.get("tips")),
+        style=trip.style,
     )
 
 
@@ -174,6 +188,7 @@ def rules_plan(trip: Trip, items: list[Item], history: list[Outfit]) -> TripPlan
     days: list[TripDay] = []
     past = list(history)
     tips = ["Wear your bulkiest jacket and shoes on the travel day."]
+    warnings: list[str] = []
     for d in trip.dates():
         ctx = Context(
             day=d,
@@ -181,8 +196,10 @@ def rules_plan(trip: Trip, items: list[Item], history: list[Outfit]) -> TripPlan
             weather=weather.get(d.isoformat()),
             events=trip.events_on(d),
             profile=trip.profile,
+            style=trip.style,
         )
         pick = rules_outfit(ctx, items, past, packed=packed)
+        warnings += [w for w in pick.warnings if w not in warnings]
         note = pick.summary + (f"; bring {', '.join(pick.bring)}" if pick.bring else "")
         days.append(TripDay(d.isoformat(), pick.items, note))
         for i in pick.items:
@@ -193,7 +210,6 @@ def rules_plan(trip: Trip, items: list[Item], history: list[Outfit]) -> TripPlan
         order += [i for i in pick.bring if i not in order]
         tips += [f"{d:%a}: {t}" for t in pick.tips if "workout" in t]
         past.insert(0, Outfit(day=d.isoformat(), items=pick.items))
-    warnings = []
     if trip.plans:
         warnings.append(
             f"the offline rules can't read your plans ('{trip.plans}'): check they're covered"
@@ -207,4 +223,5 @@ def rules_plan(trip: Trip, items: list[Item], history: list[Outfit]) -> TripPlan
         tips=tips,
         source="rules",
         warnings=warnings,
+        style=trip.style,
     )
