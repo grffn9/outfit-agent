@@ -83,9 +83,9 @@ def build_context(
         ctx.place = place.name
         raw = weather.fetch_day(place, day)
         start, end = events.active_hours(todays, cfg.day_hours)
-        ctx.weather = weather.summarize_day(raw, day, start, end)
+        ctx.weather = weather.summarize_day(raw, day, start, end, cfg.units)
         ctx.event_weather = [
-            "" if e.all_day else weather.at_time(raw, e.start)  # type: ignore[arg-type]
+            "" if e.all_day else weather.at_time(raw, e.start, cfg.units)  # type: ignore[arg-type]
             for e in todays
         ]
     except (weather.WeatherError, FetchError) as e:
@@ -382,7 +382,7 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
         raise CLIError("trips are limited to 31 days")
     place = resolve_place(cfg, closet, args.destination)
     try:
-        forecast = weather.trip_weather(place, start, end, now)
+        forecast = weather.trip_weather(place, start, end, now, units=cfg.units)
     except (weather.WeatherError, FetchError) as e:
         warn(f"{e}; planning without weather")
         forecast = []
@@ -424,7 +424,7 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
     try:
         place = resolve_place(cfg, closet, None)
         print(f"Location: {cfg.zip} -> {place.name} ({place.lat:.3f}, {place.lon:.3f})")
-        w = weather.summarize_day(weather.fetch_day(place, now), now)
+        w = weather.summarize_day(weather.fetch_day(place, now), now, units=cfg.units)
         print(f"Weather today: {w.line()}")
     except (CLIError, weather.WeatherError, FetchError) as e:
         ok = False
@@ -483,7 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     def day_opts(sp, zip_opt: bool = True):
         sp.add_argument("--date", help="YYYY-MM-DD, today or tomorrow (default: today)")
         if zip_opt:
-            sp.add_argument("--zip", help="ZIP or place for weather (default: OUTFIT_ZIP)")
+            sp.add_argument("--zip", help="postal code or place for weather (default: OUTFIT_ZIP)")
         sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
         style_opt(sp)
 
@@ -502,7 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_with)
 
     sp = sub.add_parser("pack", help="what to bring on a trip")
-    sp.add_argument("destination", help="ZIP code or place, e.g. 'Burlington, VT'")
+    sp.add_argument("destination", help="postal code or place, e.g. 'Burlington, VT'")
     sp.add_argument("--from", dest="start", required=True, help="first day, YYYY-MM-DD")
     sp.add_argument("--to", dest="end", required=True, help="last day, YYYY-MM-DD")
     sp.add_argument("--plans", help="e.g. 'wedding Saturday, hiking Sunday'")
