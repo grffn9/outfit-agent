@@ -124,6 +124,24 @@ Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any 
 `--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
 exporting as JPEG first.
 
+#### From your phone
+
+Set `OUTFIT_SERVE_TOKEN` in `.env` (`.env.example` has a command that makes one), then:
+
+```bash
+uv run outfit serve
+```
+
+Open the printed address on a phone on the same network and sign in with the token. Send photos
+of the item or its tags and/or a description, wait for the model (usually 30-40 seconds, with a
+progress page), then add it, fix any field first, update the existing item it matched, or cancel.
+If no model answers, you can type the item in and keep the photos.
+
+The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
+and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
+use it on a network you trust. The first run on Windows may ask to allow it through the firewall.
+HEIC photos are rejected with directions for switching to JPEG.
+
 Manage the closet:
 
 ```bash
@@ -182,8 +200,8 @@ when the calendar has a workout.
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `OUTFIT_PROFILE` (a line about your style), `OUTFIT_DAY` (hours you're out, default `7-22`),
-`OUTFIT_TZ` (set it on a server that runs in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER` and
-`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
+`OUTFIT_TZ` (set it on a server that runs in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`,
+`OUTFIT_SERVE_TOKEN` (signs in to `outfit serve`) and `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
 `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
 
 ### Outside the US

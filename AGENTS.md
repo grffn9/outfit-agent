@@ -24,7 +24,8 @@ and plans trip packing. LLM calls shell out to logged-in CLIs (Copilot, then Gem
   model and field cleaning, `intake.py` photo/tag -> proposed item, `recommend.py` prompt,
   answer checking and offline rules, `pack.py` trips, `weather.py` Open-Meteo and ZIP lookup,
   `events.py` ICS feeds, `llm.py` CLI backends, `render.py` text output, `notify.py` ntfy,
-  `schedule.py` printed scheduler commands, `config.py` `.env` settings.
+  `schedule.py` printed scheduler commands, `serve.py` phone intake page, `config.py` `.env`
+  settings.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits and trips.
 
 ## Workflow
