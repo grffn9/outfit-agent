@@ -505,6 +505,8 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
             raise CLIError("name at least one store")
     else:
         stores = list(STORES)
+        if cfg.country != "US":
+            warn("the online store list is US retailers, with prices in US dollars")
         if args.want is None:
             wanted = _ask_text("What kinds of clothes? (blank: what your closet needs) ")
         suggestions = args.suggest

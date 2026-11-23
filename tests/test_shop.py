@@ -615,3 +615,36 @@ def test_reports_never_overwrite_each_other(home, capsys, monkeypatch):
 def test_shop_errors(home, capsys, monkeypatch, argv, answers, message):
     code, _, err, _ = run(capsys, monkeypatch, [*argv, "--no-llm"], answers)
     assert code == 1 and message in err
+
+
+# ---- with API backends and other countries ------------------------------------------------
+
+
+def test_web_calls_never_reach_an_api_backend():
+    def no_post(*args, **kwargs):
+        raise AssertionError("API backends have no web search set up")
+
+    chain = llm.Chain.parse("anthropic", {"ANTHROPIC_API_KEY": "test-key"}, post=no_post)
+    with pytest.raises(llm.LLMError, match="web search"):
+        chain.ask_json("find a coat", web=True)
+
+
+def test_plain_calls_still_reach_an_api_backend():
+    reply = b'{"stop_reason": "end_turn", "content": [{"type": "text", "text": "{\\"ok\\": 1}"}]}'
+    chain = llm.Chain.parse(
+        "anthropic", {"ANTHROPIC_API_KEY": "test-key"}, post=lambda *a, **k: reply
+    )
+    assert chain.ask_json("hello") == {"ok": 1}
+
+
+def test_online_shopping_outside_the_us_says_the_stores_are_us(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_COUNTRY", "CA")
+    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+    code, _, err, _ = run(capsys, monkeypatch, argv)
+    assert code == 0 and "US retailers" in err
+
+
+def test_online_shopping_in_the_us_has_no_country_warning(home, capsys, monkeypatch):
+    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+    code, _, err, _ = run(capsys, monkeypatch, argv)
+    assert code == 0 and "US retailers" not in err

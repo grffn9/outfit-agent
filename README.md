@@ -224,9 +224,10 @@ searches for real product pages. Each link must be on that store's own site and 
 - `couldn't confirm this page`: the store blocked the check, so look before buying.
 - `store search`: no direct page was found, so this searches the store for the item.
 
-Add `--no-suggest` to only choose stores and get search links. Web search uses Gemini or Claude;
-Copilot is skipped for this step. Prices are estimates before tax and shipping. Each session is
-saved to `data/shopping/`.
+Add `--no-suggest` to only choose stores and get search links. Finding products needs the `agy`
+or `claude` CLI, because Copilot and API-key backends don't have web search set up here; without
+either CLI you get store searches. The online store list is US retailers. Prices are estimates
+in US dollars, before tax and shipping. Each session is saved to `data/shopping/`.
 
 ### Options
 
