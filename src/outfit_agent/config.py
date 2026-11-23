@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .llm import DEFAULT_CHAIN
+from .weather import UNIT_SYSTEMS
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]  # the repo folder when run with uv
 
@@ -61,6 +62,7 @@ class Config:
     ntfy_topic: str
     ntfy_server: str
     tz: tzinfo | None = None  # None: the machine's timezone
+    units: str = "us"  # how weather is shown: "us" or "metric"
 
     @property
     def db_path(self) -> Path:
@@ -98,6 +100,13 @@ def _tz(name: str) -> tzinfo | None:
         raise ConfigError(f"OUTFIT_TZ should be a name like America/New_York, got '{name}'") from e
 
 
+def _units(text: str) -> str:
+    units = text.strip().lower() or "us"
+    if units not in UNIT_SYSTEMS:
+        raise ConfigError(f"OUTFIT_UNITS should be us or metric, got '{text}'")
+    return units
+
+
 def split_calendars(text: str) -> list[str]:
     """Entries separated by commas, semicolons or new lines (paths may contain spaces);
     links may also be separated by spaces. Stray quotes and <> around an entry are dropped."""
@@ -129,4 +138,5 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         ntfy_topic=env.get("OUTFIT_NTFY_TOPIC", "").strip(),
         ntfy_server=(env.get("OUTFIT_NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/"),
         tz=_tz(env.get("OUTFIT_TZ", "")),
+        units=_units(env.get("OUTFIT_UNITS", "")),
     )

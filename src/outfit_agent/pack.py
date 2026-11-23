@@ -10,7 +10,7 @@ from .events import Event
 from .items import Item
 from .llm import Chain, LLMError
 from .recommend import Context, SuggestionError, _ids, _texts, item_lines, rules_outfit
-from .weather import DayWeather
+from .weather import DayWeather, unit_note
 
 
 @dataclass
@@ -84,6 +84,7 @@ def trip_prompt(trip: Trip, items: list[Item], history: list[Outfit]) -> str:
     )
     about = f"\nAbout the user: {trip.profile}" if trip.profile else ""
     span = f"{trip.start.isoformat()} to {trip.end.isoformat()} ({len(trip.dates())} days)"
+    units = f"{unit_note(trip.weather[0].units)}\n" if trip.weather else ""
     return f"""You are a practical personal stylist packing the user's trip from their own closet.
 
 Trip: {trip.destination}, {span}
@@ -91,7 +92,7 @@ Plans: {trip.plans or "not given"}
 {bag}{about}
 
 Day by day:
-{chr(10).join(lines)}
+{units}{chr(10).join(lines)}
 
 Closet (id | category | name | details | last worn | notes; items marked laundry must be
 washed before leaving):

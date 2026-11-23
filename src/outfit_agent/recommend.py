@@ -15,7 +15,7 @@ from .db import Outfit, last_worn
 from .events import Event
 from .items import Item, describe
 from .llm import Chain, LLMError
-from .weather import DayWeather
+from .weather import DayWeather, temp_text, unit_note
 
 FORMAL = re.compile(
     r"\b(interview|career fair|present(ation|ing)?|formal|wedding|banquet|gala|funeral|"
@@ -138,6 +138,7 @@ def context_lines(ctx: Context) -> str:
     if ctx.place:
         lines.append(f"Location: {ctx.place}")
     if ctx.weather:
+        lines.append(unit_note(ctx.weather.units))
         lines.append(f"Weather while out: {ctx.weather.line()}")
         if ctx.weather.hours:
             lines.append(f"By hour: {ctx.weather.hours}")
@@ -442,7 +443,8 @@ def _tips(n: Needs, chosen: list[Item], ctx: Context) -> list[str]:
     if w and w.uv_max is not None and w.uv_max >= 6:
         tips.append(f"UV {w.uv_max:.0f}: sunscreen and sunglasses.")
     if n.feels_low < 35 and not outer:
-        tips.append(f"Feels like {n.feels_low:.0f}°F and no outerwear was available: bundle up.")
+        feels = temp_text(n.feels_low, w.units if w else "us")
+        tips.append(f"Feels like {feels} and no outerwear was available: bundle up.")
     return tips
 
 
