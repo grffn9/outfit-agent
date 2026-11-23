@@ -20,7 +20,13 @@ GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 ZIP_URL = "https://api.zippopotam.us/{country}/{zip}"
 FORECAST_HORIZON = 15  # days after today that Open-Meteo forecasts (16 days including today)
 CLIMATE_YEARS = 5  # past years averaged for trip days beyond the forecast
+# The internal unit: everything is fetched, stored and compared in these, and converted only
+# for display and the LLM prompt, so the rules' thresholds mean the same in every OUTFIT_UNITS.
 UNITS = {"temperature_unit": "fahrenheit", "wind_speed_unit": "mph", "precipitation_unit": "inch"}
+UNIT_SYSTEMS = ("us", "metric")
+KMH_PER_MPH = 1.609344
+MM_PER_INCH = 25.4
+CM_PER_INCH = 2.54
 HOURLY = (
     "temperature_2m,apparent_temperature,precipitation_probability,precipitation,snowfall,"
     "weather_code,wind_speed_10m,uv_index"
@@ -75,40 +81,79 @@ class Place:
     lon: float
 
 
+def _degrees(fahrenheit: float, units: str) -> int:
+    """Whole degrees to show (an int, so a small negative never prints as '-0')."""
+    return round((fahrenheit - 32) * 5 / 9 if units == "metric" else fahrenheit)
+
+
+def _degree_sign(units: str) -> str:
+    return "°C" if units == "metric" else "°F"
+
+
+def temp_text(fahrenheit: float, units: str = "us") -> str:
+    """An internal temperature for display, e.g. '38°F' or '3°C'."""
+    return f"{_degrees(fahrenheit, units)}{_degree_sign(units)}"
+
+
+def _temp_range(low: float, high: float, units: str) -> str:
+    a, b = _degrees(low, units), _degrees(high, units)
+    joiner = " to " if a < 0 or b < 0 else "-"  # "-5 to -1°C", not "-5--1°C"
+    return f"{a}{joiner}{b}{_degree_sign(units)}"
+
+
+def unit_note(units: str = "us") -> str:
+    """Tells the model which units the weather numbers are in."""
+    if units == "metric":
+        return "Units: temperatures in °C, wind in km/h, rain in mm, snow in cm."
+    return "Units: temperatures in °F, wind in mph, rain and snow in inches."
+
+
 @dataclass
 class DayWeather:
+    """Values are always in the internal unit; `units` only picks how `line()` shows them."""
+
     day: str
-    temp_low: float
-    temp_high: float
-    feels_low: float
-    feels_high: float
+    temp_low: float  # °F
+    temp_high: float  # °F
+    feels_low: float  # °F
+    feels_high: float  # °F
     precip_chance: int | None  # highest chance of precipitation, %
     precip: float  # inches
     snow: float  # inches
     wind_max: float  # mph
     uv_max: float | None
     conditions: str
-    hours: str = ""  # a few hours across the day, for the prompt
+    hours: str = ""  # a few hours across the day, for the prompt (already in display units)
     typical: bool = False  # True: estimated from past years, not a forecast
+    units: str = "us"  # display units: "us" or "metric"
 
     @property
     def wet(self) -> bool:
         return (self.precip_chance or 0) >= 50 or self.precip >= WET_INCHES
 
     def line(self) -> str:
+        metric = self.units == "metric"
         parts = [
-            f"{self.temp_low:.0f}-{self.temp_high:.0f}°F "
-            f"(feels {self.feels_low:.0f}-{self.feels_high:.0f}°F)",
+            f"{_temp_range(self.temp_low, self.temp_high, self.units)} "
+            f"(feels {_temp_range(self.feels_low, self.feels_high, self.units)})",
             self.conditions,
         ]
         if self.precip_chance is not None and self.precip_chance >= 20:
             parts.append(f"{self.precip_chance}% chance of precipitation")
         if self.precip >= WET_INCHES:
-            parts.append(f"{self.precip:.2f} in")
+            parts.append(
+                f"{self.precip * MM_PER_INCH:.1f} mm" if metric else f"{self.precip:.2f} in"
+            )
         if self.snow >= 0.1:
-            parts.append(f"{self.snow:.1f} in snow")
+            parts.append(
+                f"{self.snow * CM_PER_INCH:.1f} cm snow" if metric else f"{self.snow:.1f} in snow"
+            )
         if self.wind_max >= 15:
-            parts.append(f"wind to {self.wind_max:.0f} mph")
+            parts.append(
+                f"wind to {self.wind_max * KMH_PER_MPH:.0f} km/h"
+                if metric
+                else f"wind to {self.wind_max:.0f} mph"
+            )
         if self.uv_max is not None and self.uv_max >= 6:
             parts.append(f"UV {self.uv_max:.0f}")
         text = ", ".join(p for p in parts if p)
@@ -219,7 +264,9 @@ def _conditions(codes: list) -> str:
     return ", then ".join(names[:2]) if names else ""
 
 
-def summarize_day(raw: dict, day: date, start_hour: int = 7, end_hour: int = 22) -> DayWeather:
+def summarize_day(
+    raw: dict, day: date, start_hour: int = 7, end_hour: int = 22, units: str = "us"
+) -> DayWeather:
     """Summarize the hours the user is up and about."""
     rows = _rows(raw, day, start_hour, end_hour)
     if not rows:
@@ -236,7 +283,7 @@ def summarize_day(raw: dict, day: date, start_hour: int = 7, end_hour: int = 22)
     for r in marks:
         if r.get("temperature_2m") is None:
             continue
-        text = f"{_hour_label(r['_h'])} {float(r['temperature_2m']):.0f}°F"
+        text = f"{_hour_label(r['_h'])} {temp_text(float(r['temperature_2m']), units)}"
         chance = r.get("precipitation_probability")
         if chance is not None and chance >= 30:
             text += f" ({chance}% precip)"
@@ -254,10 +301,11 @@ def summarize_day(raw: dict, day: date, start_hour: int = 7, end_hour: int = 22)
         uv_max=max(uv) if uv else None,
         conditions=_conditions([r.get("weather_code") for r in rows]),
         hours=", ".join(hours),
+        units=units,
     )
 
 
-def at_time(raw: dict, moment: datetime) -> str:
+def at_time(raw: dict, moment: datetime, units: str = "us") -> str:
     """Conditions at the hour of an event start, e.g. '38°F (feels 31°F), 60% precip'."""
     rows = _rows(raw, moment.date(), moment.hour, moment.hour)
     if not rows:
@@ -267,7 +315,7 @@ def at_time(raw: dict, moment: datetime) -> str:
         return ""
     temp = float(r["temperature_2m"])
     feels = float(r["apparent_temperature"]) if r.get("apparent_temperature") is not None else temp
-    text = f"{temp:.0f}°F (feels {feels:.0f}°F)"
+    text = f"{temp_text(temp, units)} (feels {temp_text(feels, units)})"
     chance = r.get("precipitation_probability")
     if chance is not None and chance >= 30:
         text += f", {chance}% precip"
@@ -278,7 +326,12 @@ def at_time(raw: dict, moment: datetime) -> str:
 
 
 def trip_weather(
-    place: Place, start: date, end: date, today: date, get: Getter = http.get_json
+    place: Place,
+    start: date,
+    end: date,
+    today: date,
+    get: Getter = http.get_json,
+    units: str = "us",
 ) -> list[DayWeather]:
     """One DayWeather per trip day: the forecast where it reaches, past years beyond it."""
     if end < start:
@@ -289,6 +342,8 @@ def trip_weather(
         days += _forecast_days(place, max(start, today), min(end, horizon), get)
     if end > horizon:
         days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get)
+    for d in days:
+        d.units = units
     return days
 
 
