@@ -29,6 +29,8 @@ def outfit(
             lines.append(f"{where}{ctx.weather.line()}")
         if ctx.events:
             lines.append("Today: " + " · ".join(e.line() for e in ctx.events))
+        if ctx.style:
+            lines.append(f"Style: {ctx.style}")
     if sug.summary:
         lines += ["", sug.summary]
     lines += ["", "Wear:"] + [_item_line(i, items) for i in sug.items]
@@ -62,9 +64,10 @@ def trip(plan: TripPlan, items: dict[str, Item], weather: list[DayWeather]) -> s
         f"# Packing for {plan.destination}",
         f"{plan.start.strftime('%a %b %d')} to {plan.end.strftime('%a %b %d')} "
         f"({nights} night{'s' if nights != 1 else ''})",
-        "",
-        "Weather:",
     ]
+    if plan.style:
+        lines.append(f"Style: {plan.style}")
+    lines += ["", "Weather:"]
     lines += [f"- {date.fromisoformat(w.day).strftime('%a %b %d')}: {w.line()}" for w in weather]
     lines += ["", f"Pack ({len(plan.pack)}):"] + [_item_line(i, items) for i in plan.pack]
     if plan.wear_travel:
