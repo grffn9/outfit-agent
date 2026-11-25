@@ -35,6 +35,8 @@ API_MODELS = {  # from each provider's model docs, November 2026
 BACKENDS = ("copilot", "gemini", "claude", *API_KEY_VARS)
 DEFAULT_CHAIN = "copilot,gemini,claude"
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
+WEB_BACKENDS = ("claude",)  # The other configured backends have no confined web search.
+CLAUDE_WEB_TOOLS = "WebSearch,WebFetch"
 IMAGE_MIME = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -175,10 +177,13 @@ class Backend:
     timeout: int = 300
 
     def command(
-        self, prompt: str, images: list[Path], cwd: Path | None = None
+        self, prompt: str, images: list[Path], cwd: Path | None = None, web: bool = False
     ) -> tuple[list[str], str | None]:
-        """(argv, stdin). Image paths are relative to cwd, the folder the call runs in."""
+        """(argv, stdin). Image paths are relative to cwd, the folder the call runs in. With
+        web=True the model may search the web but gets no shell or file-writing tools."""
         model = self.model or DEFAULT_MODELS.get(self.name)
+        if web and self.name not in WEB_BACKENDS:
+            raise LLMError(f"{self.name} has no web search set up")
         if self.name == "copilot":
             exe = shutil.which("copilot")
             if not exe:
@@ -217,12 +222,14 @@ class Backend:
                 cmd += ["--tools", "Read", "--allowedTools", "Read", "--add-dir", str(base)]
                 listed = "\n".join(f"- {base / img}" for img in images)
                 prompt = f"First read these image files with the Read tool:\n{listed}\n\n{prompt}"
+            elif web:
+                cmd += ["--tools", CLAUDE_WEB_TOOLS, "--allowedTools", CLAUDE_WEB_TOOLS]
             else:
                 cmd += ["--tools", ""]
             return cmd + (["--model", model] if model else []), prompt
         raise LLMError(f"unknown LLM backend '{self.name}'")
 
-    def run(self, prompt: str, images: list[Path] | None = None) -> str:
+    def run(self, prompt: str, images: list[Path] | None = None, web: bool = False) -> str:
         images = list(images or [])
         with tempfile.TemporaryDirectory(prefix="outfit-") as tmp:
             work = Path(tmp) / "work"
@@ -235,7 +242,7 @@ class Backend:
                 dest = work / f"image{n}{img.suffix.lower()}"
                 shutil.copyfile(img, dest)
                 local.append(Path(dest.name))
-            cmd, stdin = self.command(prompt, local, work)
+            cmd, stdin = self.command(prompt, local, work, web=web)
             try:
                 code, stdout, stderr = run_command(cmd, stdin, self.timeout, str(work))
             except subprocess.TimeoutExpired as e:
@@ -431,12 +438,17 @@ class Chain:
             raise LLMError("no LLM backends configured (set OUTFIT_LLM)")
         return cls(backends)
 
-    def ask_json(self, prompt: str, images: list[Path] | None = None):
+    def ask_json(self, prompt: str, images: list[Path] | None = None, web: bool = False):
+        backends = [b for b in self.backends if not web or b.name in WEB_BACKENDS]
+        if not backends:
+            raise LLMError(f"web search needs one of: {', '.join(WEB_BACKENDS)} (see OUTFIT_LLM)")
         errors = []
-        for b in self.backends:
+        for b in backends:
             self.calls[b.name] = self.calls.get(b.name, 0) + 1
             try:
-                result = extract_json(b.run(prompt, images))
+                # Only the CLI backends take web=True; API backends never reach this with it.
+                text = b.run(prompt, images, web=True) if web else b.run(prompt, images)
+                result = extract_json(text)
             except LLMError as e:
                 errors.append(f"{b.name}: {e}")
                 continue

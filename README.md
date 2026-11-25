@@ -10,7 +10,9 @@ It also:
   material and care, proposes the entry, and saves it only when you accept (or edit) it;
 - **makes the best of what you have**: `outfit with ...` picks only from the items you name;
 - **packs for trips** from your closet, using the destination's forecast (or past years'
-  weather for dates beyond the 16-day forecast) and your plans.
+  weather for dates beyond the 16-day forecast) and your plans;
+- **goes shopping with you**: give it a budget, and it plans what to buy in the stores you name
+  and judges what you find, or finds products online with links.
 
 Each item gets a short ID like `TOP-003` or `SHO-001`, plus notes such as "runs a bit large"
 that every pick takes into account.
@@ -202,6 +204,33 @@ uv run outfit pack "Burlington, VT" --from 2026-12-18 --to 2026-12-21 --plans "s
 Lists what to pack (re-wearing bottoms, shoes and layers), what to wear on the way, an outfit
 per day, and anything the plans need that your closet doesn't have. Add `--carry-on` to pack
 light. Saved to `data/trips/`.
+
+### Going shopping
+
+`uv run outfit shop` asks for what it needs. Or pass it up front:
+
+```bash
+uv run outfit shop in-person --budget 150 --stores "Uniqlo, Target"
+uv run outfit shop online --budget 200 --want "jeans, rain jacket"
+```
+
+**In person**, it suggests pieces those stores usually carry (it can't see live stock), based on
+your style and what your closet lacks. Then type what you find with its price, like
+`navy chore coat $68`. You get a buy, maybe or skip with the reason, and it keeps a running total
+of what's left. Anything over what's left is always a skip.
+
+**Online**, it picks the stores that give the best quality for your budget. Say what kinds of
+clothes you want (or leave it blank to fill your closet's gaps). With suggestions on, a model
+searches for real product pages. Each link must be on that store's own site and is labeled:
+
+- `page checked`: the page opened and its title matches the item.
+- `couldn't confirm this page`: the store blocked the check, so look before buying.
+- `store search`: no direct page was found, so this searches the store for the item.
+
+Add `--no-suggest` to only choose stores and get search links. Finding products needs the `claude`
+CLI, because agy runs with all tools disabled and the other backends don't have web search set up
+here; without it you get store searches. The online store list is US retailers. Prices are estimates
+in US dollars, before tax and shipping. Each session is saved to `data/shopping/`.
 
 ### Options
 
