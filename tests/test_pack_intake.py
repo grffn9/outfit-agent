@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from outfit_agent.intake import merge_update, propose, save_photos
+from outfit_agent import intake
+from outfit_agent.intake import add_item, merge_update, propose, save_photos
 from outfit_agent.llm import LLMError, check_images
 from outfit_agent.pack import Trip, check_plan, plan_trip
 from outfit_agent.recommend import SuggestionError
@@ -98,6 +99,15 @@ def test_intake_ignores_an_unknown_match_and_retries_bad_answers(stocked):
         propose([], "x", [], FakeChain({"name": "x"}, {"category": "top"}))
 
 
+def test_intake_retries_an_infinite_level():
+    chain = FakeChain(
+        {"name": "Red scarf", "category": "accessory", "warmth": "Infinity"},
+        {"name": "Red scarf", "category": "accessory", "warmth": 2},
+    )
+    assert propose([], "red scarf", [], chain).fields["warmth"] == 2
+    assert "warmth must be a number from 1 to 5" in chain.prompts[1]
+
+
 def test_photo_checks_and_saving(tmp_path):
     heic, jpg = tmp_path / "IMG_1.HEIC", tmp_path / "IMG 2.JPG"
     heic.write_bytes(b"x")
@@ -109,3 +119,31 @@ def test_photo_checks_and_saving(tmp_path):
     assert check_images([jpg]) == [jpg]
     names = save_photos([jpg], "TOP-001", tmp_path / "photos", start=3)
     assert names == ["TOP-001-3.jpg"] and Path(tmp_path / "photos" / names[0]).exists()
+
+
+def test_failed_photo_copy_leaves_no_item_or_files(closet, tmp_path, monkeypatch):
+    first, second = tmp_path / "first.jpg", tmp_path / "second.jpg"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    original_copy = intake.shutil.copyfile
+    calls = 0
+
+    def fail_on_second_copy(source, destination):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            Path(destination).write_bytes(b"partial")
+            raise OSError("disk full")
+        return original_copy(source, destination)
+
+    monkeypatch.setattr(intake.shutil, "copyfile", fail_on_second_copy)
+    photos = tmp_path / "photos"
+    with pytest.raises(OSError, match="disk full"):
+        add_item(
+            closet,
+            {"name": "Blue shirt", "category": "top"},
+            [first, second],
+            photos,
+        )
+    assert closet.items(None) == []
+    assert not list(photos.iterdir())
