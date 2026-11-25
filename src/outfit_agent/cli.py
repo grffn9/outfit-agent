@@ -750,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
         events.CalendarError,
         FetchError,
         serve.ServeError,
+        OSError,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

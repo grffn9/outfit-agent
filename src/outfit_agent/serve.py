@@ -586,8 +586,10 @@ class App:
             values["waterproof"] = "waterproof" in form
             try:
                 item, outcome = self._save(draft, values, action)
-            except ItemError as err:
-                return self._review(draft, values, str(err), 400)
+            except (ItemError, OSError) as err:
+                return self._review(
+                    draft, values, str(err), 500 if isinstance(err, OSError) else 400
+                )
             self._forget(draft)
         return redirect(f"/?{outcome}={item.id}")
 

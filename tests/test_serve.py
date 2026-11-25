@@ -413,12 +413,16 @@ def test_updating_a_match_keeps_levels_the_model_left_out(build, db):
     assert (item.warmth, item.formality) == (3, 3)
 
 
-def test_a_failed_save_does_not_claim_nothing_was_saved(build, tmp_path):
+def test_a_failed_save_keeps_the_draft_for_a_retry(build, db, tmp_path):
     (tmp_path / "photos").write_text("a file where the folder should be", encoding="utf-8")
-    _, phone, draft = reviewed(build)  # the item row is written before the photo copy fails
+    _, phone, draft = reviewed(build)
     res = phone.post(draft, SENT | {"action": "add"})
-    assert res.status == 500 and "Nothing was saved" not in text(res)
-    assert "Check your closet" in text(res)
+    assert res.status == 500 and "Check this item" in text(res)
+    assert len(items(db)) == len(CLOSET)
+    (tmp_path / "photos").unlink()
+    res = phone.post(draft, SENT | {"action": "add"})
+    assert location(res) == "/?added=BTM-004"
+    assert [item.id for item in items(db) if item.name == "Black Levi's 511"] == ["BTM-004"]
 
 
 def test_update_needs_a_match(build, db):

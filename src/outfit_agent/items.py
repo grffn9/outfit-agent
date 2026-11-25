@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
+from math import isfinite
 
 # category -> ID prefix. A "layer" goes over a top (sweater, hoodie, cardigan, fleece);
 # "outerwear" is a jacket or coat.
@@ -76,9 +77,12 @@ def normalize_category(value: object) -> str:
 
 def _level(value: object, name: str) -> int:
     try:
-        n = round(float(value))  # type: ignore[arg-type]
+        number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError) as e:
         raise ItemError(f"{name} must be a number from 1 to 5, got '{value}'") from e
+    if not isfinite(number):
+        raise ItemError(f"{name} must be a number from 1 to 5, got '{value}'")
+    n = round(number)
     return min(5, max(1, n))
 
 

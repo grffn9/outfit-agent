@@ -220,6 +220,34 @@ def test_add_without_llm_needs_name_and_category(home, capsys):
     assert code == 0 and "Added ACC-002 Red scarf" in out
 
 
+def test_add_can_retry_after_a_photo_copy_failure(home, capsys, tmp_path):
+    photo = tmp_path / "shirt.jpg"
+    photo.write_bytes(b"shirt")
+    photos_dir = home / "data" / "photos"
+    photos_dir.write_text("a file where the folder should be", encoding="utf-8")
+    args = (
+        "add",
+        str(photo),
+        "--no-llm",
+        "--yes",
+        "--set",
+        "name=Blue shirt",
+        "--set",
+        "category=top",
+    )
+    code, _, err = run(capsys, *args)
+    assert code == 1 and "already exists" in err
+    photos_dir.unlink()
+    code, out, err = run(capsys, *args)
+    assert code == 0, err
+    assert "Added TOP-005 Blue shirt" in out
+    closet = Closet(home / "data" / "closet.db")
+    try:
+        assert [item.id for item in closet.items(None) if item.name == "Blue shirt"] == ["TOP-005"]
+    finally:
+        closet.close()
+
+
 def test_pack_offline(home, capsys, monkeypatch):
     monkeypatch.setattr(weather, "trip_weather", lambda place, s, e, today, units="us": [])
     code, out, err = run(

@@ -48,6 +48,13 @@ def test_bad_fields_are_rejected():
         parse_assignments(["warmth"])
 
 
+@pytest.mark.parametrize("field", ["warmth", "formality"])
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity"])
+def test_infinite_levels_are_rejected(field, value):
+    with pytest.raises(ItemError, match=rf"{field} must be a number from 1 to 5"):
+        clean_fields({"name": "Thing", "category": "top", field: value})
+
+
 def test_resolve_by_id_or_unique_name(stocked):
     assert stocked.resolve("top-002").name == "Grey crew tee"
     assert stocked.resolve("merino").id == "LYR-001"

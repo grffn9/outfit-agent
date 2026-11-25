@@ -130,19 +130,34 @@ def save_photos(images: list[Path], item_id: str, photos_dir: Path, start: int =
     taken = [p.stem.rsplit("-", 1)[-1] for p in photos_dir.glob(f"{item_id}-*")]
     start = max([start] + [int(t) + 1 for t in taken if t.isdigit()])
     names = []
-    for n, img in enumerate(images, start):
-        name = f"{item_id}-{n}{img.suffix.lower()}"
-        shutil.copyfile(img, photos_dir / name)
-        names.append(name)
+    created: list[Path] = []
+    try:
+        for n, img in enumerate(images, start):
+            name = f"{item_id}-{n}{img.suffix.lower()}"
+            destination = photos_dir / name
+            temporary = photos_dir / f".{name}.tmp"
+            created.append(temporary)
+            shutil.copyfile(img, temporary)
+            temporary.replace(destination)
+            created[-1] = destination
+            names.append(name)
+    except OSError:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
     return names
 
 
 def add_item(closet: Closet, fields: dict, images: list[Path], photos_dir: Path) -> Item:
-    """Save a new item and copy its photos into the closet."""
-    item = closet.add(fields)
-    if images:
-        item = closet.update(item.id, {"photos": save_photos(images, item.id, photos_dir)})
-    return item
+    """Copy photos, then save the new item. A failed copy cannot leave an item behind."""
+    item_id = closet.next_id(fields["category"])
+    photos = save_photos(images, item_id, photos_dir) if images else []
+    try:
+        return closet.add(fields, photos)
+    except Exception:
+        for name in photos:
+            (photos_dir / name).unlink(missing_ok=True)
+        raise
 
 
 def update_item(
