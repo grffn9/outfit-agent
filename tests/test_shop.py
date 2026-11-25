@@ -12,23 +12,18 @@ from outfit_agent.db import Closet
 from tests.conftest import CLOSET, FakeChain
 
 
-@pytest.mark.parametrize(
-    ("name", "exe", "expected"),
-    [
-        ("claude", "claude", ["--tools", "WebSearch,WebFetch"]),
-        (
-            "gemini",
-            "agy",
-            ["--mode", "plan", "--settings", '{"permissions":{"deny":["command"]}}'],
-        ),
-    ],
-)
-def test_web_calls_get_read_only_search_tools(name, exe, expected, monkeypatch):
-    monkeypatch.setattr(llm.shutil, "which", lambda cmd: f"/bin/{exe}" if cmd == exe else None)
-    cmd, _ = llm.Backend(name).command("find a coat", [], Path("."), web=True)
+def test_web_calls_get_read_only_search_tools(monkeypatch):
+    monkeypatch.setattr(llm.shutil, "which", lambda cmd: "/bin/claude" if cmd == "claude" else None)
+    cmd, _ = llm.Backend("claude").command("find a coat", [], Path("."), web=True)
     joined = " ".join(cmd)
-    assert " ".join(expected) in joined
+    assert "--tools WebSearch,WebFetch" in joined
     assert "Bash" not in joined and "Write" not in joined
+
+
+def test_agy_rejects_web_search_to_keep_all_tools_disabled(monkeypatch):
+    monkeypatch.setattr(llm, "_find_agy", lambda: "/bin/agy")
+    with pytest.raises(llm.LLMError, match="no web search"):
+        llm.Backend("gemini").command("find a coat", [], Path("."), web=True)
 
 
 def test_web_calls_skip_backends_without_verified_search(monkeypatch):

@@ -37,6 +37,9 @@ For photo intake and smarter picks, have at least one of these logged in: `copil
 ([GitHub Copilot CLI](https://github.com/features/copilot/cli)), `agy` (Antigravity, for
 Gemini) or `claude` (Claude Code). No CLI? Use an API key instead.
 
+`agy` runs with no tools because prompts include calendar text other people can write. It can't
+see photos that way, so photo intake needs `copilot`, `claude` or an API key.
+
 ### API keys
 
 Add a key to `.env` and name the provider in `OUTFIT_LLM`. API and CLI backends mix in any
@@ -224,9 +227,9 @@ searches for real product pages. Each link must be on that store's own site and 
 - `couldn't confirm this page`: the store blocked the check, so look before buying.
 - `store search`: no direct page was found, so this searches the store for the item.
 
-Add `--no-suggest` to only choose stores and get search links. Finding products needs the `agy`
-or `claude` CLI, because Copilot and API-key backends don't have web search set up here; without
-either CLI you get store searches. The online store list is US retailers. Prices are estimates
+Add `--no-suggest` to only choose stores and get search links. Finding products needs the `claude`
+CLI, because agy runs with all tools disabled and the other backends don't have web search set up
+here; without it you get store searches. The online store list is US retailers. Prices are estimates
 in US dollars, before tax and shipping. Each session is saved to `data/shopping/`.
 
 ### Options
