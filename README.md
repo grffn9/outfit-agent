@@ -302,10 +302,12 @@ labels the weather's hours `08:00` instead of `8am`; it's separate from `OUTFIT_
 everyone who uses metric uses a 24-hour clock. Calendar times are always 24-hour.
 
 `OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). Postal codes go to
-[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search.
-For the UK, Canada and the Netherlands only the first part of the code is looked up, so
-`SW1A 1AA` gives the weather for the `SW1A` area. Some codes aren't in either source (Irish
-Eircodes, for example): use a town name such as `Dublin, Ireland` instead, which works from any
+[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search,
+then OpenStreetMap's [Nominatim](https://nominatim.org), which knows codes the other two don't,
+such as Irish Eircodes (`D02 X285`) and Singapore codes (`018956`). None needs a key, and the
+answer is cached, so each code is looked up once. Zippopotam has only the first part of codes
+for the UK, Canada and the Netherlands, so `SW1A 1AA` gives the weather for the `SW1A` area. If
+no source knows a code, use a town name such as `Dublin, Ireland` instead, which works from any
 country.
 
 ## Develop
@@ -320,4 +322,6 @@ Windows, macOS and Linux and the lint and format checks on every pull request an
 `main`. It needs no secrets and makes no network calls beyond installing dependencies.
 
 Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
-use); postal code lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
+use); postal code lookup by [Zippopotam.us](https://zippopotam.us) and
+[Nominatim](https://nominatim.org) (data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors, ODbL); place search by GeoNames.
