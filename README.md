@@ -326,8 +326,8 @@ All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
 in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs in to
 `outfit serve`), `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` (HTTPS for `outfit serve`) and
-`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule`
-includes it in the job.
+`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
+`OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
 
 ### Outside the US
 
