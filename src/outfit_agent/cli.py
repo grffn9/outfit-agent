@@ -97,7 +97,7 @@ def build_context(
         ctx.place = place.name
         raw = weather.fetch_day(place, day)
         start, end = events.active_hours(todays, cfg.day_hours)
-        ctx.weather = weather.summarize_day(raw, day, start, end, cfg.units)
+        ctx.weather = weather.summarize_day(raw, day, start, end, cfg.units, cfg.clock)
         ctx.event_weather = [
             "" if e.all_day else weather.at_time(raw, e.start, cfg.units)  # type: ignore[arg-type]
             for e in todays

@@ -19,6 +19,25 @@ def test_summary_covers_only_the_hours_out():
     assert "70% chance of precipitation" in w.line()
 
 
+def test_24_hour_clock_labels():
+    day = date(2026, 11, 24)
+    w = weather.summarize_day(hourly(day, temp=40), day, 7, 22, clock="24")
+    assert w.hours == "08:00 40°F, 12:00 40°F, 16:00 40°F, 20:00 40°F"
+
+
+def test_12_hour_clock_is_the_default():
+    day = date(2026, 11, 24)
+    w = weather.summarize_day(hourly(day, temp=40), day, 7, 22)
+    assert w.hours == "8am 40°F, 12pm 40°F, 4pm 40°F, 8pm 40°F"
+    assert weather.summarize_day(hourly(day, temp=40), day, 7, 22, clock="12").hours == w.hours
+
+
+def test_24_hour_clock_pads_hours_when_marks_are_missing():
+    day = date(2026, 11, 24)
+    w = weather.summarize_day(hourly(day, temp=40), day, 0, 3, clock="24")
+    assert w.hours.startswith("00:00 40°F") and "am" not in w.hours
+
+
 def test_summary_needs_hours_for_that_day():
     with pytest.raises(weather.WeatherError):
         weather.summarize_day(hourly(date(2026, 11, 24), 40), date(2026, 11, 25))

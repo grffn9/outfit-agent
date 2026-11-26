@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .llm import API_KEY_VARS, DEFAULT_CHAIN
-from .weather import UNIT_SYSTEMS
+from .weather import CLOCKS, UNIT_SYSTEMS
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]  # the repo folder when run with uv
 
@@ -71,6 +71,7 @@ class Config:
     ntfy_server: str
     tz: tzinfo | None = None  # None: the machine's timezone
     units: str = "us"  # how weather is shown: "us" or "metric"
+    clock: str = "12"  # weather hour labels: "12" (8am) or "24" (08:00)
     serve_token: str = ""  # signs the phone in to `outfit serve`
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)  # env name -> key
 
@@ -121,6 +122,13 @@ def _units(text: str) -> str:
     return units
 
 
+def _clock(text: str) -> str:
+    clock = text.strip() or "12"
+    if clock not in CLOCKS:
+        raise ConfigError(f"OUTFIT_CLOCK should be 12 or 24, got '{text}'")
+    return clock
+
+
 def split_calendars(text: str) -> list[str]:
     """Entries separated by commas, semicolons or new lines (paths may contain spaces);
     links may also be separated by spaces. Stray quotes and <> around an entry are dropped."""
@@ -159,6 +167,7 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         ntfy_server=(env.get("OUTFIT_NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/"),
         tz=_tz(env.get("OUTFIT_TZ", "")),
         units=_units(env.get("OUTFIT_UNITS", "")),
+        clock=_clock(env.get("OUTFIT_CLOCK", "")),
         serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
         api_keys=api_keys,
     )

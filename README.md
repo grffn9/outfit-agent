@@ -260,6 +260,7 @@ matches, they say so and pick without it.
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
+`OUTFIT_CLOCK` (`12` or `24`, default `12`),
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
@@ -274,11 +275,14 @@ includes it in the job.
 OUTFIT_ZIP=10115
 OUTFIT_COUNTRY=DE
 OUTFIT_UNITS=metric
+OUTFIT_CLOCK=24
 ```
 
 `OUTFIT_UNITS=metric` shows °C, km/h, mm and cm in `today`, `with`, `pack`, `check` and phone
 notifications, and tells the model which units it's reading. The offline rules work in one
-internal unit, so the same real temperature gets the same pick either way.
+internal unit, so the same real temperature gets the same pick either way. `OUTFIT_CLOCK=24`
+labels the weather's hours `08:00` instead of `8am`; it's separate from `OUTFIT_UNITS` because not
+everyone who uses metric uses a 24-hour clock. Calendar times are always 24-hour.
 
 `OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). Postal codes go to
 [Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search.
