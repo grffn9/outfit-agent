@@ -73,6 +73,8 @@ class Config:
     units: str = "us"  # how weather is shown: "us" or "metric"
     clock: str = "12"  # weather hour labels: "12" (8am) or "24" (08:00)
     serve_token: str = ""  # signs the phone in to `outfit serve`
+    serve_cert: Path | None = None  # PEM certificate and key: `outfit serve` uses HTTPS
+    serve_key: Path | None = None
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)  # env name -> key
 
     @property
@@ -129,6 +131,15 @@ def _clock(text: str) -> str:
     return clock
 
 
+def _path(text: str | None, root: Path) -> Path | None:
+    """A file setting: empty means unset, ~ expands and relative paths start at the project."""
+    text = (text or "").strip().strip("\"'")
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    return path if path.is_absolute() else root / path
+
+
 def split_calendars(text: str) -> list[str]:
     """Entries separated by commas, semicolons or new lines (paths may contain spaces);
     links may also be separated by spaces. Stray quotes and <> around an entry are dropped."""
@@ -169,5 +180,7 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         units=_units(env.get("OUTFIT_UNITS", "")),
         clock=_clock(env.get("OUTFIT_CLOCK", "")),
         serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
+        serve_cert=_path(env.get("OUTFIT_SERVE_CERT"), root),
+        serve_key=_path(env.get("OUTFIT_SERVE_KEY"), root),
         api_keys=api_keys,
     )

@@ -168,8 +168,10 @@ progress page), then add it, fix any field first, update the existing item it ma
 If no model answers, you can type the item in and keep the photos.
 
 The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
-and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
-use it on a network you trust. HEIC photos are rejected with directions for switching to JPEG.
+and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Without a certificate,
+traffic is plain HTTP: anyone watching the network could read the token, the sign-in cookie and
+your photos, so only do that on a network you trust (or set up HTTPS, below). HEIC photos are
+rejected with directions for switching to JPEG.
 
 On Windows, the firewall blocks the phone unless both of these hold:
 
@@ -188,6 +190,47 @@ On Windows, the firewall blocks the phone unless both of these hold:
 
   A block rule wins over an allow rule, so if a `python.exe` block rule covers Private networks,
   delete it under Windows Defender Firewall with Advanced Security (`wf.msc`) > Inbound Rules.
+
+##### HTTPS
+
+Set `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` in `.env` to a PEM certificate and its key (without
+a passphrase) and the page uses HTTPS, with a sign-in cookie that is only ever sent over it.
+Paths are relative to this folder; `data/` is gitignored, so keep them in `data/tls/`. Leave both
+empty for plain HTTP.
+
+With [Tailscale](https://tailscale.com) (same steps on Windows, macOS and Linux) the certificate
+is one the phone already trusts:
+
+1. Install Tailscale on this computer and the phone, signed in to the same tailnet.
+2. In the Tailscale admin console under DNS, turn on MagicDNS and HTTPS Certificates.
+3. Get a certificate for this computer's tailnet name (`tailscale status` shows the machine
+   name; the full name looks like `laptop.tail1234.ts.net`):
+
+   ```bash
+   tailscale cert --cert-file data/tls/cert.pem --key-file data/tls/key.pem laptop.tail1234.ts.net
+   ```
+
+   If it reports a permissions error, run it as administrator (Windows) or with `sudo` (Linux,
+   then `sudo chown $USER data/tls/*.pem`).
+4. Add to `.env`:
+
+   ```bash
+   OUTFIT_SERVE_CERT=data/tls/cert.pem
+   OUTFIT_SERVE_KEY=data/tls/key.pem
+   ```
+
+5. Run `uv run outfit serve --host <this computer's address from tailscale ip -4>` and open
+   `https://laptop.tail1234.ts.net:8787` on the phone.
+
+Tailscale certificates last 90 days: run step 3 again and restart `outfit serve` before then. The
+machine name is published in public certificate logs, so don't put anything private in it.
+
+Without Tailscale, any certificate the phone trusts works. For example,
+[mkcert](https://github.com/FiloSottile/mkcert) makes one for this computer's network address:
+`mkcert -cert-file data/tls/cert.pem -key-file data/tls/key.pem 192.168.1.20`. Then install
+mkcert's root certificate (in the folder `mkcert -CAROOT` prints) on the phone and mark it trusted
+(iOS: Settings > General > About > Certificate Trust Settings). The phone then trusts anything
+that certificate signs, so keep `rootCA-key.pem` private.
 
 Manage the closet:
 
@@ -282,9 +325,9 @@ All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`,
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
 in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs in to
-`outfit serve`) and `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other
-than this folder, set `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule`
-includes it in the job.
+`outfit serve`), `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` (HTTPS for `outfit serve`) and
+`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
+`OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
 
 ### Outside the US
 

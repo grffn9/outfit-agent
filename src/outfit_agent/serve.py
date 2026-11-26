@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -91,7 +92,7 @@ SECURITY_HEADERS = (
 
 
 class ServeError(RuntimeError):
-    """The page can't start (missing token, unsafe address, port in use)."""
+    """The page can't start (missing token, unsafe address, bad certificate, port in use)."""
 
 
 class BadRequest(Exception):
@@ -130,6 +131,35 @@ def check_host(host: str) -> str:
             f"won't listen on {host}: pass this computer's private network address with --host"
         )
     return host
+
+
+def tls_context(cert: Path | None, key: Path | None) -> ssl.SSLContext | None:
+    """HTTPS settings from a PEM certificate and its unencrypted key, or None for plain HTTP.
+
+    Errors name the setting, never the files' contents."""
+    if cert is None and key is None:
+        return None
+    if cert is None or key is None:
+        raise ServeError("for HTTPS set both OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY, or neither")
+    for setting, path in (("OUTFIT_SERVE_CERT", cert), ("OUTFIT_SERVE_KEY", key)):
+        if not path.is_file():
+            raise ServeError(f"{setting}: no file at {path}")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:  # a passphrase would make OpenSSL prompt on the console; refuse it instead
+        context.load_cert_chain(cert, key, password=lambda: b"")
+    except (ssl.SSLError, OSError, ValueError) as err:
+        raise ServeError(
+            "couldn't load OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY: they must be PEM files, the "
+            "key must match the certificate and have no passphrase"
+        ) from err
+    return context
+
+
+def wrap_connection(conn: socket.socket, tls: ssl.SSLContext) -> ssl.SSLSocket:
+    """TLS for one accepted connection. The handshake waits for the request's own thread, so a
+    slow or plain-HTTP client can't hold up the others."""
+    return tls.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
 
 
 def lan_address() -> str:
@@ -333,6 +363,7 @@ class App:
         photos_dir: Path,
         spawn: Callable[[Callable[[], None]], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        secure: bool = False,
     ):
         if len(token) < MIN_TOKEN:
             raise ServeError(
@@ -347,6 +378,7 @@ class App:
         self.photos_dir = photos_dir
         self.spawn = spawn or (lambda job: threading.Thread(target=job, daemon=True).start())
         self.clock = clock
+        self.secure = secure  # served over HTTPS: the cookie is only ever sent back over it
         self.root = Path(tempfile.mkdtemp(prefix="outfit-serve-"))
         self._lock = threading.Lock()  # guards drafts, failures and saving to the closet
         self._llm = threading.Lock()  # one model call at a time
@@ -637,7 +669,7 @@ class App:
                 self._failures.pop(req.client, None)
             cookie = (
                 f"{COOKIE}={self.session}; Path=/; Max-Age={SESSION_SECONDS}; HttpOnly; "
-                "SameSite=Strict"
+                "SameSite=Strict" + ("; Secure" if self.secure else "")
             )
             return redirect("/", cookie)
         with self._lock:
@@ -655,6 +687,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         pass
+
+    def setup(self) -> None:
+        super().setup()  # sets the timeout, which then covers the TLS handshake too
+        if isinstance(self.connection, ssl.SSLSocket):
+            self.connection.do_handshake()
 
     def _request(self, body: bytes = b"") -> Request:
         return Request(self.command, self.path, self.headers, body, self.client_address[0])
@@ -704,24 +741,33 @@ class Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"  # on Windows it would let two servers share a port
+    tls: ssl.SSLContext | None = None
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        if self.tls is not None:
+            conn = wrap_connection(conn, self.tls)
+        return conn, addr
 
     def handle_error(self, request, client_address) -> None:
         print(f"outfit serve: connection failed: {sys.exc_info()[0]}", file=sys.stderr)
 
 
-def run(app: App, host: str, port: int) -> None:
-    """Serve until Ctrl+C. The token is never printed."""
+def run(app: App, host: str, port: int, tls: ssl.SSLContext | None = None) -> None:
+    """Serve until Ctrl+C, over HTTPS when given a TLS context. No secret is ever printed."""
     check_host(host)
     try:
         server = _Server((host, port), Handler)
     except (OSError, OverflowError) as err:
         raise ServeError(f"couldn't listen on {host}:{port}: {err}") from err
     server.app = app  # type: ignore[attr-defined]
-    print(
-        f"Open http://{host}:{server.server_port} on your phone (same network) and sign in "
-        "with OUTFIT_SERVE_TOKEN. Ctrl+C stops it.",
-        flush=True,
-    )
+    server.tls = tls
+    port = server.server_port
+    if tls is None:
+        where = f"http://{host}:{port} on your phone (same network)"
+    else:  # a certificate for a name, such as a Tailscale one, only matches that name
+        where = f"https://{host}:{port} on your phone, or the name your certificate is for"
+    print(f"Open {where}, and sign in with OUTFIT_SERVE_TOKEN. Ctrl+C stops it.", flush=True)
     try:
         server.serve_forever()
     finally:

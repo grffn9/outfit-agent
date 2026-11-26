@@ -333,14 +333,16 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_serve(args, cfg: Config, closet: Closet) -> None:
+    tls = serve.tls_context(cfg.serve_cert, cfg.serve_key)
     app = serve.App(
         cfg.serve_token,
         lambda: Closet(cfg.db_path),
         lambda: Chain.parse(cfg.llm, cfg.api_keys),
         cfg.photos,
+        secure=tls is not None,
     )
     try:
-        serve.run(app, args.host or serve.lan_address(), args.port)
+        serve.run(app, args.host or serve.lan_address(), args.port, tls)
     finally:
         app.close()
 

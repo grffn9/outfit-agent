@@ -21,6 +21,11 @@ wheels/
 # Your closet: database, photos, daily outfits and trip plans
 data/
 
+# TLS certificates and keys for `outfit serve` (keep them in data/tls/)
+*.pem
+*.key
+*.crt
+
 # Editors and OS
 .vscode/*
 !.vscode/extensions.json
