@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 
 from outfit_agent import intake
-from outfit_agent.intake import add_item, merge_update, propose, save_photos
+from outfit_agent.intake import add_item, merge_update, propose, save_photos, update_item
+from outfit_agent.items import ItemError
 from outfit_agent.llm import LLMError, check_images
 from outfit_agent.pack import Trip, check_plan, plan_trip
 from outfit_agent.recommend import SuggestionError
@@ -146,4 +147,33 @@ def test_failed_photo_copy_leaves_no_item_or_files(closet, tmp_path, monkeypatch
             photos,
         )
     assert closet.items(None) == []
+    assert not list(photos.iterdir())
+
+
+def test_add_item_cleans_fields_before_copying_photos(closet, tmp_path):
+    photo = tmp_path / "shirt.jpg"
+    photo.write_bytes(b"shirt")
+    photos = tmp_path / "photos"
+    with pytest.raises(ItemError, match="warmth must be a number"):
+        add_item(
+            closet, {"name": "Blue shirt", "category": "top", "warmth": "hot"}, [photo], photos
+        )
+    assert closet.items(None) == [] and not (photos.exists() and list(photos.iterdir()))
+    item = add_item(closet, {"name": "Blue shirt", "category": "Shirt"}, [photo], photos)
+    assert (item.id, item.photos) == ("TOP-001", ["TOP-001-1.jpg"])
+    assert closet.get("TOP-001").photos == ["TOP-001-1.jpg"]
+
+
+def test_failed_update_removes_the_photos_it_copied(stocked, tmp_path, monkeypatch):
+    photo = tmp_path / "tag.jpg"
+    photo.write_bytes(b"tag")
+    photos = tmp_path / "photos"
+    match = stocked.get("TOP-002")
+
+    def broken_update(item_id, fields):
+        raise OSError("database is locked")
+
+    monkeypatch.setattr(stocked, "update", broken_update)
+    with pytest.raises(OSError, match="locked"):
+        update_item(stocked, match, {"name": match.name, "category": "top"}, [photo], photos)
     assert not list(photos.iterdir())

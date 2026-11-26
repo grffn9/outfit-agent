@@ -49,8 +49,8 @@ def test_bad_fields_are_rejected():
 
 
 @pytest.mark.parametrize("field", ["warmth", "formality"])
-@pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity"])
-def test_infinite_levels_are_rejected(field, value):
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity", float("nan"), "NaN"])
+def test_non_finite_levels_are_rejected(field, value):
     with pytest.raises(ItemError, match=rf"{field} must be a number from 1 to 5"):
         clean_fields({"name": "Thing", "category": "top", field: value})
 
