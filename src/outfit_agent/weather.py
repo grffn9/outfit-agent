@@ -1,7 +1,7 @@
 """Weather from Open-Meteo (free, no key) and place lookup from a postal code or city name.
 
-Weather data by Open-Meteo.com (CC BY 4.0); postal codes by Zippopotam.us; place names by
-GeoNames via Open-Meteo.
+Weather data by Open-Meteo.com (CC BY 4.0); postal codes by Zippopotam.us, then OpenStreetMap
+Nominatim (data © OpenStreetMap contributors, ODbL); place names by GeoNames via Open-Meteo.
 """
 
 from __future__ import annotations
@@ -19,6 +19,10 @@ FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 ZIP_URL = "https://api.zippopotam.us/{country}/{zip}"
+# Last resort for postal codes: no key, but at most 1 request a second and an identifying
+# User-Agent (http.USER_AGENT). resolve_place caches every answer, so each code is asked once.
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_TOWN = ("city", "town", "village", "suburb", "hamlet", "municipality", "county", "state")
 FORECAST_HORIZON = 15  # days after today that Open-Meteo forecasts (16 days including today)
 CLIMATE_YEARS = 5  # past years averaged for trip days beyond the forecast
 # The internal unit: everything is fetched, stored and compared in these, and converted only
@@ -186,6 +190,13 @@ def geocode(query: str, country: str = "US", get: Getter = http.get_json) -> Pla
             AttributeError,
         ):
             pass  # fall back to the name search, which also knows many postal codes
+        try:
+            return _name_lookup(query, country, get)
+        except WeatherError as e:
+            try:
+                return _nominatim_lookup(query, country, get)
+            except (http.FetchError, WeatherError, KeyError, ValueError, TypeError, AttributeError):
+                raise e from None  # keep the hint to try a town name
     return _name_lookup(query, country, get)
 
 
@@ -229,6 +240,28 @@ def _zip_lookup(code: str, country: str, get: Getter) -> Place:
         lat=float(place["latitude"]),
         lon=float(place["longitude"]),
     )
+
+
+def _nominatim_lookup(code: str, country: str, get: Getter) -> Place:
+    """OpenStreetMap's postcodes, for countries Zippopotam and GeoNames don't cover (IE, SG)."""
+    params = {
+        "postalcode": code,
+        "countrycodes": country.lower(),
+        "format": "jsonv2",
+        "addressdetails": 1,
+        "accept-language": "en",
+        "limit": 1,
+    }
+    results = get(NOMINATIM_URL, params)
+    if not isinstance(results, list) or not results:
+        raise WeatherError(f"OpenStreetMap has no place for '{code}'")
+    hit = results[0]
+    address = hit.get("address") or {}
+    region = address.get("country") or ""
+    towns = (address.get(k) for k in NOMINATIM_TOWN)
+    town = next((t for t in towns if t and t != region), "")  # not 'Singapore, Singapore'
+    name = ", ".join(p for p in (town, region) if p) or code
+    return Place(name=name, lat=float(hit["lat"]), lon=float(hit["lon"]))
 
 
 def _name_lookup(query: str, country: str, get: Getter) -> Place:
