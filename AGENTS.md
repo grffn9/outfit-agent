@@ -18,6 +18,8 @@ Google); offline rules take over when none answers.
 - Check setup: `uv run outfit check`
 - Test: `uv run pytest`
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
+- CI: `.github/workflows/ci.yml` runs the tests on Windows, macOS and Linux and the lint and
+  format checks on every PR and push to `main`. Keep it free of secrets and network calls.
 
 ## Layout
 
