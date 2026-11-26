@@ -151,8 +151,8 @@ Proposed item (from gemini):
 `e` lets you fix fields (`size=33x32`, `notes=runs a bit large`). If the photos look like an
 item you already have (say, a later photo of its tag), it offers to update that item instead.
 Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any LLM:
-`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
-exporting as JPEG first.
+`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. HEIC photos (from
+iPhones and some Android phones) need exporting as JPEG first.
 
 #### From your phone
 
@@ -169,8 +169,25 @@ If no model answers, you can type the item in and keep the photos.
 
 The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
 and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
-use it on a network you trust. The first run on Windows may ask to allow it through the firewall.
-HEIC photos are rejected with directions for switching to JPEG.
+use it on a network you trust. HEIC photos are rejected with directions for switching to JPEG.
+
+On Windows, the firewall blocks the phone unless both of these hold:
+
+- The network is Private: Settings > Network & internet > Wi-Fi (or Ethernet) > your network >
+  Network profile type > Private. Windows often sets home networks to Public, and
+  `Get-NetConnectionProfile` shows which one yours is.
+- Python is allowed in on Private networks. The first run asks for this; tick Private networks
+  and choose Allow. The program it names is the Python that uv's `.venv\pyvenv.cfg` points to
+  (`home =`), not `.venv\Scripts\python.exe`. If you cancelled that prompt, Windows saved a
+  block rule and won't ask again. You can instead allow just the port from an admin PowerShell
+  (change 8787 if you use `--port`):
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "outfit serve" -Direction Inbound -Protocol TCP -LocalPort 8787 -Action Allow -Profile Private
+  ```
+
+  A block rule wins over an allow rule, so if a `python.exe` block rule covers Private networks,
+  delete it under Windows Defender Firewall with Advanced Security (`wf.msc`) > Inbound Rules.
 
 Manage the closet:
 
