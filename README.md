@@ -151,8 +151,8 @@ Proposed item (from gemini):
 `e` lets you fix fields (`size=33x32`, `notes=runs a bit large`). If the photos look like an
 item you already have (say, a later photo of its tag), it offers to update that item instead.
 Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any LLM:
-`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
-exporting as JPEG first.
+`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. HEIC photos (from
+iPhones and some Android phones) need exporting as JPEG first.
 
 #### From your phone
 
@@ -168,9 +168,69 @@ progress page), then add it, fix any field first, update the existing item it ma
 If no model answers, you can type the item in and keep the photos.
 
 The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
-and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
-use it on a network you trust. The first run on Windows may ask to allow it through the firewall.
-HEIC photos are rejected with directions for switching to JPEG.
+and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Without a certificate,
+traffic is plain HTTP: anyone watching the network could read the token, the sign-in cookie and
+your photos, so only do that on a network you trust (or set up HTTPS, below). HEIC photos are
+rejected with directions for switching to JPEG.
+
+On Windows, the firewall blocks the phone unless both of these hold:
+
+- The network is Private: Settings > Network & internet > Wi-Fi (or Ethernet) > your network >
+  Network profile type > Private. Windows often sets home networks to Public, and
+  `Get-NetConnectionProfile` shows which one yours is.
+- Python is allowed in on Private networks. The first run asks for this; tick Private networks
+  and choose Allow. The program it names is the Python that uv's `.venv\pyvenv.cfg` points to
+  (`home =`), not `.venv\Scripts\python.exe`. If you cancelled that prompt, Windows saved a
+  block rule and won't ask again. You can instead allow just the port from an admin PowerShell
+  (change 8787 if you use `--port`):
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "outfit serve" -Direction Inbound -Protocol TCP -LocalPort 8787 -Action Allow -Profile Private
+  ```
+
+  A block rule wins over an allow rule, so if a `python.exe` block rule covers Private networks,
+  delete it under Windows Defender Firewall with Advanced Security (`wf.msc`) > Inbound Rules.
+
+##### HTTPS
+
+Set `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` in `.env` to a PEM certificate and its key (without
+a passphrase) and the page uses HTTPS, with a sign-in cookie that is only ever sent over it.
+Paths are relative to this folder; `data/` is gitignored, so keep them in `data/tls/`. Leave both
+empty for plain HTTP.
+
+With [Tailscale](https://tailscale.com) (same steps on Windows, macOS and Linux) the certificate
+is one the phone already trusts:
+
+1. Install Tailscale on this computer and the phone, signed in to the same tailnet.
+2. In the Tailscale admin console under DNS, turn on MagicDNS and HTTPS Certificates.
+3. Get a certificate for this computer's tailnet name (`tailscale status` shows the machine
+   name; the full name looks like `laptop.tail1234.ts.net`):
+
+   ```bash
+   tailscale cert --cert-file data/tls/cert.pem --key-file data/tls/key.pem laptop.tail1234.ts.net
+   ```
+
+   If it reports a permissions error, run it as administrator (Windows) or with `sudo` (Linux,
+   then `sudo chown $USER data/tls/*.pem`).
+4. Add to `.env`:
+
+   ```bash
+   OUTFIT_SERVE_CERT=data/tls/cert.pem
+   OUTFIT_SERVE_KEY=data/tls/key.pem
+   ```
+
+5. Run `uv run outfit serve --host <this computer's address from tailscale ip -4>` and open
+   `https://laptop.tail1234.ts.net:8787` on the phone.
+
+Tailscale certificates last 90 days: run step 3 again and restart `outfit serve` before then. The
+machine name is published in public certificate logs, so don't put anything private in it.
+
+Without Tailscale, any certificate the phone trusts works. For example,
+[mkcert](https://github.com/FiloSottile/mkcert) makes one for this computer's network address:
+`mkcert -cert-file data/tls/cert.pem -key-file data/tls/key.pem 192.168.1.20`. Then install
+mkcert's root certificate (in the folder `mkcert -CAROOT` prints) on the phone and mark it trusted
+(iOS: Settings > General > About > Certificate Trust Settings). The phone then trusts anything
+that certificate signs, so keep `rootCA-key.pem` private.
 
 Manage the closet:
 
@@ -227,16 +287,35 @@ searches for real product pages. Each link must be on that store's own site and 
 - `couldn't confirm this page`: the store blocked the check, so look before buying.
 - `store search`: no direct page was found, so this searches the store for the item.
 
-Add `--no-suggest` to only choose stores and get search links. Finding products needs the `claude`
-CLI, because agy runs with all tools disabled and the other backends don't have web search set up
-here; without it you get store searches. The online store list is US retailers. Prices are estimates
-in US dollars, before tax and shipping. Each session is saved to `data/shopping/`.
+Add `--no-suggest` to only choose stores and get search links, and `--style "preppy"` to shop
+for a look. Prices are estimates before tax and shipping. Each session is saved to
+`data/shopping/`.
+
+Finding products needs a backend that can search the web without running anything else:
+
+| Backend | Web search |
+| --- | --- |
+| `claude` CLI | Its WebSearch and WebFetch tools only |
+| `anthropic` | Anthropic's web search and fetch, limited to the store sites |
+| `openai` | OpenAI's web search, limited to the store sites |
+| `google` | Grounding with Google Search (Gemini can't limit it to the stores) |
+| `copilot` | Not used: its web flags couldn't be tested (no quota, November 2026) |
+| `gemini` (agy) | Not used: agy runs with all tools disabled |
+
+Each search is billed by the provider on top of the tokens (`outfit shop` allows 10 per call).
+Anthropic's web search must be turned on for your organization in the Claude Console. Without a
+backend that can search, you get store searches.
+
+**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia and the euro
+area each have their own store list and currency (`$`, `£`, `€`). Typical prices are converted
+roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
+own search page couldn't be checked, the search link is a web search of just that store's site.
 
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
 - `--zip 10001` to use another postal code's or place's weather for one run
-- `--style "dark academia"` on `today`, `with` and `pack` to aim for a look. Weather, formal
+- `--style "dark academia"` on `today`, `with`, `pack` and `shop` to aim for a look. Weather, formal
   events and item notes still come first. On `today` it picks again, unless the day is already
   logged as worn (add `--new` to replace it). For a style you always want, use `OUTFIT_PROFILE`.
 - `--no-llm` to use only the offline rules
@@ -260,13 +339,14 @@ matches, they say so and pick without it.
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
+`OUTFIT_CLOCK` (`12` or `24`, default `12`),
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
 in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs in to
-`outfit serve`) and `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other
-than this folder, set `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule`
-includes it in the job.
+`outfit serve`), `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` (HTTPS for `outfit serve`) and
+`OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
+`OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
 
 ### Outside the US
 
@@ -274,17 +354,23 @@ includes it in the job.
 OUTFIT_ZIP=10115
 OUTFIT_COUNTRY=DE
 OUTFIT_UNITS=metric
+OUTFIT_CLOCK=24
 ```
 
 `OUTFIT_UNITS=metric` shows °C, km/h, mm and cm in `today`, `with`, `pack`, `check` and phone
 notifications, and tells the model which units it's reading. The offline rules work in one
-internal unit, so the same real temperature gets the same pick either way.
+internal unit, so the same real temperature gets the same pick either way. `OUTFIT_CLOCK=24`
+labels the weather's hours `08:00` instead of `8am`; it's separate from `OUTFIT_UNITS` because not
+everyone who uses metric uses a 24-hour clock. Calendar times are always 24-hour.
 
-`OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). Postal codes go to
-[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search.
-For the UK, Canada and the Netherlands only the first part of the code is looked up, so
-`SW1A 1AA` gives the weather for the `SW1A` area. Some codes aren't in either source (Irish
-Eircodes, for example): use a town name such as `Dublin, Ireland` instead, which works from any
+`OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). It also picks the shopping
+stores and currency (see [Going shopping](#going-shopping)). Postal codes go to
+[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search,
+then OpenStreetMap's [Nominatim](https://nominatim.org), which knows codes the other two don't,
+such as Irish Eircodes (`D02 X285`) and Singapore codes (`018956`). None needs a key, and the
+answer is cached, so each code is looked up once. Zippopotam has only the first part of codes
+for the UK, Canada and the Netherlands, so `SW1A 1AA` gives the weather for the `SW1A` area. If
+no source knows a code, use a town name such as `Dublin, Ireland` instead, which works from any
 country.
 
 ## Develop
@@ -294,5 +380,11 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests on
+Windows, macOS and Linux and the lint and format checks on every pull request and every push to
+`main`. It needs no secrets and makes no network calls beyond installing dependencies.
+
 Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
-use); postal code lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
+use); postal code lookup by [Zippopotam.us](https://zippopotam.us) and
+[Nominatim](https://nominatim.org) (data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors, ODbL); place search by GeoNames.

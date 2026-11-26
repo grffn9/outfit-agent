@@ -1,7 +1,11 @@
-"""The phone intake page, driven through its handlers: no sockets, network or LLM calls."""
+"""The phone intake page, driven through its handlers: no listening sockets, network or LLM
+calls. The HTTPS test talks over a local socket pair."""
 
 import io
 import re
+import socket
+import ssl
+import threading
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -20,8 +24,10 @@ from outfit_agent.serve import (
     Request,
     ServeError,
     check_host,
+    tls_context,
+    wrap_connection,
 )
-from tests.conftest import CLOSET, FakeChain
+from tests.conftest import CLOSET, FakeChain, make_certificate
 
 TOKEN = "correct-horse-battery-staple"
 # Real signatures around bytes that would trip a text-based parser.
@@ -182,7 +188,14 @@ def test_sign_in_sets_a_private_cookie_that_is_not_the_token(build):
     assert res.status == 303 and location(res) == "/"
     cookie = dict(res.headers)["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and TOKEN not in cookie
+    assert "Secure" not in cookie  # a Secure cookie would never come back over plain HTTP
     assert phone.get("/").status == 200
+
+
+def test_the_cookie_is_secure_over_https(build):
+    res = Phone(build(secure=True)).post("/login", {"token": TOKEN})
+    assert res.status == 303
+    assert "; Secure" in dict(res.headers)["Set-Cookie"]
 
 
 def test_a_wrong_token_is_refused_and_repeats_are_locked_out(build):
@@ -261,6 +274,7 @@ def test_heic_is_rejected_with_directions(build, name):
     res = Phone(app).sign_in().upload([(name, HEIC)], "keep this text")
     body = text(res)
     assert res.status == 415 and "HEIC" in body and "Most Compatible" in body
+    assert "Android" in body  # Android camera apps can save HEIF too, and Chrome sends it as-is
     assert "keep this text" in body and app.jobs == []
 
 
@@ -548,3 +562,75 @@ def test_http_ignores_a_body_cut_short(build):
     raw = b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\ntoken="
     _, sent, _ = drive(app, raw)
     assert sent == b"" and app._failures == {}
+
+
+# ---- HTTPS -------------------------------------------------------------------------------
+
+
+def test_https_is_off_without_a_certificate():
+    assert tls_context(None, None) is None
+
+
+@pytest.mark.parametrize("missing", ["cert", "key"])
+def test_https_needs_both_a_certificate_and_a_key(missing, tmp_path):
+    cert, key = make_certificate(tmp_path)
+    with pytest.raises(ServeError, match="both OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY"):
+        tls_context(None if missing == "cert" else cert, None if missing == "key" else key)
+
+
+def test_https_names_the_setting_whose_file_is_missing(tmp_path):
+    cert, _ = make_certificate(tmp_path)
+    with pytest.raises(ServeError, match="OUTFIT_SERVE_KEY"):
+        tls_context(cert, tmp_path / "nowhere.pem")
+
+
+def test_https_refuses_a_key_that_does_not_load_without_quoting_it(tmp_path):
+    cert, _ = make_certificate(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    _, wrong_key = make_certificate(other)  # a real key, but not this certificate's
+    junk = tmp_path / "junk.pem"
+    junk.write_text("-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n")
+    for key in (wrong_key, junk):
+        with pytest.raises(ServeError) as err:
+            tls_context(cert, key)
+        assert "c2VjcmV0" not in str(err.value) and "BEGIN" not in str(err.value)
+
+
+def test_https_sign_in_works_end_to_end_and_logs_no_secret(build, tmp_path, capfd):
+    """A real TLS handshake and request over a socket pair: no network involved."""
+    cert, key = make_certificate(tmp_path)
+    app = build(secure=True)
+    server_side, client_side = socket.socketpair()
+    server_tls = wrap_connection(server_side, tls_context(cert, key))
+
+    def serve_one():
+        try:
+            Handler(server_tls, ("192.168.1.50", 50000), SimpleNamespace(app=app))
+        finally:
+            server_tls.close()
+
+    worker = threading.Thread(target=serve_one)
+    worker.start()
+    phone_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # trusts only this test certificate
+    phone_tls.load_verify_locations(cert)
+    body = f"token={TOKEN}".encode()
+    client_side.settimeout(20)
+    with phone_tls.wrap_socket(client_side, server_hostname="localhost") as conn:
+        conn.sendall(
+            b"POST /login HTTP/1.1\r\nHost: localhost:8787\r\nOrigin: https://localhost:8787\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        )
+        received = bytearray()  # a 303 has no body: stop at the end of the headers, since
+        while b"\r\n\r\n" not in received:  # reading past the server's close fails on Linux
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+    worker.join(5)
+    head = bytes(received).split(b"\r\n\r\n", 1)[0].decode()
+    assert head.startswith("HTTP/1.0 303") and "Location: /" in head
+    assert re.search(r"Set-Cookie: outfit_session=\w+;.*; Secure", head)
+    out, err = capfd.readouterr()
+    for secret in (TOKEN, key.read_text(), cert.read_text()):
+        assert secret not in out + err + head

@@ -6,9 +6,11 @@ import base64
 import io
 import json
 import os
+import ssl
 import urllib.error
 
 import pytest
+import truststore
 
 from outfit_agent import cli, config, http, llm, weather
 from outfit_agent.db import Closet
@@ -290,7 +292,7 @@ def test_unreadable_photo_is_an_llm_error_before_any_call(tmp_path):
 def test_key_echoed_by_a_provider_never_reaches_the_error(monkeypatch):
     """A 401 body can quote the key; the real HTTP helper must not pass it on."""
 
-    def refuse(req, timeout):
+    def refuse(req, timeout, context):
         body = io.BytesIO(b'{"error": "Incorrect API key provided: sk-ant-secret"}')
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
 
@@ -317,7 +319,7 @@ def test_http_request_honours_a_custom_timeout(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    def fake_urlopen(req, timeout):
+    def fake_urlopen(req, timeout, context):
         seen.append(timeout)
         return Reply(b"ok")
 
@@ -325,6 +327,27 @@ def test_http_request_honours_a_custom_timeout(monkeypatch):
     assert http.request("https://x.example/", timeout=123) == b"ok"
     assert http.request("https://x.example/") == b"ok"
     assert seen == [123, http.TIMEOUT]
+
+
+def test_https_uses_the_os_trust_store_without_patching_ssl(monkeypatch):
+    """A global truststore patch would break `outfit serve`'s HTTPS: its context is client-only."""
+    contexts = []
+
+    class Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout, context):
+        contexts.append(context)
+        return Reply(b"ok")
+
+    monkeypatch.setattr(http.urllib.request, "urlopen", fake_urlopen)
+    http.request("https://x.example/")
+    assert isinstance(contexts[0], truststore.SSLContext)
+    assert ssl.SSLContext.__module__ == "ssl"
 
 
 # ---- config --------------------------------------------------------------------------------
@@ -391,7 +414,7 @@ def test_phone_page_chain_gets_the_api_keys(home, monkeypatch):
     built = {}
 
     class FakeApp:
-        def __init__(self, token, open_closet, make_chain, photos):
+        def __init__(self, token, open_closet, make_chain, photos, secure=False):
             built["chain"] = make_chain()
 
         def close(self):
@@ -436,3 +459,66 @@ def test_intake_reads_a_photo_through_each_provider(name, tmp_path):
     proposal = propose([photo], "", [], Chain.parse(name, KEYS, post))
     assert proposal.fields["name"] == "Red scarf" and proposal.source == name
     assert sent_image(name, post.calls[0]["body"])[0] == "image/webp"
+
+
+# ---- web search ----------------------------------------------------------------------------
+
+STORES = ("uniqlo.com", "www.gap.com")
+
+
+def test_anthropic_web_calls_get_only_search_and_fetch_on_the_store_sites():
+    post = FakePost(ANTHROPIC_OK)
+    assert backend("anthropic", post).run("find jeans", web=True, domains=STORES) == ANSWER
+    tools = post.calls[0]["body"]["tools"]
+    assert [t["type"] for t in tools] == ["web_search_20260209", "web_fetch_20260209"]
+    assert all(t["allowed_domains"] == list(STORES) and t["max_uses"] > 0 for t in tools)
+
+
+def test_anthropic_models_without_dynamic_filtering_get_the_basic_web_tools():
+    post = FakePost(ANTHROPIC_OK)
+    backend("anthropic", post, "claude-haiku-5-5").run("find jeans", web=True, domains=STORES)
+    tools = post.calls[0]["body"]["tools"]
+    assert [t["type"] for t in tools] == ["web_search_20250305", "web_fetch_20250910"]
+
+
+def test_anthropic_resumes_a_paused_web_turn():
+    paused = {
+        "stop_reason": "pause_turn",
+        "content": [
+            {"type": "text", "text": "Searching. "},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}},
+        ],
+    }
+    post = FakePost(paused, ANTHROPIC_OK)
+    assert backend("anthropic", post).run("find jeans", web=True, domains=STORES).endswith(ANSWER)
+    resumed = post.calls[1]["body"]["messages"]
+    assert [m["role"] for m in resumed] == ["user", "assistant"]
+    assert resumed[1]["content"] == paused["content"]
+
+
+def test_anthropic_gives_up_on_a_turn_that_keeps_pausing():
+    paused = {"stop_reason": "pause_turn", "content": []}
+    post = FakePost(*[paused] * (llm.MAX_CONTINUATIONS + 1))
+    with pytest.raises(LLMError, match="pause_turn"):
+        backend("anthropic", post).run("find jeans", web=True, domains=STORES)
+
+
+def test_openai_web_calls_search_only_the_store_sites():
+    post = FakePost(OPENAI_OK)
+    assert backend("openai", post).run("find jeans", web=True, domains=STORES) == ANSWER
+    assert post.calls[0]["body"]["tools"] == [
+        {"type": "web_search", "filters": {"allowed_domains": list(STORES)}}
+    ]
+
+
+def test_google_web_calls_ground_with_google_search():
+    post = FakePost(GOOGLE_OK)
+    assert backend("google", post).run("find jeans", web=True, domains=STORES) == ANSWER
+    assert post.calls[0]["body"]["tools"] == [{"google_search": {}}]
+
+
+@pytest.mark.parametrize("name", ["anthropic", "openai", "google"])
+def test_plain_api_calls_get_no_tools(name):
+    post = FakePost(OK[name])
+    backend(name, post).run("hello")
+    assert "tools" not in post.calls[0]["body"]

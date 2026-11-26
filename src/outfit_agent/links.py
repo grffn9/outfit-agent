@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .http import USER_AGENT
+from .http import TLS, USER_AGENT
 
 LINK_TIMEOUT = 10
 MAX_REDIRECTS = 5
@@ -33,7 +33,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=TLS))
 
 
 def on_domain(url: str, domain: str) -> bool:

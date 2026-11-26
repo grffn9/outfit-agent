@@ -1,7 +1,7 @@
 """Weather from Open-Meteo (free, no key) and place lookup from a postal code or city name.
 
-Weather data by Open-Meteo.com (CC BY 4.0); postal codes by Zippopotam.us; place names by
-GeoNames via Open-Meteo.
+Weather data by Open-Meteo.com (CC BY 4.0); postal codes by Zippopotam.us, then OpenStreetMap
+Nominatim (data © OpenStreetMap contributors, ODbL); place names by GeoNames via Open-Meteo.
 """
 
 from __future__ import annotations
@@ -19,12 +19,17 @@ FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 ZIP_URL = "https://api.zippopotam.us/{country}/{zip}"
+# Last resort for postal codes: no key, but at most 1 request a second and an identifying
+# User-Agent (http.USER_AGENT). resolve_place caches every answer, so each code is asked once.
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_TOWN = ("city", "town", "village", "suburb", "hamlet", "municipality", "county", "state")
 FORECAST_HORIZON = 15  # days after today that Open-Meteo forecasts (16 days including today)
 CLIMATE_YEARS = 5  # past years averaged for trip days beyond the forecast
 # The internal unit: everything is fetched, stored and compared in these, and converted only
 # for display and the LLM prompt, so the rules' thresholds mean the same in every OUTFIT_UNITS.
 UNITS = {"temperature_unit": "fahrenheit", "wind_speed_unit": "mph", "precipitation_unit": "inch"}
 UNIT_SYSTEMS = ("us", "metric")
+CLOCKS = ("12", "24")  # OUTFIT_CLOCK: how hour labels read, "8am" or "08:00"
 KMH_PER_MPH = 1.609344
 MM_PER_INCH = 25.4
 CM_PER_INCH = 2.54
@@ -186,6 +191,13 @@ def geocode(query: str, country: str = "US", get: Getter = http.get_json) -> Pla
             AttributeError,
         ):
             pass  # fall back to the name search, which also knows many postal codes
+        try:
+            return _name_lookup(query, country, get)
+        except WeatherError as e:
+            try:
+                return _nominatim_lookup(query, country, get)
+            except (http.FetchError, WeatherError, KeyError, ValueError, TypeError, AttributeError):
+                raise e from None  # keep the hint to try a town name
     return _name_lookup(query, country, get)
 
 
@@ -229,6 +241,28 @@ def _zip_lookup(code: str, country: str, get: Getter) -> Place:
         lat=float(place["latitude"]),
         lon=float(place["longitude"]),
     )
+
+
+def _nominatim_lookup(code: str, country: str, get: Getter) -> Place:
+    """OpenStreetMap's postcodes, for countries Zippopotam and GeoNames don't cover (IE, SG)."""
+    params = {
+        "postalcode": code,
+        "countrycodes": country.lower(),
+        "format": "jsonv2",
+        "addressdetails": 1,
+        "accept-language": "en",
+        "limit": 1,
+    }
+    results = get(NOMINATIM_URL, params)
+    if not isinstance(results, list) or not results:
+        raise WeatherError(f"OpenStreetMap has no place for '{code}'")
+    hit = results[0]
+    address = hit.get("address") or {}
+    region = address.get("country") or ""
+    towns = (address.get(k) for k in NOMINATIM_TOWN)
+    town = next((t for t in towns if t and t != region), "")  # not 'Singapore, Singapore'
+    name = ", ".join(p for p in (town, region) if p) or code
+    return Place(name=name, lat=float(hit["lat"]), lon=float(hit["lon"]))
 
 
 def _name_lookup(query: str, country: str, get: Getter) -> Place:
@@ -281,7 +315,9 @@ def fetch_day(place: Place, day: date, get: Getter = http.get_json) -> dict:
         raise WeatherError(f"weather forecast unavailable: {e}") from e
 
 
-def _hour_label(hour: int) -> str:
+def _hour_label(hour: int, clock: str = "12") -> str:
+    if clock == "24":
+        return f"{hour:02d}:00"
     suffix = "am" if hour < 12 else "pm"
     return f"{hour % 12 or 12}{suffix}"
 
@@ -315,7 +351,12 @@ def _conditions(codes: list) -> str:
 
 
 def summarize_day(
-    raw: dict, day: date, start_hour: int = 7, end_hour: int = 22, units: str = "us"
+    raw: dict,
+    day: date,
+    start_hour: int = 7,
+    end_hour: int = 22,
+    units: str = "us",
+    clock: str = "12",
 ) -> DayWeather:
     """Summarize the hours the user is up and about."""
     rows = _rows(raw, day, start_hour, end_hour)
@@ -333,7 +374,7 @@ def summarize_day(
     for r in marks:
         if r.get("temperature_2m") is None:
             continue
-        text = f"{_hour_label(r['_h'])} {temp_text(float(r['temperature_2m']), units)}"
+        text = f"{_hour_label(r['_h'], clock)} {temp_text(float(r['temperature_2m']), units)}"
         chance = r.get("precipitation_probability")
         if chance is not None and chance >= 30:
             text += f" ({chance}% precip)"
