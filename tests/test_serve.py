@@ -621,8 +621,11 @@ def test_https_sign_in_works_end_to_end_and_logs_no_secret(build, tmp_path, capf
             b"POST /login HTTP/1.1\r\nHost: localhost:8787\r\nOrigin: https://localhost:8787\r\n"
             b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
         )
-        received = bytearray()
-        while chunk := conn.recv(4096):
+        received = bytearray()  # a 303 has no body: stop at the end of the headers, since
+        while b"\r\n\r\n" not in received:  # reading past the server's close fails on Linux
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
             received += chunk
     worker.join(5)
     head = bytes(received).split(b"\r\n\r\n", 1)[0].decode()
