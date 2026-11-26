@@ -12,7 +12,9 @@ from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(
-        f"OUTFIT_ZIP=05401\nOUTFIT_CALENDARS={FIXTURES / 'school.ics'}\nOUTFIT_DAY=7-22\n",
+        f"OUTFIT_ZIP=05401\nOUTFIT_CALENDARS={FIXTURES / 'school.ics'}\nOUTFIT_DAY=7-22\n"
+        # Pin the timezone so event hours and rain totals don't depend on the machine's.
+        "OUTFIT_TZ=America/New_York\n",
         encoding="utf-8",
     )
     for key in (
@@ -257,7 +259,8 @@ def test_add_can_retry_after_a_photo_copy_failure(home, capsys, tmp_path):
         "category=top",
     )
     code, _, err = run(capsys, *args)
-    assert code == 1 and "already exists" in err
+    # Windows says "already exists", macOS and Linux say "File exists".
+    assert code == 1 and "exists" in err and "photos" in err
     photos_dir.unlink()
     code, out, err = run(capsys, *args)
     assert code == 0, err

@@ -298,5 +298,9 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests on
+Windows, macOS and Linux and the lint and format checks on every pull request and every push to
+`main`. It needs no secrets and makes no network calls beyond installing dependencies.
+
 Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
 use); postal code lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
