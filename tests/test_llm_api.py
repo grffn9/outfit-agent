@@ -459,3 +459,66 @@ def test_intake_reads_a_photo_through_each_provider(name, tmp_path):
     proposal = propose([photo], "", [], Chain.parse(name, KEYS, post))
     assert proposal.fields["name"] == "Red scarf" and proposal.source == name
     assert sent_image(name, post.calls[0]["body"])[0] == "image/webp"
+
+
+# ---- web search ----------------------------------------------------------------------------
+
+STORES = ("uniqlo.com", "www.gap.com")
+
+
+def test_anthropic_web_calls_get_only_search_and_fetch_on_the_store_sites():
+    post = FakePost(ANTHROPIC_OK)
+    assert backend("anthropic", post).run("find jeans", web=True, domains=STORES) == ANSWER
+    tools = post.calls[0]["body"]["tools"]
+    assert [t["type"] for t in tools] == ["web_search_20260209", "web_fetch_20260209"]
+    assert all(t["allowed_domains"] == list(STORES) and t["max_uses"] > 0 for t in tools)
+
+
+def test_anthropic_models_without_dynamic_filtering_get_the_basic_web_tools():
+    post = FakePost(ANTHROPIC_OK)
+    backend("anthropic", post, "claude-haiku-5-5").run("find jeans", web=True, domains=STORES)
+    tools = post.calls[0]["body"]["tools"]
+    assert [t["type"] for t in tools] == ["web_search_20250305", "web_fetch_20250910"]
+
+
+def test_anthropic_resumes_a_paused_web_turn():
+    paused = {
+        "stop_reason": "pause_turn",
+        "content": [
+            {"type": "text", "text": "Searching. "},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}},
+        ],
+    }
+    post = FakePost(paused, ANTHROPIC_OK)
+    assert backend("anthropic", post).run("find jeans", web=True, domains=STORES).endswith(ANSWER)
+    resumed = post.calls[1]["body"]["messages"]
+    assert [m["role"] for m in resumed] == ["user", "assistant"]
+    assert resumed[1]["content"] == paused["content"]
+
+
+def test_anthropic_gives_up_on_a_turn_that_keeps_pausing():
+    paused = {"stop_reason": "pause_turn", "content": []}
+    post = FakePost(*[paused] * (llm.MAX_CONTINUATIONS + 1))
+    with pytest.raises(LLMError, match="pause_turn"):
+        backend("anthropic", post).run("find jeans", web=True, domains=STORES)
+
+
+def test_openai_web_calls_search_only_the_store_sites():
+    post = FakePost(OPENAI_OK)
+    assert backend("openai", post).run("find jeans", web=True, domains=STORES) == ANSWER
+    assert post.calls[0]["body"]["tools"] == [
+        {"type": "web_search", "filters": {"allowed_domains": list(STORES)}}
+    ]
+
+
+def test_google_web_calls_ground_with_google_search():
+    post = FakePost(GOOGLE_OK)
+    assert backend("google", post).run("find jeans", web=True, domains=STORES) == ANSWER
+    assert post.calls[0]["body"]["tools"] == [{"google_search": {}}]
+
+
+@pytest.mark.parametrize("name", ["anthropic", "openai", "google"])
+def test_plain_api_calls_get_no_tools(name):
+    post = FakePost(OK[name])
+    backend(name, post).run("hello")
+    assert "tools" not in post.calls[0]["body"]

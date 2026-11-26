@@ -111,12 +111,14 @@ class FakeChain:
         self.prompts: list[str] = []
         self.images: list = []
         self.web: list[bool] = []
+        self.domains: list[tuple[str, ...]] = []
         self.last_backend = name
 
-    def ask_json(self, prompt: str, images=None, web: bool = False):
+    def ask_json(self, prompt: str, images=None, web: bool = False, domains=()):
         self.prompts.append(prompt)
         self.images.append(images)
         self.web.append(web)
+        self.domains.append(tuple(domains))
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer

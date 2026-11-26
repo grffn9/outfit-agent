@@ -22,11 +22,11 @@ from .pack import Trip, plan_trip
 from .recommend import Context, Suggestion, SuggestionError, clean_style, suggest
 from .shop import (
     MODES,
-    STORES,
+    US_MARKET,
     ShopError,
     ShopRequest,
     judge_find,
-    money,
+    market_for,
     parse_money,
     parse_stores,
     parse_wants,
@@ -476,7 +476,7 @@ def _shop_finds(req: ShopRequest, chain: Chain | None, items: dict[str, Item]) -
             if price <= remaining and _ask("Buying it? [y/N] ") in ("y", "yes"):
                 bought.append((without_price(find), price))
                 remaining -= price
-                print(f"{money(remaining)} left of {money(req.budget)}.")
+                print(f"{req.money(remaining)} left of {req.money(req.budget)}.")
     except KeyboardInterrupt:
         print()
     return bought
@@ -498,17 +498,21 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
         raise CLIError("--stores is only for in-person shopping; online picks the stores for you")
     if mode == "in-person" and args.suggest is not None:
         raise CLIError("--suggest and --no-suggest are only for online shopping")
+    style = clean_style(args.style)
+    market = market_for(cfg.country)
+    if market is None:
+        market = US_MARKET
+        warn(f"no store list for {cfg.country} yet; using US stores and US dollars")
     budget = parse_money(args.budget or _ask_text("How much do you want to spend? "))
     wanted = args.want or ""
     suggestions = True
     if mode == "in-person":
-        stores = parse_stores(args.stores or _ask_text("Which stores? (commas between them) "))
+        text = args.stores or _ask_text("Which stores? (commas between them) ")
+        stores = parse_stores(text, market)
         if not stores:
             raise CLIError("name at least one store")
     else:
-        stores = list(STORES)
-        if cfg.country != "US":
-            warn("the online store list is US retailers, with prices in US dollars")
+        stores = list(market.stores)
         if args.want is None:
             wanted = _ask_text("What kinds of clothes? (blank: what your closet needs) ")
         suggestions = args.suggest
@@ -526,6 +530,8 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
         wants=parse_wants(wanted),
         history=closet.history(day),
         profile=cfg.profile,
+        style=style,
+        market=market,
     )
     chain = make_chain(cfg, args.no_llm or not suggestions)
     if chain is not None:
@@ -536,7 +542,7 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     print(text)
     if mode == "in-person":
         bought = _shop_finds(req, chain, _by_id(closet))
-        receipt = render.shopping_receipt(budget, bought)
+        receipt = render.shopping_receipt(budget, bought, market.currency)
         text += f"\n\n{receipt}"
         print(f"\n{receipt}")
         if bought:
@@ -658,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="online: find specific products with links, or only choose stores",
     )
     sp.add_argument("--no-llm", action="store_true", help="use the offline rules only")
+    style_opt(sp)
     sp.set_defaults(func=cmd_shop)
 
     sp = sub.add_parser("add", help="add an item from photos of it and/or its tags")

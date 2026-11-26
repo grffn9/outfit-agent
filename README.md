@@ -287,16 +287,35 @@ searches for real product pages. Each link must be on that store's own site and 
 - `couldn't confirm this page`: the store blocked the check, so look before buying.
 - `store search`: no direct page was found, so this searches the store for the item.
 
-Add `--no-suggest` to only choose stores and get search links. Finding products needs the `claude`
-CLI, because agy runs with all tools disabled and the other backends don't have web search set up
-here; without it you get store searches. The online store list is US retailers. Prices are estimates
-in US dollars, before tax and shipping. Each session is saved to `data/shopping/`.
+Add `--no-suggest` to only choose stores and get search links, and `--style "preppy"` to shop
+for a look. Prices are estimates before tax and shipping. Each session is saved to
+`data/shopping/`.
+
+Finding products needs a backend that can search the web without running anything else:
+
+| Backend | Web search |
+| --- | --- |
+| `claude` CLI | Its WebSearch and WebFetch tools only |
+| `anthropic` | Anthropic's web search and fetch, limited to the store sites |
+| `openai` | OpenAI's web search, limited to the store sites |
+| `google` | Grounding with Google Search (Gemini can't limit it to the stores) |
+| `copilot` | Not used: its web flags couldn't be tested (no quota, November 2026) |
+| `gemini` (agy) | Not used: agy runs with all tools disabled |
+
+Each search is billed by the provider on top of the tokens (`outfit shop` allows 10 per call).
+Anthropic's web search must be turned on for your organization in the Claude Console. Without a
+backend that can search, you get store searches.
+
+**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia and the euro
+area each have their own store list and currency (`$`, `£`, `€`). Typical prices are converted
+roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
+own search page couldn't be checked, the search link is a web search of just that store's site.
 
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
 - `--zip 10001` to use another postal code's or place's weather for one run
-- `--style "dark academia"` on `today`, `with` and `pack` to aim for a look. Weather, formal
+- `--style "dark academia"` on `today`, `with`, `pack` and `shop` to aim for a look. Weather, formal
   events and item notes still come first. On `today` it picks again, unless the day is already
   logged as worn (add `--new` to replace it). For a style you always want, use `OUTFIT_PROFILE`.
 - `--no-llm` to use only the offline rules
@@ -344,7 +363,8 @@ internal unit, so the same real temperature gets the same pick either way. `OUTF
 labels the weather's hours `08:00` instead of `8am`; it's separate from `OUTFIT_UNITS` because not
 everyone who uses metric uses a 24-hour clock. Calendar times are always 24-hour.
 
-`OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). Postal codes go to
+`OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). It also picks the shopping
+stores and currency (see [Going shopping](#going-shopping)). Postal codes go to
 [Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search,
 then OpenStreetMap's [Nominatim](https://nominatim.org), which knows codes the other two don't,
 such as Irish Eircodes (`D02 X285`) and Singapore codes (`018956`). None needs a key, and the

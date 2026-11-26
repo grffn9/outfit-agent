@@ -7,7 +7,7 @@ from datetime import date
 from .items import Item, describe
 from .pack import TripPlan
 from .recommend import Context, Suggestion
-from .shop import ShopPlan, Verdict, money
+from .shop import USD, Currency, ShopPlan, Verdict, money
 from .weather import DayWeather
 
 
@@ -102,8 +102,11 @@ LINK_NOTES = {
 
 
 def shopping(plan: ShopPlan) -> str:
+    def cash(cents: int) -> str:
+        return money(cents, plan.currency)
+
     where = "in person" if plan.mode == "in-person" else "online"
-    lines = [f"# Shopping {where}: {money(plan.budget)} budget"]
+    lines = [f"# Shopping {where}: {cash(plan.budget)} budget"]
     if plan.mode == "in-person":
         lines += [
             f"Stores: {', '.join(plan.stores)}",
@@ -114,7 +117,7 @@ def shopping(plan: ShopPlan) -> str:
         for p in (p for p in plan.picks if p.store == store):
             why = f": {p.why}" if p.why else ""
             pairs = f" (goes with {', '.join(p.pairs_with)})" if p.pairs_with else ""
-            lines.append(f"- {p.name}, about {money(p.price)}{why}{pairs}")
+            lines.append(f"- {p.name}, about {cash(p.price)}{why}{pairs}")
             if p.url:
                 lines.append(f"  {p.url} ({LINK_NOTES.get(p.link, 'unchecked')})")
     if not plan.picks:
@@ -122,7 +125,7 @@ def shopping(plan: ShopPlan) -> str:
     left = plan.budget - plan.total
     lines += [
         "",
-        f"Plan: about {money(plan.total)} of {money(plan.budget)}, {money(left)} left, "
+        f"Plan: about {cash(plan.total)} of {cash(plan.budget)}, {cash(left)} left, "
         "before tax and shipping.",
     ]
     if plan.tips:
@@ -144,10 +147,13 @@ def shopping_verdict(verdict: Verdict, items: dict[str, Item]) -> str:
     return "\n".join(lines)
 
 
-def shopping_receipt(budget: int, bought: list[tuple[str, int]]) -> str:
+def shopping_receipt(budget: int, bought: list[tuple[str, int]], currency: Currency = USD) -> str:
+    def cash(cents: int) -> str:
+        return money(cents, currency)
+
     spent = sum(price for _, price in bought)
-    lines = ["Bought:"] + [f"- {name}, {money(price)}" for name, price in bought] if bought else []
-    lines.append(f"Spent {money(spent)} of {money(budget)}, {money(budget - spent)} left.")
+    lines = ["Bought:"] + [f"- {name}, {cash(price)}" for name, price in bought] if bought else []
+    lines.append(f"Spent {cash(spent)} of {cash(budget)}, {cash(budget - spent)} left.")
     return "\n".join(lines)
 
 

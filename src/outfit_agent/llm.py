@@ -2,7 +2,9 @@
 Code) or directly over HTTP with an API key (Anthropic, OpenAI, Google).
 
 Backends are tried in order (Claude last by default). Each call can attach images, which the
-intake step uses to read photos of clothes and their tags.
+intake step uses to read photos of clothes and their tags. Shopping calls can search the web:
+the `claude` CLI gets only its search and fetch tools, and API backends get their provider's
+server-side search (limited to the store sites where the provider supports it).
 """
 
 from __future__ import annotations
@@ -35,8 +37,23 @@ API_MODELS = {  # from each provider's model docs, November 2026
 BACKENDS = ("copilot", "gemini", "claude", *API_KEY_VARS)
 DEFAULT_CHAIN = "copilot,gemini,claude"
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
-WEB_BACKENDS = ("claude",)  # The other configured backends have no confined web search.
+# Backends with web search confined to reading: agy runs with no tools at all, and Copilot's
+# web flags couldn't be checked (no quota when this was built), so neither searches.
+WEB_BACKENDS = ("claude", *API_KEY_VARS)
 CLAUDE_WEB_TOOLS = "WebSearch,WebFetch"
+WEB_MAX_USES = 10  # searches (and page fetches) per call: each is billed by the provider
+MAX_CONTINUATIONS = 3  # an Anthropic turn that pauses mid-search is resumed this many times
+# Models with web_search_20260209 (dynamic filtering); older ones get the basic tool versions.
+ANTHROPIC_DYNAMIC_WEB = (
+    "claude-fable-",
+    "claude-mythos-",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6",
+)
 IMAGE_MIME = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -362,11 +379,38 @@ def _google_text(reply: dict) -> str:
     return "".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
 
 
+def _anthropic_web(model: str, domains: tuple[str, ...]) -> list[dict]:
+    """Search and fetch only, run by Anthropic: nothing runs here. Fetch only opens URLs that
+    are already in the conversation, and both stay on the store sites when there are any."""
+    dynamic = model.startswith(ANTHROPIC_DYNAMIC_WEB)
+    tools: list[dict] = [
+        {"type": "web_search_20260209" if dynamic else "web_search_20250305", "name": "web_search"},
+        {"type": "web_fetch_20260209" if dynamic else "web_fetch_20250910", "name": "web_fetch"},
+    ]
+    for tool in tools:
+        tool["max_uses"] = WEB_MAX_USES
+        if domains:
+            tool["allowed_domains"] = list(domains)
+    return tools
+
+
+def _openai_web(model: str, domains: tuple[str, ...]) -> list[dict]:
+    tool: dict = {"type": "web_search"}
+    if domains:
+        tool["filters"] = {"allowed_domains": list(domains)}
+    return [tool]
+
+
+def _google_web(model: str, domains: tuple[str, ...]) -> list[dict]:
+    return [{"google_search": {}}]  # Gemini's search grounding has no domain filter
+
+
 _API_CALLS = {
     "anthropic": (_anthropic_request, _anthropic_text),
     "openai": (_openai_request, _openai_text),
     "google": (_google_request, _google_text),
 }
+_API_WEB = {"anthropic": _anthropic_web, "openai": _openai_web, "google": _google_web}
 
 
 @dataclass
@@ -380,12 +424,42 @@ class ApiBackend:
     timeout: int = API_TIMEOUT
     post: Callable[..., bytes] | None = field(default=None, repr=False)  # tests inject a fake
 
-    def run(self, prompt: str, images: list[Path] | None = None) -> str:
+    def run(
+        self,
+        prompt: str,
+        images: list[Path] | None = None,
+        web: bool = False,
+        domains: tuple[str, ...] = (),
+    ) -> str:
+        """With web=True the model gets its provider's web search, on `domains` if given."""
         if not self.key:
             raise LLMError(f"{API_KEY_VARS[self.name]} is not set")
         build, read = _API_CALLS[self.name]
         model = self.model or API_MODELS[self.name]
         url, headers, body = build(model, prompt, _encode_images(images or []), self.key)
+        if web:
+            body["tools"] = _API_WEB[self.name](model, tuple(domains))
+        texts = []
+        for _ in range(MAX_CONTINUATIONS + 1):
+            reply = self._post(url, headers, body)
+            try:
+                if self.name == "anthropic" and reply.get("stop_reason") == "pause_turn":
+                    # A long search loop paused; sending its turn back lets the server go on.
+                    texts.append(_anthropic_text({"content": reply["content"]}))
+                    body["messages"].append({"role": "assistant", "content": reply["content"]})
+                    continue
+                texts.append(read(reply))
+            except (AttributeError, KeyError, TypeError, IndexError):
+                raise LLMError("sent a reply that couldn't be read") from None
+            break
+        else:
+            raise LLMError("stopped early (pause_turn)")
+        text = "".join(texts).strip()
+        if not text:
+            raise LLMError("returned nothing")
+        return text
+
+    def _post(self, url: str, headers: dict, body: dict) -> dict:
         try:
             raw = (self.post or request)(
                 url,
@@ -400,12 +474,12 @@ class ApiBackend:
         except OSError as e:
             raise LLMError(f"request failed ({type(e).__name__})") from None
         try:
-            text = read(json.loads(raw)).strip()
-        except (ValueError, AttributeError, KeyError, TypeError, IndexError):
+            reply = json.loads(raw)
+        except ValueError:
             raise LLMError("sent a reply that couldn't be read") from None
-        if not text:
-            raise LLMError("returned nothing")
-        return text
+        if not isinstance(reply, dict):
+            raise LLMError("sent a reply that couldn't be read")
+        return reply
 
 
 @dataclass
@@ -439,7 +513,14 @@ class Chain:
             raise LLMError("no LLM backends configured (set OUTFIT_LLM)")
         return cls(backends)
 
-    def ask_json(self, prompt: str, images: list[Path] | None = None, web: bool = False):
+    def ask_json(
+        self,
+        prompt: str,
+        images: list[Path] | None = None,
+        web: bool = False,
+        domains: tuple[str, ...] = (),
+    ):
+        """`domains` limits an API backend's web search to those sites (and their subdomains)."""
         backends = [b for b in self.backends if not web or b.name in WEB_BACKENDS]
         if not backends:
             raise LLMError(f"web search needs one of: {', '.join(WEB_BACKENDS)} (see OUTFIT_LLM)")
@@ -447,8 +528,12 @@ class Chain:
         for b in backends:
             self.calls[b.name] = self.calls.get(b.name, 0) + 1
             try:
-                # Only the CLI backends take web=True; API backends never reach this with it.
-                text = b.run(prompt, images, web=True) if web else b.run(prompt, images)
+                if not web:
+                    text = b.run(prompt, images)
+                elif isinstance(b, ApiBackend):
+                    text = b.run(prompt, images, web=True, domains=tuple(domains))
+                else:  # the claude CLI: its WebFetch has no domain list here
+                    text = b.run(prompt, images, web=True)
                 result = extract_json(text)
             except LLMError as e:
                 errors.append(f"{b.name}: {e}")
