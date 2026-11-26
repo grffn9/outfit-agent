@@ -72,6 +72,8 @@ class Config:
     tz: tzinfo | None = None  # None: the machine's timezone
     units: str = "us"  # how weather is shown: "us" or "metric"
     serve_token: str = ""  # signs the phone in to `outfit serve`
+    serve_cert: Path | None = None  # PEM certificate and key: `outfit serve` uses HTTPS
+    serve_key: Path | None = None
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)  # env name -> key
 
     @property
@@ -121,6 +123,15 @@ def _units(text: str) -> str:
     return units
 
 
+def _path(text: str | None, root: Path) -> Path | None:
+    """A file setting: empty means unset, ~ expands and relative paths start at the project."""
+    text = (text or "").strip().strip("\"'")
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    return path if path.is_absolute() else root / path
+
+
 def split_calendars(text: str) -> list[str]:
     """Entries separated by commas, semicolons or new lines (paths may contain spaces);
     links may also be separated by spaces. Stray quotes and <> around an entry are dropped."""
@@ -160,5 +171,7 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         tz=_tz(env.get("OUTFIT_TZ", "")),
         units=_units(env.get("OUTFIT_UNITS", "")),
         serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
+        serve_cert=_path(env.get("OUTFIT_SERVE_CERT"), root),
+        serve_key=_path(env.get("OUTFIT_SERVE_KEY"), root),
         api_keys=api_keys,
     )

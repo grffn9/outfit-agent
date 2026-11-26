@@ -1,12 +1,13 @@
 """End to end through `outfit ...` with a temporary closet; no network or LLM calls."""
 
+import ssl
 from datetime import date
 
 import pytest
 
 from outfit_agent import cli, notify, schedule, serve, weather
 from outfit_agent.db import Closet
-from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
+from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly, make_certificate
 
 
 @pytest.fixture
@@ -23,6 +24,8 @@ def home(tmp_path, monkeypatch):
         "OUTFIT_LLM",
         "OUTFIT_NTFY_TOPIC",
         "OUTFIT_PROFILE",
+        "OUTFIT_SERVE_CERT",
+        "OUTFIT_SERVE_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("OUTFIT_HOME", str(tmp_path))
@@ -61,10 +64,36 @@ def test_serve_listens_on_the_lan_address_by_default(home, capsys, monkeypatch):
     monkeypatch.setenv("OUTFIT_SERVE_TOKEN", token)
     monkeypatch.setattr(serve, "lan_address", lambda: "192.168.1.20")
     calls = []
-    monkeypatch.setattr(serve, "run", lambda app, host, port: calls.append((host, port)))
+    monkeypatch.setattr(
+        serve, "run", lambda app, host, port, tls: calls.append((host, port, tls, app.secure))
+    )
     code, out, err = run(capsys, "serve", "--port", "9000")
     assert code == 0, err
-    assert calls == [("192.168.1.20", 9000)] and token not in out + err
+    assert calls == [("192.168.1.20", 9000, None, False)] and token not in out + err
+
+
+def test_serve_uses_https_with_a_certificate_and_key_from_env(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+    tls_dir = home / "data" / "tls"
+    tls_dir.mkdir(parents=True)
+    make_certificate(tls_dir)
+    with (home / ".env").open("a", encoding="utf-8") as env:
+        env.write("OUTFIT_SERVE_CERT=data/tls/cert.pem\nOUTFIT_SERVE_KEY=data/tls/key.pem\n")
+    calls = []
+    monkeypatch.setattr(
+        serve, "run", lambda app, host, port, tls: calls.append((host, tls, app.secure))
+    )
+    code, _, err = run(capsys, "serve", "--host", "127.0.0.1")
+    assert code == 0, err
+    [(host, tls, secure)] = calls
+    assert host == "127.0.0.1" and isinstance(tls, ssl.SSLContext) and secure
+
+
+def test_serve_explains_a_certificate_without_a_key(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+    monkeypatch.setenv("OUTFIT_SERVE_CERT", str(home / "cert.pem"))
+    code, _, err = run(capsys, "serve", "--host", "127.0.0.1")
+    assert code == 1 and "OUTFIT_SERVE_KEY" in err
 
 
 def test_daily_pick_is_saved_and_shown_again(home, capsys):
