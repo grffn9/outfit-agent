@@ -6,9 +6,11 @@ import base64
 import io
 import json
 import os
+import ssl
 import urllib.error
 
 import pytest
+import truststore
 
 from outfit_agent import cli, config, http, llm, weather
 from outfit_agent.db import Closet
@@ -290,7 +292,7 @@ def test_unreadable_photo_is_an_llm_error_before_any_call(tmp_path):
 def test_key_echoed_by_a_provider_never_reaches_the_error(monkeypatch):
     """A 401 body can quote the key; the real HTTP helper must not pass it on."""
 
-    def refuse(req, timeout):
+    def refuse(req, timeout, context):
         body = io.BytesIO(b'{"error": "Incorrect API key provided: sk-ant-secret"}')
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
 
@@ -317,7 +319,7 @@ def test_http_request_honours_a_custom_timeout(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    def fake_urlopen(req, timeout):
+    def fake_urlopen(req, timeout, context):
         seen.append(timeout)
         return Reply(b"ok")
 
@@ -325,6 +327,27 @@ def test_http_request_honours_a_custom_timeout(monkeypatch):
     assert http.request("https://x.example/", timeout=123) == b"ok"
     assert http.request("https://x.example/") == b"ok"
     assert seen == [123, http.TIMEOUT]
+
+
+def test_https_uses_the_os_trust_store_without_patching_ssl(monkeypatch):
+    """A global truststore patch would break `outfit serve`'s HTTPS: its context is client-only."""
+    contexts = []
+
+    class Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout, context):
+        contexts.append(context)
+        return Reply(b"ok")
+
+    monkeypatch.setattr(http.urllib.request, "urlopen", fake_urlopen)
+    http.request("https://x.example/")
+    assert isinstance(contexts[0], truststore.SSLContext)
+    assert ssl.SSLContext.__module__ == "ssl"
 
 
 # ---- config --------------------------------------------------------------------------------
@@ -391,7 +414,7 @@ def test_phone_page_chain_gets_the_api_keys(home, monkeypatch):
     built = {}
 
     class FakeApp:
-        def __init__(self, token, open_closet, make_chain, photos):
+        def __init__(self, token, open_closet, make_chain, photos, secure=False):
             built["chain"] = make_chain()
 
         def close(self):

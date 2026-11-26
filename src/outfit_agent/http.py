@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -15,7 +16,9 @@ import urllib.request
 import truststore
 
 # Verify TLS with the OS trust store (Windows/macOS/Linux) instead of Python's bundled copy.
-truststore.inject_into_ssl()
+# Passed to each request rather than injected into the ssl module: truststore's context is
+# client-only, and `outfit serve` needs a standard one to serve HTTPS.
+TLS = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 USER_AGENT = "outfit-agent/0.1 (personal CLI)"
 TIMEOUT = 20
@@ -39,7 +42,7 @@ def request(
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=TLS) as resp:
                 return resp.read()
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"
