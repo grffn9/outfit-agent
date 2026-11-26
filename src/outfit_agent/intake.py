@@ -149,22 +149,33 @@ def save_photos(images: list[Path], item_id: str, photos_dir: Path, start: int =
 
 
 def add_item(closet: Closet, fields: dict, images: list[Path], photos_dir: Path) -> Item:
-    """Copy photos, then save the new item. A failed copy cannot leave an item behind."""
+    """Check the fields, copy photos, then save the new item. Bad fields touch no files, and a
+    failed copy or save leaves neither an item nor its photos behind."""
+    fields = clean_fields(fields)
     item_id = closet.next_id(fields["category"])
     photos = save_photos(images, item_id, photos_dir) if images else []
     try:
         return closet.add(fields, photos)
     except Exception:
-        for name in photos:
-            (photos_dir / name).unlink(missing_ok=True)
+        _remove_photos(photos, photos_dir)
         raise
 
 
 def update_item(
     closet: Closet, match: Item, fields: dict, images: list[Path], photos_dir: Path
 ) -> Item:
-    """Merge a proposal into the item it matched and add the new photos after its old ones."""
+    """Merge a proposal into the item it matched and add the new photos after its old ones.
+    A failed save removes the photos it copied."""
     update = merge_update(match, fields)
     photos = save_photos(images, match.id, photos_dir, start=len(match.photos) + 1)
     update["photos"] = match.photos + photos
-    return closet.update(match.id, update)
+    try:
+        return closet.update(match.id, update)
+    except Exception:
+        _remove_photos(photos, photos_dir)
+        raise
+
+
+def _remove_photos(names: list[str], photos_dir: Path) -> None:
+    for name in names:
+        (photos_dir / name).unlink(missing_ok=True)
