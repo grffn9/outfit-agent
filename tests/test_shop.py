@@ -13,12 +13,71 @@ from outfit_agent.db import Closet
 from tests.conftest import CLOSET, FakeChain
 
 
-def test_web_calls_get_read_only_search_tools(monkeypatch):
+def claude_web_command(monkeypatch, domains):
     monkeypatch.setattr(llm.shutil, "which", lambda cmd: "/bin/claude" if cmd == "claude" else None)
-    cmd, _ = llm.Backend("claude").command("find a coat", [], Path("."), web=True)
+    cmd, _ = llm.Backend("claude").command("find a coat", [], Path("."), web=True, domains=domains)
+    return cmd
+
+
+def flag_values(cmd: list[str], flag: str) -> list[str]:
+    """The arguments after `flag`, up to the next flag."""
+    start = cmd.index(flag) + 1
+    end = next((i for i in range(start, len(cmd)) if cmd[i].startswith("--")), len(cmd))
+    return cmd[start:end]
+
+
+def test_web_calls_get_read_only_search_tools(monkeypatch):
+    cmd = claude_web_command(monkeypatch, ("hm.com",))
     joined = " ".join(cmd)
-    assert "--tools WebSearch,WebFetch" in joined
+    assert flag_values(cmd, "--tools") == ["WebSearch,WebFetch"]
     assert "Bash" not in joined and "Write" not in joined
+
+
+def test_claude_web_fetch_is_limited_to_the_store_sites_and_their_subdomains(monkeypatch):
+    cmd = claude_web_command(monkeypatch, ("hm.com", "Target.com"))
+    assert flag_values(cmd, "--allowedTools") == [
+        "WebSearch",
+        "WebFetch(domain:hm.com)",
+        "WebFetch(domain:*.hm.com)",  # www2.hm.com: the bare rule doesn't match subdomains
+        "WebFetch(domain:target.com)",
+        "WebFetch(domain:*.target.com)",
+    ]
+    # Anything else is denied without a prompt, and no settings file can allow more.
+    assert flag_values(cmd, "--permission-mode") == ["dontAsk"]
+    assert flag_values(cmd, "--setting-sources") == [""]
+    assert "--strict-mcp-config" in cmd
+
+
+def test_claude_web_search_without_store_sites_gets_no_fetch(monkeypatch):
+    cmd = claude_web_command(monkeypatch, ())
+    assert flag_values(cmd, "--tools") == ["WebSearch"]
+    assert flag_values(cmd, "--allowedTools") == ["WebSearch"]
+    assert not any("WebFetch" in arg for arg in cmd)
+
+
+@pytest.mark.parametrize(
+    "bad", ["evil.example) Bash(*", "hm.com,Bash", "*.hm.com", "localhost", "hm com", "-x.com", ""]
+)
+def test_claude_web_skips_domains_that_are_not_plain_hostnames(monkeypatch, bad):
+    cmd = claude_web_command(monkeypatch, (bad, "uniqlo.com"))
+    assert flag_values(cmd, "--allowedTools") == [
+        "WebSearch",
+        "WebFetch(domain:uniqlo.com)",
+        "WebFetch(domain:*.uniqlo.com)",
+    ]
+
+
+def test_web_calls_pass_the_store_domains_to_the_claude_cli(monkeypatch):
+    seen = []
+
+    def fake_run(self, prompt, images=None, web=False, domains=()):
+        seen.append((self.name, web, domains))
+        return '{"picks": []}'
+
+    monkeypatch.setattr(llm.Backend, "run", fake_run)
+    chain = llm.Chain.parse("claude")
+    assert chain.ask_json("find a coat", web=True, domains=["hm.com"]) == {"picks": []}
+    assert seen == [("claude", True, ("hm.com",))]
 
 
 def test_agy_rejects_web_search_to_keep_all_tools_disabled(monkeypatch):
@@ -30,7 +89,7 @@ def test_agy_rejects_web_search_to_keep_all_tools_disabled(monkeypatch):
 def test_web_calls_skip_backends_without_verified_search(monkeypatch):
     called = []
 
-    def fake_run(self, prompt, images=None, web=False):
+    def fake_run(self, prompt, images=None, web=False, domains=()):
         called.append((self.name, web))
         return '{"picks": []}'
 

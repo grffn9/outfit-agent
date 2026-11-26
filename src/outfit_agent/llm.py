@@ -3,8 +3,9 @@ Code) or directly over HTTP with an API key (Anthropic, OpenAI, Google).
 
 Backends are tried in order (Claude last by default). Each call can attach images, which the
 intake step uses to read photos of clothes and their tags. Shopping calls can search the web:
-the `claude` CLI gets only its search and fetch tools, and API backends get their provider's
-server-side search (limited to the store sites where the provider supports it).
+the `claude` CLI gets only its search and fetch tools, with fetch limited to the store sites,
+and API backends get their provider's server-side search (limited to the store sites where the
+provider supports it).
 """
 
 from __future__ import annotations
@@ -40,7 +41,8 @@ DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 # Backends with web search confined to reading: agy runs with no tools at all, and Copilot's
 # web flags couldn't be checked (no quota when this was built), so neither searches.
 WEB_BACKENDS = ("claude", *API_KEY_VARS)
-CLAUDE_WEB_TOOLS = "WebSearch,WebFetch"
+# A hostname such as "hm.com": anything else could break out of a WebFetch(domain:...) rule.
+_HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}")
 WEB_MAX_USES = 10  # searches (and page fetches) per call: each is billed by the provider
 MAX_CONTINUATIONS = 3  # an Anthropic turn that pauses mid-search is resumed this many times
 # Models with web_search_20260209 (dynamic filtering); older ones get the basic tool versions.
@@ -195,10 +197,16 @@ class Backend:
     timeout: int = 300
 
     def command(
-        self, prompt: str, images: list[Path], cwd: Path | None = None, web: bool = False
+        self,
+        prompt: str,
+        images: list[Path],
+        cwd: Path | None = None,
+        web: bool = False,
+        domains: tuple[str, ...] = (),
     ) -> tuple[list[str], str | None]:
         """(argv, stdin). Image paths are relative to cwd, the folder the call runs in. With
-        web=True the model may search the web but gets no shell or file-writing tools."""
+        web=True the model may search the web, and fetch pages only on `domains` and their
+        subdomains, but gets no shell or file-writing tools."""
         model = self.model or DEFAULT_MODELS.get(self.name)
         if web and self.name not in WEB_BACKENDS:
             raise LLMError(f"{self.name} has no web search set up")
@@ -241,13 +249,19 @@ class Backend:
                 listed = "\n".join(f"- {base / img}" for img in images)
                 prompt = f"First read these image files with the Read tool:\n{listed}\n\n{prompt}"
             elif web:
-                cmd += ["--tools", CLAUDE_WEB_TOOLS, "--allowedTools", CLAUDE_WEB_TOOLS]
+                cmd += _claude_web_flags(domains)
             else:
                 cmd += ["--tools", ""]
             return cmd + (["--model", model] if model else []), prompt
         raise LLMError(f"unknown LLM backend '{self.name}'")
 
-    def run(self, prompt: str, images: list[Path] | None = None, web: bool = False) -> str:
+    def run(
+        self,
+        prompt: str,
+        images: list[Path] | None = None,
+        web: bool = False,
+        domains: tuple[str, ...] = (),
+    ) -> str:
         images = list(images or [])
         with tempfile.TemporaryDirectory(prefix="outfit-") as tmp:
             work = Path(tmp) / "work"
@@ -260,7 +274,7 @@ class Backend:
                 dest = work / f"image{n}{img.suffix.lower()}"
                 shutil.copyfile(img, dest)
                 local.append(Path(dest.name))
-            cmd, stdin = self.command(prompt, local, work, web=web)
+            cmd, stdin = self.command(prompt, local, work, web=web, domains=tuple(domains))
             try:
                 code, stdout, stderr = run_command(cmd, stdin, self.timeout, str(work))
             except subprocess.TimeoutExpired as e:
@@ -276,6 +290,32 @@ class Backend:
         if re.search(r"exceeded your (monthly )?quota", out, re.I):
             raise LLMError(f"{self.name}: {out[:200]}")
         return out
+
+
+def _claude_web_flags(domains: tuple[str, ...]) -> list[str]:
+    """Search anywhere, fetch only from the store sites. A bare domain rule doesn't match
+    subdomains (www2.hm.com), so each site gets a wildcard rule too. dontAsk denies every call
+    no rule allows, and with no settings files or MCP servers loaded, nothing allows more."""
+    hosts = dict.fromkeys(d.strip().lower() for d in domains)
+    rules = [
+        f"WebFetch(domain:{pattern})"
+        for host in hosts
+        if _HOSTNAME.fullmatch(host)
+        for pattern in (host, f"*.{host}")
+    ]
+    tools = "WebSearch,WebFetch" if rules else "WebSearch"
+    return [
+        "--tools",
+        tools,
+        "--allowedTools",
+        "WebSearch",
+        *rules,
+        "--permission-mode",
+        "dontAsk",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+    ]
 
 
 def _encode_images(paths: list[Path]) -> list[tuple[str, str]]:
@@ -520,7 +560,8 @@ class Chain:
         web: bool = False,
         domains: tuple[str, ...] = (),
     ):
-        """`domains` limits an API backend's web search to those sites (and their subdomains)."""
+        """`domains` limits web search (on API backends that can) and page fetches to those
+        sites and their subdomains."""
         backends = [b for b in self.backends if not web or b.name in WEB_BACKENDS]
         if not backends:
             raise LLMError(f"web search needs one of: {', '.join(WEB_BACKENDS)} (see OUTFIT_LLM)")
@@ -528,12 +569,10 @@ class Chain:
         for b in backends:
             self.calls[b.name] = self.calls.get(b.name, 0) + 1
             try:
-                if not web:
-                    text = b.run(prompt, images)
-                elif isinstance(b, ApiBackend):
+                if web:
                     text = b.run(prompt, images, web=True, domains=tuple(domains))
-                else:  # the claude CLI: its WebFetch has no domain list here
-                    text = b.run(prompt, images, web=True)
+                else:
+                    text = b.run(prompt, images)
                 result = extract_json(text)
             except LLMError as e:
                 errors.append(f"{b.name}: {e}")
