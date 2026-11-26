@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from outfit_agent import cli, notify, schedule, serve, weather
+from outfit_agent import cli, llm, notify, schedule, serve, weather
 from outfit_agent.db import Closet
 from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
 
@@ -12,7 +12,9 @@ from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(
-        f"OUTFIT_ZIP=05401\nOUTFIT_CALENDARS={FIXTURES / 'school.ics'}\nOUTFIT_DAY=7-22\n",
+        f"OUTFIT_ZIP=05401\nOUTFIT_CALENDARS={FIXTURES / 'school.ics'}\nOUTFIT_DAY=7-22\n"
+        # Pin the timezone so event hours and rain totals don't depend on the machine's.
+        "OUTFIT_TZ=America/New_York\n",
         encoding="utf-8",
     )
     for key in (
@@ -23,6 +25,7 @@ def home(tmp_path, monkeypatch):
         "OUTFIT_LLM",
         "OUTFIT_NTFY_TOPIC",
         "OUTFIT_PROFILE",
+        "OUTFIT_CLOCK",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("OUTFIT_HOME", str(tmp_path))
@@ -128,6 +131,26 @@ def test_bad_units_setting_is_an_error(home, capsys):
         env.write("OUTFIT_UNITS=kelvin\n")
     code, _, err = run(capsys, "items")
     assert code == 1 and "OUTFIT_UNITS" in err
+
+
+def test_bad_clock_setting_is_an_error(home, capsys):
+    with (home / ".env").open("a", encoding="utf-8") as env:
+        env.write("OUTFIT_CLOCK=13\n")
+    code, _, err = run(capsys, "items")
+    assert code == 1 and "OUTFIT_CLOCK" in err
+
+
+@pytest.mark.parametrize(
+    ("setting", "label"), [("", "8am 38°F"), ("OUTFIT_CLOCK=24\n", "08:00 38°F")]
+)
+def test_clock_setting_reaches_the_prompt(home, capsys, monkeypatch, setting, label):
+    with (home / ".env").open("a", encoding="utf-8") as env:
+        env.write(setting)
+    chain = FakeChain(llm.LLMError("offline"))
+    monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+    code, _, err = run(capsys, "today", "--date", "2026-11-24")
+    assert code == 0, err
+    assert f"By hour: {label}" in chain.prompts[0]
 
 
 def test_logging_what_was_worn_feeds_history(home, capsys):
@@ -236,7 +259,8 @@ def test_add_can_retry_after_a_photo_copy_failure(home, capsys, tmp_path):
         "category=top",
     )
     code, _, err = run(capsys, *args)
-    assert code == 1 and "already exists" in err
+    # Windows says "already exists", macOS and Linux say "File exists".
+    assert code == 1 and "exists" in err and "photos" in err
     photos_dir.unlink()
     code, out, err = run(capsys, *args)
     assert code == 0, err

@@ -151,8 +151,8 @@ Proposed item (from gemini):
 `e` lets you fix fields (`size=33x32`, `notes=runs a bit large`). If the photos look like an
 item you already have (say, a later photo of its tag), it offers to update that item instead.
 Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any LLM:
-`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. iPhone HEIC photos need
-exporting as JPEG first.
+`--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. HEIC photos (from
+iPhones and some Android phones) need exporting as JPEG first.
 
 #### From your phone
 
@@ -169,8 +169,25 @@ If no model answers, you can type the item in and keep the photos.
 
 The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
 and `--port` to change 8787). It refuses `0.0.0.0` and public addresses. Traffic is plain HTTP, so
-use it on a network you trust. The first run on Windows may ask to allow it through the firewall.
-HEIC photos are rejected with directions for switching to JPEG.
+use it on a network you trust. HEIC photos are rejected with directions for switching to JPEG.
+
+On Windows, the firewall blocks the phone unless both of these hold:
+
+- The network is Private: Settings > Network & internet > Wi-Fi (or Ethernet) > your network >
+  Network profile type > Private. Windows often sets home networks to Public, and
+  `Get-NetConnectionProfile` shows which one yours is.
+- Python is allowed in on Private networks. The first run asks for this; tick Private networks
+  and choose Allow. The program it names is the Python that uv's `.venv\pyvenv.cfg` points to
+  (`home =`), not `.venv\Scripts\python.exe`. If you cancelled that prompt, Windows saved a
+  block rule and won't ask again. You can instead allow just the port from an admin PowerShell
+  (change 8787 if you use `--port`):
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "outfit serve" -Direction Inbound -Protocol TCP -LocalPort 8787 -Action Allow -Profile Private
+  ```
+
+  A block rule wins over an allow rule, so if a `python.exe` block rule covers Private networks,
+  delete it under Windows Defender Firewall with Advanced Security (`wf.msc`) > Inbound Rules.
 
 Manage the closet:
 
@@ -279,6 +296,7 @@ matches, they say so and pick without it.
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
+`OUTFIT_CLOCK` (`12` or `24`, default `12`),
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs
@@ -293,18 +311,23 @@ includes it in the job.
 OUTFIT_ZIP=10115
 OUTFIT_COUNTRY=DE
 OUTFIT_UNITS=metric
+OUTFIT_CLOCK=24
 ```
 
 `OUTFIT_UNITS=metric` shows °C, km/h, mm and cm in `today`, `with`, `pack`, `check` and phone
 notifications, and tells the model which units it's reading. The offline rules work in one
-internal unit, so the same real temperature gets the same pick either way.
+internal unit, so the same real temperature gets the same pick either way. `OUTFIT_CLOCK=24`
+labels the weather's hours `08:00` instead of `8am`; it's separate from `OUTFIT_UNITS` because not
+everyone who uses metric uses a 24-hour clock. Calendar times are always 24-hour.
 
 `OUTFIT_COUNTRY` is a two-letter code (`UK` also works for `GB`). It also picks the shopping
 stores and currency (see [Going shopping](#going-shopping)). Postal codes go to
-[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search.
-For the UK, Canada and the Netherlands only the first part of the code is looked up, so
-`SW1A 1AA` gives the weather for the `SW1A` area. Some codes aren't in either source (Irish
-Eircodes, for example): use a town name such as `Dublin, Ireland` instead, which works from any
+[Zippopotam.us](https://zippopotam.us) (about 60 countries), then the Open-Meteo place search,
+then OpenStreetMap's [Nominatim](https://nominatim.org), which knows codes the other two don't,
+such as Irish Eircodes (`D02 X285`) and Singapore codes (`018956`). None needs a key, and the
+answer is cached, so each code is looked up once. Zippopotam has only the first part of codes
+for the UK, Canada and the Netherlands, so `SW1A 1AA` gives the weather for the `SW1A` area. If
+no source knows a code, use a town name such as `Dublin, Ireland` instead, which works from any
 country.
 
 ## Develop
@@ -314,5 +337,11 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests on
+Windows, macOS and Linux and the lint and format checks on every pull request and every push to
+`main`. It needs no secrets and makes no network calls beyond installing dependencies.
+
 Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for non-commercial
-use); postal code lookup by [Zippopotam.us](https://zippopotam.us); place search by GeoNames.
+use); postal code lookup by [Zippopotam.us](https://zippopotam.us) and
+[Nominatim](https://nominatim.org) (data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors, ODbL); place search by GeoNames.

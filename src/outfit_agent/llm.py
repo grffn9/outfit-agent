@@ -78,7 +78,8 @@ ANTHROPIC_FALLBACK_MODELS = {
     "claude-sonnet-5-5",
 }
 HEIC_HELP = (
-    "export it as JPEG first (iPhone: Settings > Camera > Formats > Most Compatible, "
+    "export it as JPEG first (iPhone: Settings > Camera > Formats > Most Compatible; "
+    "Android: turn off high-efficiency or HEIF pictures in the camera's settings; "
     "or share the photo as JPEG)"
 )
 AGY_AGENT = "outfit-no-tools"
