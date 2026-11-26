@@ -1,6 +1,7 @@
 """Going-shopping mode: budgets, store choice, model answers, product links and the CLI."""
 
 import io
+import json
 import urllib.error
 from datetime import date
 from pathlib import Path
@@ -620,13 +621,26 @@ def test_shop_errors(home, capsys, monkeypatch, argv, answers, message):
 # ---- with API backends and other countries ------------------------------------------------
 
 
-def test_web_calls_never_reach_an_api_backend():
-    def no_post(*args, **kwargs):
-        raise AssertionError("API backends have no web search set up")
+def test_web_calls_reach_api_backends_with_the_store_domains():
+    sent = []
 
-    chain = llm.Chain.parse("anthropic", {"ANTHROPIC_API_KEY": "test-key"}, post=no_post)
-    with pytest.raises(llm.LLMError, match="web search"):
-        chain.ask_json("find a coat", web=True)
+    def post(url, data=None, **kwargs):
+        sent.append(json.loads(data))
+        reply = {"stop_reason": "end_turn", "content": [{"type": "text", "text": '{"picks": []}'}]}
+        return json.dumps(reply).encode()
+
+    chain = llm.Chain.parse("copilot,anthropic", {"ANTHROPIC_API_KEY": "test-key"}, post=post)
+    assert chain.ask_json("find a coat", web=True, domains=("uniqlo.com",)) == {"picks": []}
+    assert chain.last_backend == "anthropic" and "copilot" not in chain.calls
+    assert sent[0]["tools"][0]["allowed_domains"] == ["uniqlo.com"]
+
+
+def test_online_plan_limits_web_search_to_the_store_sites(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    chain = FakeChain({"picks": [pick()]})
+    shop.plan_shopping(req, chain, check=lambda *a: "ok")
+    assert "uniqlo.com" in chain.domains[0] and "target.com" in chain.domains[0]
+    assert all(chain.domains[0])  # stores without a site add nothing
 
 
 def test_plain_calls_still_reach_an_api_backend():
@@ -637,14 +651,119 @@ def test_plain_calls_still_reach_an_api_backend():
     assert chain.ask_json("hello") == {"ok": 1}
 
 
-def test_online_shopping_outside_the_us_says_the_stores_are_us(home, capsys, monkeypatch):
-    monkeypatch.setenv("OUTFIT_COUNTRY", "CA")
-    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
-    code, _, err, _ = run(capsys, monkeypatch, argv)
-    assert code == 0 and "US retailers" in err
+ONLINE = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
+
+
+@pytest.mark.parametrize(
+    ("country", "store", "budget"),
+    [("GB", "Marks & Spencer", "£150"), ("UK", "Next", "£150"), ("CA", "Roots", "$150"),
+     ("AU", "Cotton On", "$150"), ("DE", "Zara", "€150"), ("IE", "Mango", "€150")],
+)  # fmt: skip
+def test_online_shopping_outside_the_us_uses_local_stores_and_currency(
+    home, capsys, monkeypatch, country, store, budget
+):
+    monkeypatch.setenv("OUTFIT_COUNTRY", country)
+    code, out, err, _ = run(capsys, monkeypatch, ONLINE)
+    assert code == 0 and err == ""
+    assert f"# Shopping online: {budget} budget" in out
+    assert "oldnavy" not in out and "target.com" not in out
+    market = shop.market_for(country)
+    assert store in [s.name for s in market.stores]
+
+
+def test_a_country_without_a_store_list_says_so(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_COUNTRY", "JP")
+    code, out, err, _ = run(capsys, monkeypatch, ONLINE)
+    assert code == 0 and "no store list for JP" in err and "$150" in out
 
 
 def test_online_shopping_in_the_us_has_no_country_warning(home, capsys, monkeypatch):
-    argv = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-suggest"]
-    code, _, err, _ = run(capsys, monkeypatch, argv)
-    assert code == 0 and "US retailers" not in err
+    code, _, err, _ = run(capsys, monkeypatch, ONLINE)
+    assert code == 0 and err == ""
+
+
+def test_in_person_stores_are_looked_up_in_the_local_market(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_COUNTRY", "GB")
+    code, out, err, _ = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "100", "--stores", "M&S, Primark", "--no-llm"],
+        ["white dress shirt £30", "y", ""],
+    )
+    assert code == 0, err
+    assert "Marks & Spencer" in out and "£70 left" in out
+    assert "Spent £30 of £100" in saved(home)[0]
+
+
+def test_local_prices_scale_the_typical_prices():
+    gb = shop.market_for("GB")
+    uniqlo = shop.find_store("uniqlo", gb)
+    assert uniqlo.domain == "uniqlo.com"
+    assert shop.typical_price(uniqlo, "bottom", gb.rate) == 40_00  # $50 is about £40
+    assert shop.typical_price(uniqlo, "bottom") == 50_00
+
+
+def test_money_in_other_currencies():
+    assert shop.money(4990, shop.market_for("GB").currency) == "£49.90"
+    assert shop.money(120000, shop.market_for("FR").currency) == "€1,200"
+    assert shop.parse_money("£49.90") == 4990 and shop.parse_money("€ 20") == 2000
+    assert shop.parse_money("C$15") == 1500 and shop.parse_money("A$15") == 1500
+    assert shop.price_in_text("wool scarf £24.50") == 2450
+    assert shop.price_in_text("rain jacket 80 euros") == 8000
+    assert shop.price_in_text("boots 90 quid") == 9000
+
+
+def test_a_store_without_its_own_search_page_gets_a_site_search():
+    store = shop.Store("Somewhere", "somewhere.example")
+    assert store.search_url("rain jacket") == (
+        "https://duckduckgo.com/?q=site%3Asomewhere.example+rain+jacket"
+    )
+
+
+def test_prompts_name_the_currency_and_country(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    req.market = shop.market_for("GB")
+    req.stores = list(req.market.stores)
+    assert "£150" in shop.plan_prompt(req) and "pounds" in shop.plan_prompt(req)
+    assert "United Kingdom" in shop.plan_prompt(req)
+    assert "pounds" in shop.judge_prompt("tee", 10_00, 150_00, req)
+
+
+# ---- --style -----------------------------------------------------------------------------
+
+
+def test_style_reaches_the_plan_and_verdict_prompts(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    req.style = "dark academia"
+    plan_prompt = shop.plan_prompt(req)
+    assert "Intended style: dark academia" in plan_prompt and "Aim for the intended style" in (
+        plan_prompt
+    )
+    assert "Intended style: dark academia" in shop.judge_prompt("tweed blazer", 90_00, 150_00, req)
+    assert "Intended style" not in shop.plan_prompt(request(wants="jeans"))
+
+
+def test_offline_rules_mention_the_style(stocked):
+    req = request("in-person", 200_00, shop.parse_stores("Uniqlo"), "jeans", stocked.items())
+    req.style = "preppy"
+    assert any("preppy" in t for t in shop.rules_plan(req).tips)
+    got = shop.rules_verdict("navy oxford shirt", 40_00, req)
+    assert "preppy" in got.reason
+
+
+def test_shop_style_option_reaches_the_model(home, capsys, monkeypatch):
+    chain = FakeChain({"picks": [pick()]}, name="claude")
+    monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+    monkeypatch.setattr(shop, "check_link", lambda url, domain, name: "ok")
+    code, _, err, _ = run(
+        capsys,
+        monkeypatch,
+        ["online", "--budget", "150", "--want", "jeans", "--suggest", "--style", "all  black"],
+    )
+    assert code == 0, err
+    assert "Intended style: all black" in chain.prompts[0]
+
+
+def test_shop_style_is_limited_in_length(home, capsys, monkeypatch):
+    code, _, err, _ = run(capsys, monkeypatch, [*ONLINE, "--style", "x" * 201])
+    assert code == 1 and "--style" in err
