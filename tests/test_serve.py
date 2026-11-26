@@ -274,6 +274,7 @@ def test_heic_is_rejected_with_directions(build, name):
     res = Phone(app).sign_in().upload([(name, HEIC)], "keep this text")
     body = text(res)
     assert res.status == 415 and "HEIC" in body and "Most Compatible" in body
+    assert "Android" in body  # Android camera apps can save HEIF too, and Chrome sends it as-is
     assert "keep this text" in body and app.jobs == []
 
 
