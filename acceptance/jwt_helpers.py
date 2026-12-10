@@ -101,6 +101,12 @@ def sign_none(payload: dict, kid: str = "key-1") -> str:
     return f"{_json_b64u(header)}.{_json_b64u(payload)}."
 
 
+def tamper_signature(token: str) -> str:
+    head, payload, sig = token.split(".")
+    flipped = ("A" if sig[:1] != "A" else "B") + sig[1:]
+    return f"{head}.{payload}.{flipped}"
+
+
 def user_claims(
     email: str,
     *,

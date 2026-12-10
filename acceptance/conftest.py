@@ -319,6 +319,19 @@ def run_web_expecting_exit(
         port=port,
         extra_env=extra_env,
     )
+    probe = subprocess.run(
+        [sys.executable, "-m", "outfit_agent.cli", "web", "--help"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if probe.returncode != 0:
+        raise AssertionError(
+            f"`outfit web` command is not available yet (exit {probe.returncode}): "
+            f"{(probe.stderr or probe.stdout).strip()}"
+        )
     proc = subprocess.Popen(
         [sys.executable, "-m", "outfit_agent.cli", "web"],
         cwd=REPO_ROOT,
