@@ -15,9 +15,15 @@ Google); offline rules take over when none answers.
 
 - Install: `uv sync`
 - Run locally: `uv run outfit today --no-llm` (needs `.env`; see `.env.example`)
+- Run web app locally: `uv run outfit web` (uses `APP_HOST`, default `127.0.0.1` locally and
+  `0.0.0.0` in the container, and `APP_PORT`, default `8000`; also accepts `--host` / `--port`)
 - Check setup: `uv run outfit check`
-- Test: `uv run pytest`
+- Test: `uv run pytest` (runs `tests/` only; keep `testpaths = ["tests"]` in `pyproject.toml`)
+- Acceptance tests: `uv run pytest acceptance/` (end-to-end charter checks; do not edit
+  `acceptance/` or `.switchboard/app.json`)
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
+- Typecheck: no standalone typechecker is configured; keep static checks clean via
+  `uv run ruff check .`.
 - CI: `.github/workflows/ci.yml` runs the tests on Windows, macOS and Linux and the lint and
   format checks on every PR and push to `main`. Keep it free of secrets and network calls.
 
@@ -48,6 +54,52 @@ Google); offline rules take over when none answers.
 - Every model answer is checked against the closet (`check_answer`, `check_plan`,
   `check_plan_answer`, `check_verdict`, `clean_fields`) before it is saved; keep it that way for
   new features.
+- Do not build charter non-goals: no public signup, app-managed passwords or login sessions,
+  public profiles, social feeds or cross-user data sharing.
+- Do not add host-funded web AI, host LLM keys or CLIs in the web app, billing, usage metering,
+  live store inventory, checkout, affiliate links or native mobile apps.
+- Never spend money, create accounts or API keys, deploy a tunnel, change a live dashboard or
+  publish anything; all tests and acceptance checks must run locally and offline.
+- Preserve the Python 3.12+ `uv` CLI, local SQLite and files in `data/`, Open-Meteo,
+  `icalendar`/`recurring-ical-events`, CLI backend ordering and offline picks. Keep `today`,
+  `wore`, `skip`, `history`, `add`, `items`, `show`, `note`, `edit`, `status`, `with`, `pack`,
+  `shop`, `check`, `schedule` and private, token-protected `serve` working.
+- Reuse `src/outfit_agent/` in the Python web backend with a responsive, accessible HTML UI
+  (standard `<a href>`, `<form>`, `<label>`, `<input>`, `<select>`, `<textarea>` and `<button>`
+  controls so core flows work over HTTP without requiring client JS execution) and per-user
+  SQLite records and files under `OUTFIT_WEB_DATA` (default `data/web`, mounted on a named
+  volume in Compose). Keep `clean_fields`, `check_answer`, `check_plan`, `check_plan_answer` and
+  `check_verdict` on the corresponding model outputs. Treat calendar text as untrusted and never
+  enable model tools when calendar text is in the prompt.
+- Use the sibling checkout `../model-backends` for web AI, including in the local container image
+  build, exposing its supported key-based providers, model choice and fallback order per user.
+  Encrypt user API keys, private ICS URLs and calendar OAuth tokens at rest using
+  `APP_SECRET_KEY` from the environment. Mask saved secrets in responses, log at most the ICS
+  host and protect browser writes against CSRF (CSRF token + same-origin verification).
+- Cloudflare Access owns identity (`CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `ALLOWED_EMAILS`,
+  optional `ALLOWED_SERVICE_TOKENS`). Fail startup when `APP_ENV` is `production` or unset if
+  `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` or `ALLOWED_EMAILS` is missing or blank; enable local
+  identity only when `APP_ENV=development` and `DEV_AUTH_EMAIL` is set, logging a startup
+  warning, and never allow request input to enable or change it. Document allowlisted email PIN
+  sign-in and optional TOTP (enrollment, recovery codes, disablement, MFA challenge on later
+  sign-ins and excluding MFA-enrolled users from PIN-only access), tunnel target
+  `http://app:<APP_PORT>` and Access placeholders `app.example.com` and `<team>`.
+- Enforce one shared Access verification layer on every web route, including static assets,
+  health checks and calendar OAuth callbacks (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`,
+  `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET`). Read `Cf-Access-Jwt-Assertion` only, verify
+  RS256 against `<team-domain>/cdn-cgi/access/certs` with a maintained JWT library, exact issuer,
+  expected audience and `exp`/`nbf`/`iat` checks with at most 60 seconds of skew, cache JWKS for
+  1 hour and refresh once on unknown `kid` at most once per minute. Return a generic 403 on auth
+  failure, log the failure category without credentials and pass only verified identity
+  downstream; expose sign-out via `/cdn-cgi/access/logout`.
+- Ship a pinned, non-root, runtime-only `Dockerfile` listening on `0.0.0.0` inside the
+  container. Default Compose (`compose.yaml` / `docker-compose.yml`, with no committed override
+  file) must use a private bridge network, publish no ports, set `APP_ENV=production` directly,
+  use an internal health check that accepts any HTTP response and run a pinned `cloudflared`
+  image with `tunnel --no-autoupdate run` reading `TUNNEL_TOKEN` from the environment, waiting
+  for `app` health and restarting unless stopped.
+- Keep operator secrets in gitignored `.env` with placeholders in `.env.example`. Never modify
+  `acceptance/` or `.switchboard/app.json`.
 
 ## Learned conventions
 
