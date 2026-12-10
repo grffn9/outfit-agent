@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "icalendar>=7.3.2,<8",
+    "pyjwt[crypto]>=2.15.1",
     "recurring-ical-events>=3.8.2,<4",
     "truststore>=0.10,<1",
 ]
