@@ -5,7 +5,9 @@ description = "Daily outfit picks from your own closet, the weather and your cal
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=46,<51",
     "icalendar>=7.3.2,<8",
+    "pyjwt>=2.10,<3",
     "recurring-ical-events>=3.8.2,<4",
     "truststore>=0.10,<1",
 ]
