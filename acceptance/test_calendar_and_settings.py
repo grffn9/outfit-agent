@@ -277,13 +277,23 @@ def test_user_preferences_persist_and_affect_units_clock_location_and_prompts(
         morning_time="06:15",
         profile="Prefers breathable natural fibers",
         style="smart casual",
+        fit="relaxed tailored",
+        warmth_pref="runs cold",
+        colors="navy, olive, cream",
     )
 
-    # Open a brand-new browser session (no cookies) for the same Access user -> prefs persist!
+    # Open a brand-new browser session (no cookies) for the same Access user -> prefs persist,
+    # and can be changed from ZIP to a city name!
     s2 = web_server.session(alice_token)
     prefs_page = s2.open_section("settings", "preferences", fallback_paths=("/settings",))
     assert "02108" in prefs_page.raw_html or "boston" in prefs_page.text.lower()
     assert "natural fibers" in prefs_page.raw_html
+
+    save_preferences(s2, location="Boston, MA", style="preppy")
+    s3 = web_server.session(alice_token)
+    prefs_page2 = s3.open_section("settings", "preferences", fallback_paths=("/settings",))
+    assert "boston" in prefs_page2.raw_html.lower()
+    assert "preppy" in prefs_page2.raw_html.lower()
 
     mock_internet.llm_calls.clear()
     today_page = s2.open_section("today", "outfit", fallback_paths=("/today", "/outfit", "/"))

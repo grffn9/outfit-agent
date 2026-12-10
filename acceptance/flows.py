@@ -130,6 +130,9 @@ def save_preferences(
     morning_time: str | None = None,
     profile: str | None = None,
     style: str | None = None,
+    fit: str | None = None,
+    warmth_pref: str | int | None = None,
+    colors: str | None = None,
 ) -> HttpResponse:
     """Update user preferences via the settings page."""
     page = session.open_section(
@@ -163,9 +166,15 @@ def save_preferences(
             morning_time
         )
     if profile is not None:
-        fields[("profile", "about", "bio")] = profile
+        fields[("profile", "notes", "about", "bio")] = profile
     if style is not None:
         fields[("style", "default_style", "aesthetic")] = style
+    if fit is not None:
+        fields[("fit", "fit_preference", "fit_notes")] = fit
+    if warmth_pref is not None:
+        fields[("warmth", "warmth_preference", "temperature_preference", "runs")] = warmth_pref
+    if colors is not None:
+        fields[("colors", "favorite_colors", "palette", "preferred_colors")] = colors
 
     res = session.submit_form(form, fields, button=("save", "update"))
     assert res.status == 200, f"Saving preferences failed with HTTP {res.status}: {res.text[:300]}"

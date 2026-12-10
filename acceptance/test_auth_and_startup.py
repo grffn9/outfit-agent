@@ -33,10 +33,31 @@ def test_access_jwt_validation_rejects_every_forged_or_invalid_token(
     rsa_key: RSAKeyPair,
     alice_token: str,
 ) -> None:
-    # Valid token (case-insensitive against trimmed allowlist) succeeds.
+    # Valid token (case-insensitive against trimmed allowlist) succeeds and displays verified email.
     ok_session = web_server.session(alice_token)
     ok_res = ok_session.get("/")
     assert ok_res.status == 200, f"Expected 200 for allowlisted user, got {ok_res.status}"
+    assert ALICE_EMAIL.lower() in ok_res.text.lower(), (
+        "Signed-in invitee should see their verified email address in the UI"
+    )
+
+    # A session cookie alone or claimed-email headers without `Cf-Access-Jwt-Assertion` must fail!
+    cookie_only = ok_session.get("/", include_auth=False, follow_redirects=False)
+    assert cookie_only.status == 403, (
+        f"Cookie alone without Cf-Access-Jwt-Assertion must get 403, got {cookie_only.status}"
+    )
+    header_spoof = web_server.session(None).get(
+        "/?dev_email=alice@example.com",
+        headers={
+            "Cf-Access-Authenticated-User-Email": ALICE_EMAIL,
+            "X-Forwarded-Email": ALICE_EMAIL,
+            "X-Dev-Email": ALICE_EMAIL,
+        },
+        follow_redirects=False,
+    )
+    assert header_spoof.status == 403, (
+        f"Claimed-email headers without Access JWT must get 403, got {header_spoof.status}"
+    )
 
     invalid_tokens = {
         "missing": None,
@@ -69,16 +90,15 @@ def test_access_jwt_validation_rejects_every_forged_or_invalid_token(
     for label, bad_tok in invalid_tokens.items():
         anon = web_server.session(bad_tok)
         res = anon.get("/", follow_redirects=False)
-        assert res.status in (401, 403), (
-            f"Expected 401/403 for {label} token, got HTTP {res.status}"
-        )
+        assert res.status == 403, f"Expected generic 403 for {label} token, got HTTP {res.status}"
         if bad_tok:
             assert bad_tok not in web_server.logs, (
                 f"Raw JWT for {label} was leaked into server logs!"
             )
+    assert web_server.logs.strip(), "Auth failures should log the failure category"
 
 
-def test_non_allowlisted_email_gets_403_with_switch_account_and_no_data_leak(
+def test_non_allowlisted_email_gets_generic_403_with_no_data_leak(
     web_server: RunningWebApp,
     rsa_key: RSAKeyPair,
     alice: BrowserSession,
@@ -91,15 +111,10 @@ def test_non_allowlisted_email_gets_403_with_switch_account_and_no_data_leak(
     )
     outsider = web_server.session(outsider_tok)
     res = outsider.get("/", follow_redirects=False)
-    assert res.status == 403, f"Expected 403 for non-allowlisted user, got {res.status}"
+    assert res.status == 403, f"Expected generic 403 for non-allowlisted user, got {res.status}"
     body_lower = res.text.lower()
     assert "secret cashmere coat" not in body_lower
-    assert (
-        "/cdn-cgi/access/logout" in res.text
-        or "sign out" in body_lower
-        or "switch" in body_lower
-        or "logout" in body_lower
-    ), "403 page should explain how to sign out or switch accounts via Cloudflare Access"
+    assert "alice@example.com" not in body_lower
 
 
 def test_service_token_allowlist_and_signout_redirect(
@@ -255,12 +270,10 @@ def test_startup_fails_closed_on_missing_access_config_or_unsafe_dev_bypass(
     mock_internet: MockInternetServer,
 ) -> None:
     bad_configs: list[tuple[str, dict[str, str | None]]] = [
-        ("missing_team_domain", {"CF_ACCESS_TEAM_DOMAIN": ""}),
-        ("missing_aud", {"CF_ACCESS_AUD": ""}),
-        (
-            "empty_allowlists",
-            {"ALLOWED_EMAILS": "", "ALLOWED_SERVICE_TOKENS": ""},
-        ),
+        ("missing_team_domain_in_prod", {"CF_ACCESS_TEAM_DOMAIN": ""}),
+        ("missing_aud_in_prod", {"CF_ACCESS_AUD": ""}),
+        ("empty_allowed_emails_in_prod", {"ALLOWED_EMAILS": "   "}),
+        ("unset_app_env_missing_aud", {"APP_ENV": None, "CF_ACCESS_AUD": ""}),
         (
             "missing_encryption_secret",
             {"APP_SECRET_KEY": "", "ENCRYPTION_KEY": "", "SECRET_KEY": ""},
@@ -270,14 +283,8 @@ def test_startup_fails_closed_on_missing_access_config_or_unsafe_dev_bypass(
             {"APP_ENV": "production", "DEV_AUTH_EMAIL": ALICE_EMAIL},
         ),
         (
-            "dev_bypass_on_non_loopback",
-            {
-                "APP_ENV": "development",
-                "APP_HOST": "0.0.0.0",
-                "DEV_AUTH_EMAIL": ALICE_EMAIL,
-                "CF_ACCESS_TEAM_DOMAIN": "",
-                "CF_ACCESS_AUD": "",
-            },
+            "dev_bypass_with_unset_app_env",
+            {"APP_ENV": None, "DEV_AUTH_EMAIL": ALICE_EMAIL},
         ),
     ]
     for label, overrides in bad_configs:
@@ -289,7 +296,8 @@ def test_startup_fails_closed_on_missing_access_config_or_unsafe_dev_bypass(
         )
         assert code != 0, f"Expected non-zero exit for {label}, got 0:\n{output}"
 
-    # Explicit local development mode on 127.0.0.1 with DEV_AUTH_EMAIL works without Access header.
+    # Explicit development mode + DEV_AUTH_EMAIL enables local identity with a startup warning,
+    # and request headers/query cannot change who DEV_AUTH_EMAIL is!
     dev_app = launch_web_app(
         shim_dir=shim_dir,
         mock_port=mock_internet.port,
@@ -300,13 +308,26 @@ def test_startup_fails_closed_on_missing_access_config_or_unsafe_dev_bypass(
             "DEV_AUTH_EMAIL": ALICE_EMAIL,
             "CF_ACCESS_TEAM_DOMAIN": "",
             "CF_ACCESS_AUD": "",
+            "ALLOWED_EMAILS": "",
         },
     )
     try:
         dev_res = dev_app.session(None).get("/")
         assert dev_res.status == 200, (
-            f"Expected 200 in development loopback mode with DEV_AUTH_EMAIL, got {dev_res.status}"
+            f"Expected 200 in development mode with DEV_AUTH_EMAIL, got {dev_res.status}"
         )
+        assert any(w in dev_app.logs.lower() for w in ("warn", "dev", "development")), (
+            "Startup in development mode with DEV_AUTH_EMAIL must log a warning"
+        )
+        # Request input cannot override DEV_AUTH_EMAIL to impersonate Bob!
+        spoof_dev = dev_app.session(None).get(
+            "/?email=bob@example.com&dev_auth_email=bob@example.com",
+            headers={
+                "X-Dev-Email": "bob@example.com",
+                "Cf-Access-Authenticated-User-Email": "bob@example.com",
+            },
+        )
+        assert "bob@example.com" not in spoof_dev.text.lower()
     finally:
         dev_app.stop()
 

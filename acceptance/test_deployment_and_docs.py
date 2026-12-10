@@ -32,6 +32,22 @@ def test_dockerfile_compose_tunnel_sidecar_and_env_example_are_present_and_safe(
     assert dockerfile.is_file(), "Expected a `Dockerfile` at the repository root"
     docker_text = dockerfile.read_text(encoding="utf-8")
     assert "FROM " in docker_text
+    assert ":latest" not in docker_text.lower(), (
+        "Dockerfile base images must be pinned, not :latest"
+    )
+    assert "USER " in docker_text, "Dockerfile must run the application as a non-root USER"
+    assert "0.0.0.0" in docker_text or "app_host" in docker_text.lower(), (
+        "Dockerfile should configure the container app to listen on 0.0.0.0"
+    )
+
+    for override_name in (
+        "compose.override.yaml",
+        "compose.override.yml",
+        "docker-compose.override.yml",
+    ):
+        assert not (REPO_ROOT / override_name).exists(), (
+            f"Do not commit an automatic Compose override file ({override_name})"
+        )
 
     compose_path = _find_compose_file()
     assert compose_path is not None, (
@@ -42,12 +58,19 @@ def test_dockerfile_compose_tunnel_sidecar_and_env_example_are_present_and_safe(
     assert "cloudflared" in compose_lower, (
         "Compose file must include the `cloudflared` Cloudflare Tunnel sidecar service"
     )
-    assert "volumes" in compose_lower, (
-        "Compose file must mount a persistent volume/directory for user data"
+    assert "cloudflared:latest" not in compose_lower, "Pin the `cloudflared` image version"
+    assert "--no-autoupdate" in compose_lower and "tunnel" in compose_lower, (
+        "`cloudflared` must run `tunnel --no-autoupdate run`"
     )
-    # App must not expose an unauthenticated wildcard host port (`0.0.0.0:8000:8000`) publicly.
-    assert "0.0.0.0:" not in compose_text, (
-        "Compose file should reach the app through `cloudflared` (or loopback), not 0.0.0.0"
+    assert "tunnel_token" in compose_lower, "`cloudflared` must read `TUNNEL_TOKEN` from env"
+    assert "unless-stopped" in compose_lower, "`cloudflared` must set `restart: unless-stopped`"
+    assert "healthcheck" in compose_lower, "Compose file must define an internal app healthcheck"
+    assert "app_env" in compose_lower and "production" in compose_lower, (
+        "Default Compose must set `APP_ENV=production` directly"
+    )
+    assert "volumes" in compose_lower, "Compose file must mount a persistent volume for user data"
+    assert "\n    ports:" not in compose_lower and "\n  ports:" not in compose_lower, (
+        "Default Compose must use a private bridge network with no published host ports"
     )
 
     # Validate syntax with `docker compose config` if the Docker Compose CLI is installed.
@@ -191,15 +214,16 @@ def test_setup_docs_cover_cloudflare_tunnel_access_mfa_allowlist_oauth_and_backu
 
     combined = "\n".join(doc_texts).lower()
     required_topics = {
-        "Cloudflare Tunnel": ("cloudflare tunnel", "cloudflared"),
-        "Cloudflare Access app": ("cloudflare access", "cf_access_aud"),
-        "TOTP MFA": ("totp",),
-        "One-time PIN": ("one-time pin", "one-time", "pin"),
+        "Cloudflare Tunnel (`http://app:<port>`)": ("http://app:",),
+        "Access hostname placeholder (`app.example.com`)": ("app.example.com",),
+        "Access team placeholder (`<team>`)": ("<team>",),
+        "Cloudflare Access AUD": ("cf_access_aud",),
+        "TOTP MFA enrollment & recovery codes": ("totp",),
+        "Recovery codes": ("recovery",),
+        "One-time PIN": ("pin",),
         "Email allowlist": ("allowed_emails",),
-        "Service token allowlist": ("allowed_service_tokens", "service token"),
         "Google read-only OAuth": ("calendar.readonly",),
         "Microsoft/Outlook read-only OAuth": ("calendars.read",),
-        "Backup / persistent volume": ("backup",),
     }
     for topic, needles in required_topics.items():
         assert any(n in combined for n in needles), (
