@@ -61,11 +61,18 @@ def request(
     raise FetchError(f"could not reach {_host(url)}: {last}")
 
 
-def get_json(url: str, params: dict | None = None):
+def get_json(url: str, params: dict | None = None, *, retries: int = 3, timeout: int = TIMEOUT):
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params)}"
     try:
-        return json.loads(request(url, headers={"Accept": "application/json"}))
+        return json.loads(
+            request(
+                url,
+                headers={"Accept": "application/json"},
+                retries=retries,
+                timeout=timeout,
+            )
+        )
     except json.JSONDecodeError:
         raise FetchError(f"{_host(url)} sent something that isn't JSON") from None
 
