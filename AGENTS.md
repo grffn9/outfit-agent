@@ -104,3 +104,5 @@ Google); offline rules take over when none answers.
 ## Learned conventions
 
 <!-- When an agent gets something wrong in this repo, add a one-line rule here so no agent repeats it. -->
+
+- Check browser origins against the public HTTPS scheme behind Access, even when the tunnel reaches the app over HTTP.

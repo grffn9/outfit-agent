@@ -131,6 +131,7 @@ def test_every_route_is_guarded_by_access_auth(tmp_path: Path) -> None:
     assert "secret_query" not in logs[0]
     assert "mallory@example.com" not in logs[0]
     assert "email_not_allowed" in logs[0]
+    assert logs == ["email_not_allowed"]
 
 
 def test_authenticated_landing_assets_health_and_logout(tmp_path: Path) -> None:
@@ -195,6 +196,21 @@ def test_csrf_protection_enforces_token_origin_and_identity_binding(tmp_path: Pa
         Request("GET", "/", {"Host": "app.example.com", "Cf-Access-Jwt-Assertion": bob_tok})
     ).body.decode("utf-8")
     assert "Weekend trip" not in bob_home
+
+    outsider = app.handle(
+        Request(
+            "GET",
+            "/",
+            {
+                **alice_headers,
+                "Cf-Access-Jwt-Assertion": key.sign(_claims(email="outsider@example.com")),
+            },
+        )
+    )
+    assert outsider.status == 403
+    assert outsider.body == app.handle(Request("GET", "/", {})).body
+    assert b"Weekend trip" not in outsider.body
+    assert b"alice@example.com" not in outsider.body
 
     # Missing CSRF token -> 403
     missing = app.handle(
@@ -284,6 +300,57 @@ def test_csrf_protector_expiry() -> None:
     assert not csrf.verify(tok, ident)
 
 
+@pytest.mark.parametrize("browser_header", ["Origin", "Referer"])
+def test_write_requires_matching_public_scheme_and_port(
+    tmp_path: Path, browser_header: str
+) -> None:
+    app, key, logs = _make_app(tmp_path)
+    headers = {
+        "Host": "app.example.com:443",
+        "Cf-Access-Jwt-Assertion": key.sign(_claims()),
+    }
+    token = _extract_csrf(app.handle(Request("GET", "/", headers)).body)
+    for source, status in [
+        ("https://app.example.com", 303),
+        ("https://app.example.com:8443", 403),
+        ("http://app.example.com:443", 403),
+    ]:
+        req = Request(
+            "POST",
+            "/workspace/note",
+            {**headers, browser_header: source, "X-CSRF-Token": token, "X-Forwarded-Proto": "http"},
+        )
+        assert app.handle(req).status == status
+    assert logs == ["origin_mismatch", "origin_mismatch"]
+
+
+def test_local_multipart_write_and_malformed_token(tmp_path: Path) -> None:
+    app, _, logs = _make_app(tmp_path, dev=True)
+    headers = {
+        "Host": "localhost:8000",
+        "Origin": "http://localhost:8000",
+        "Content-Type": 'multipart/form-data; boundary="WebFormBoundary"',
+    }
+    token = _extract_csrf(app.handle(Request("GET", "/", headers)).body)
+    post = Request(
+        "POST",
+        "/workspace/note",
+        headers,
+        (
+            '--WebFormBoundary\r\nContent-Disposition: form-data; name="csrf_token"\r\n\r\n'
+            f"{token}\r\n"
+            '--WebFormBoundary\r\nContent-Disposition: form-data; name="note"\r\n\r\n'
+            "Saved using multipart\r\n--WebFormBoundary--\r\n"
+        ).encode(),
+    )
+    assert app.handle(post).status == 303
+    assert b"Saved using multipart" in app.handle(Request("GET", "/", headers)).body
+    malformed = token[:-1] + "\u00e9"
+    res = app.handle(Request("POST", "/private-path", {**headers, "X-CSRF-Token": malformed}))
+    assert res.status == 403
+    assert logs == ["invalid_csrf_token"]
+
+
 def test_dev_mode_banner_and_cli_fail_closed(tmp_path: Path, monkeypatch, capsys) -> None:
     app, _, _ = _make_app(tmp_path, dev=True)
     res = app.handle(
@@ -345,7 +412,7 @@ def test_web_handler_enforces_access_and_oversize_over_http(tmp_path: Path) -> N
     import threading
     from types import SimpleNamespace
 
-    app, key, _ = _make_app(tmp_path)
+    app, key, logs = _make_app(tmp_path)
     alice_tok = key.sign(_claims(email="alice@example.com"))
 
     def send_raw(raw_req: bytes) -> bytes:
@@ -385,3 +452,15 @@ def test_web_handler_enforces_access_and_oversize_over_http(tmp_path: Path) -> N
         f"Content-Length: 9999999\r\nConnection: close\r\n\r\n".encode("ascii")
     )
     assert auth_oversize.startswith(b"HTTP/1.0 413 ") or auth_oversize.startswith(b"HTTP/1.1 413 ")
+
+    invalid_length = (
+        b"POST /private-value HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: invalid\r\n"
+    )
+    denied = send_raw(invalid_length + b"\r\n")
+    assert denied.startswith(b"HTTP/1.0 403 ")
+    assert denied.partition(b"\r\n\r\n")[2] == unauth_oversize.partition(b"\r\n\r\n")[2]
+    assert logs == ["missing_assertion", "missing_assertion"]
+    authenticated = send_raw(
+        invalid_length + f"Cf-Access-Jwt-Assertion: {alice_tok}\r\n\r\n".encode("ascii")
+    )
+    assert authenticated.startswith(b"HTTP/1.0 400 ")

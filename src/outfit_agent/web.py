@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -158,33 +159,32 @@ def _header_ci(headers: Mapping[str, str], target: str) -> str:
     return ""
 
 
-def verify_same_origin(headers: Mapping[str, str]) -> bool:
-    """Verify Origin/Referer headers match Host when present."""
-    host = _header_ci(headers, "Host").strip().lower()
-    if not host:
+def verify_same_origin(headers: Mapping[str, str], scheme: str) -> bool:
+    """Compare the browser's origin to the public scheme and request authority."""
+    host = _header_ci(headers, "Host").strip()
+    if not host or any(char in host for char in "/?#@\\"):
         return False
-
+    default_port = 443 if scheme == "https" else 80
     origin = _header_ci(headers, "Origin").strip()
-    if origin:
-        if origin.lower() == "null":
-            return False
-        try:
-            parsed = urlsplit(origin)
-        except ValueError:
-            return False
-        if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != host:
-            return False
-
     referer = _header_ci(headers, "Referer").strip()
-    if referer:
-        try:
-            parsed_ref = urlsplit(referer)
-        except ValueError:
-            return False
-        if parsed_ref.scheme not in ("http", "https") or parsed_ref.netloc.lower() != host:
-            return False
-
-    return True
+    try:
+        target = urlsplit(f"{scheme}://{host}")
+        for value in (origin, referer):
+            if not value:
+                continue
+            source = urlsplit(value)
+            if (
+                source.scheme != scheme
+                or source.username is not None
+                or not source.hostname
+                or source.hostname != target.hostname
+                or (source.port if source.port is not None else default_port)
+                != (target.port if target.port is not None else default_port)
+            ):
+                return False
+    except ValueError:
+        return False
+    return bool(origin or referer)
 
 
 class CSRFProtector:
@@ -212,16 +212,11 @@ class CSRFProtector:
         return f"{ts_hex}.{nonce}.{sig}"
 
     def verify(self, token: str, identity: VerifiedIdentity) -> bool:
-        parts = token.strip().split(".")
-        if len(parts) != 3:
+        match = re.fullmatch(r"([0-9a-f]{1,16})\.([0-9a-f]{32})\.([0-9a-f]{64})", token.strip())
+        if match is None:
             return False
-        ts_hex, nonce, sig = parts
-        if not ts_hex or not nonce or not sig:
-            return False
-        try:
-            issued = int(ts_hex, 16)
-        except ValueError:
-            return False
+        ts_hex, nonce, sig = match.groups()
+        issued = int(ts_hex, 16)
         age = self.clock() - issued
         if age < -5 or age > self.ttl_seconds:
             return False
@@ -284,10 +279,10 @@ class WebConfig:
 
 def _extract_csrf_token(req: Request) -> tuple[str, dict[str, str]]:
     header_tok = _header_ci(req.headers, "X-CSRF-Token").strip()
-    ctype = _header_ci(req.headers, "Content-Type").lower()
+    ctype = _header_ci(req.headers, "Content-Type")
     fields: dict[str, str] = {}
     if req.body:
-        if "multipart/form-data" in ctype:
+        if ctype.partition(";")[0].strip().lower() == "multipart/form-data":
             fields, _ = parse_multipart(ctype, req.body)
         else:
             fields = parse_form(req.body)
@@ -313,22 +308,25 @@ class WebApp:
         self._lock = threading.Lock()
         self._notes: dict[str, str] = {}
 
-    def handle(self, req: Request) -> Response:
+    def authenticate(self, headers: Mapping[str, str]) -> VerifiedIdentity | None:
         try:
-            identity = self.verifier.authenticate(req.headers)
+            return self.verifier.authenticate(headers)
         except AccessDenied as err:
-            clean_path = req.path.partition("?")[0]
-            self._log(f"auth_denied: category={err.category} method={req.method} path={clean_path}")
-            return self._forbidden()
+            self._log(err.category)
+            return None
 
+    def handle(self, req: Request) -> Response:
+        identity = self.authenticate(req.headers)
+        if identity is None:
+            return self._forbidden()
+        return self.handle_verified(req, identity)
+
+    def handle_verified(self, req: Request, identity: VerifiedIdentity) -> Response:
         if req.method in STATE_CHANGING_METHODS:
             try:
                 form_fields = self._enforce_csrf(req, identity)
             except CSRFFailure as err:
-                clean_path = req.path.partition("?")[0]
-                self._log(
-                    f"csrf_denied: category={err.category} method={req.method} path={clean_path}"
-                )
+                self._log(err.category)
                 return self._html_notice(
                     "Blocked",
                     "Cross-site request verification failed. Reload and try again.",
@@ -340,7 +338,9 @@ class WebApp:
         return self._route(req, identity, form_fields)
 
     def _enforce_csrf(self, req: Request, identity: VerifiedIdentity) -> dict[str, str]:
-        if not verify_same_origin(req.headers):
+        # Access terminates HTTPS at the edge. Explicit local identity uses direct HTTP.
+        scheme = "http" if identity.is_dev else "https"
+        if not verify_same_origin(req.headers, scheme):
             raise CSRFFailure("origin_mismatch")
         try:
             token, fields = _extract_csrf_token(req)
@@ -528,6 +528,18 @@ class WebHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         pass
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        app: WebApp = self.server.app  # type: ignore[attr-defined]
+        identity = app.authenticate(self.headers)
+        if identity is None:
+            self.close_connection = True
+            self._reply(app._forbidden())
+            return False
+        self.identity = identity
+        return True
+
     def _reply(self, res: Response) -> None:
         try:
             self.send_response(res.status)
@@ -549,30 +561,20 @@ class WebHandler(BaseHTTPRequestHandler):
             body=b"",
             client=self.client_address[0],
         )
-        self._reply(app.handle(req))
+        self._reply(app.handle_verified(req, self.identity))
 
     def _handle_with_body(self) -> None:
         app: WebApp = self.server.app  # type: ignore[attr-defined]
-        raw_len = self.headers.get("Content-Length", "").strip()
-        if not raw_len:
-            length = 0
-        elif raw_len.isascii() and raw_len.isdigit():
+        raw_len = self.headers.get("Content-Length", "0").strip()
+        try:
+            if not raw_len.isascii() or not raw_len.isdigit():
+                raise ValueError
             length = int(raw_len)
-        else:
+        except ValueError:
             self._reply(app._html_notice("Invalid request", "Bad Content-Length.", 400))
             return
 
         if length > MAX_FORM_BYTES:
-            # Verify auth first so unauthenticated oversize probes still get 403.
-            try:
-                app.verifier.authenticate(self.headers)
-            except AccessDenied as err:
-                clean_path = self.path.partition("?")[0]
-                app._log(
-                    f"auth_denied: category={err.category} method={self.command} path={clean_path}"
-                )
-                self._reply(app._forbidden())
-                return
             self._reply(app._html_notice("Payload too large", "Form submission is too large.", 413))
             return
 
@@ -589,7 +591,7 @@ class WebHandler(BaseHTTPRequestHandler):
             body=body,
             client=self.client_address[0],
         )
-        self._reply(app.handle(req))
+        self._reply(app.handle_verified(req, self.identity))
 
     def do_GET(self) -> None:
         self._handle_no_body()
