@@ -28,6 +28,11 @@ class FetchError(RuntimeError):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def request(
     url: str,
     data: bytes | None = None,
@@ -35,6 +40,8 @@ def request(
     method: str | None = None,
     retries: int = 3,
     timeout: int = TIMEOUT,
+    *,
+    allow_redirects: bool = True,
 ) -> bytes:
     hdrs = {"User-Agent": USER_AGENT}
     hdrs.update(headers or {})
@@ -42,7 +49,14 @@ def request(
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-            with urllib.request.urlopen(req, timeout=timeout, context=TLS) as resp:
+            if allow_redirects:
+                response = urllib.request.urlopen(req, timeout=timeout, context=TLS)
+            else:
+                opener = urllib.request.build_opener(
+                    _NoRedirect(), urllib.request.HTTPSHandler(context=TLS)
+                )
+                response = opener.open(req, timeout=timeout)
+            with response as resp:
                 return resp.read()
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"

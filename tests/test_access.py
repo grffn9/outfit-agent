@@ -163,6 +163,30 @@ def test_startup_config_normalizes_domain_and_allowlists() -> None:
     assert not cfg.is_dev_identity
 
 
+@pytest.mark.parametrize("app_env", ["production", None])
+def test_startup_needs_only_access_settings(app_env: str | None) -> None:
+    env = _base_prod_env(APP_ENV=app_env, APP_SECRET_KEY=None, ALLOWED_SERVICE_TOKENS=None)
+    first = AccessConfig.from_env(env)
+    assert not first.is_dev_identity
+    assert len(first.app_secret) == 32
+    assert first.app_secret != AccessConfig.from_env(env).app_secret
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "http://team.cloudflareaccess.com",
+        "https://user@team.cloudflareaccess.com",
+        "https://team.cloudflareaccess.com/path",
+        "https://team.cloudflareaccess.com?query",
+        "https://team.cloudflareaccess.com#fragment",
+    ],
+)
+def test_startup_requires_https_team_origin(domain: str) -> None:
+    with pytest.raises(StartupConfigError):
+        AccessConfig.from_env(_base_prod_env(CF_ACCESS_TEAM_DOMAIN=domain))
+
+
 def test_startup_config_explicit_dev_mode() -> None:
     cfg = AccessConfig.from_env(
         {
@@ -229,6 +253,39 @@ def test_jwks_supports_public_certs_pem_fallback() -> None:
         fetcher=lambda _u: {"keys": [], "public_certs": [{"kid": k1.kid, "cert": k1.cert_pem}]},
     )
     assert cache.get_key("pem-only") is not None
+
+
+@pytest.mark.parametrize("warm_cache", [False, True])
+@pytest.mark.parametrize("fetch_fails", [False, True])
+def test_jwks_cooldown_after_initial_or_expired_miss(warm_cache: bool, fetch_fails: bool) -> None:
+    now = 0.0
+    calls = []
+    bundle = {"keys": [_RSAKey("known").jwk()]}
+
+    def fetch(url: str) -> dict:
+        calls.append(url)
+        if now == JWKS_TTL_SECONDS and fetch_fails:
+            raise AccessDenied("jwks_fetch_failed")
+        return bundle
+
+    cache = JWKSCache(TEAM_DOMAIN + "/cdn-cgi/access/certs", fetcher=fetch, clock=lambda: now)
+    if warm_cache:
+        cache.get_key("known")
+    now += JWKS_TTL_SECONDS
+    with pytest.raises(AccessDenied, match="jwks_fetch_failed" if fetch_fails else "unknown_kid"):
+        cache.get_key("unknown")
+    after_miss = len(calls)
+    now += UNKNOWN_KID_COOLDOWN_SECONDS - 1
+    with pytest.raises(AccessDenied, match="rate_limited"):
+        cache.get_key("other")
+    if fetch_fails:
+        with pytest.raises(AccessDenied):
+            cache.get_key("known")
+    assert len(calls) == after_miss
+    now += 1
+    with pytest.raises(AccessDenied, match="unknown_kid"):
+        cache.get_key("unknown")
+    assert len(calls) == after_miss + 1
 
 
 def test_access_verifier_accepts_valid_user_and_service_tokens() -> None:

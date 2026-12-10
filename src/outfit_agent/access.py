@@ -71,13 +71,24 @@ def normalize_team_domain(raw: str) -> str:
         raise StartupConfigError("CF_ACCESS_TEAM_DOMAIN must not be empty")
     if "://" not in value:
         value = f"https://{value}"
-    parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    try:
+        parts = urlsplit(value)
+        # Accessing port validates an explicit port in the configured authority.
+        _ = parts.port
+    except ValueError as err:
+        raise StartupConfigError("Invalid CF_ACCESS_TEAM_DOMAIN") from err
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+    ):
         raise StartupConfigError(
-            "CF_ACCESS_TEAM_DOMAIN must be a valid URL or domain, e.g. https://team.cloudflareaccess.com"
+            "CF_ACCESS_TEAM_DOMAIN must be an HTTPS origin, e.g. https://team.cloudflareaccess.com"
         )
-    path = parts.path.rstrip("/")
-    return f"{parts.scheme}://{parts.netloc}{path}"
+    return f"https://{parts.netloc}"
 
 
 @dataclass(frozen=True)
@@ -106,16 +117,12 @@ class AccessConfig:
         if dev_email and not is_dev:
             raise StartupConfigError("DEV_AUTH_EMAIL is only permitted when APP_ENV=development")
 
-        app_secret_raw = (
-            env.get("APP_SECRET_KEY") or env.get("ENCRYPTION_KEY") or env.get("SECRET_KEY") or ""
-        ).strip()
-
-        if not is_dev and not app_secret_raw:
-            raise StartupConfigError(
-                "APP_SECRET_KEY is required when APP_ENV is production or unset"
-            )
-
-        app_secret = app_secret_raw.encode("utf-8") if app_secret_raw else secrets.token_bytes(32)
+        secret_names = ("APP_SECRET_KEY", "ENCRYPTION_KEY", "SECRET_KEY")
+        configured = [env[name].strip() for name in secret_names if name in env]
+        app_secret_raw = next((value for value in configured if value), "")
+        if not is_dev and configured and not app_secret_raw:
+            raise StartupConfigError("Configured application secret must not be blank")
+        app_secret = app_secret_raw.encode() if app_secret_raw else secrets.token_bytes(32)
 
         if is_dev and dev_email:
             return cls(
@@ -168,6 +175,7 @@ def fetch_jwks_json(certs_url: str) -> dict:
             headers={"Accept": "application/json"},
             retries=1,
             timeout=10,
+            allow_redirects=False,
         )
         data = json.loads(raw.decode("utf-8"))
     except (http.FetchError, UnicodeDecodeError, json.JSONDecodeError) as err:
@@ -250,34 +258,31 @@ class JWKSCache:
         self._lock = threading.Lock()
         self._keys: dict[str, RSAPublicKey] = {}
         self._fetched_at: float | None = None
-        self._last_unknown_refresh_at: float | None = None
+        self._last_refresh_attempt: float | None = None
 
     def get_key(self, kid: str) -> RSAPublicKey:
         with self._lock:
             now = self.clock()
             expired = self._fetched_at is None or (now - self._fetched_at) >= self.ttl_seconds
-            if expired:
-                self._refresh_locked(now)
-                key = self._keys.get(kid)
-                if key is None:
-                    raise AccessDenied("unknown_kid")
-                return key
-
             key = self._keys.get(kid)
-            if key is not None:
+            if not expired and key is not None:
                 return key
 
             if (
-                self._last_unknown_refresh_at is not None
-                and (now - self._last_unknown_refresh_at) < self.unknown_kid_cooldown_seconds
+                self._last_refresh_attempt is not None
+                and (now - self._last_refresh_attempt) < self.unknown_kid_cooldown_seconds
             ):
                 raise AccessDenied("unknown_kid_rate_limited")
 
-            self._last_unknown_refresh_at = now
+            initial_load = self._fetched_at is None
+            self._last_refresh_attempt = now
             self._refresh_locked(now)
             key = self._keys.get(kid)
             if key is None:
                 raise AccessDenied("unknown_kid")
+            if initial_load:
+                # A successful initial lookup leaves the first rotation refresh available.
+                self._last_refresh_attempt = None
             return key
 
     def _refresh_locked(self, now: float) -> None:
