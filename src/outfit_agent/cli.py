@@ -11,7 +11,7 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import events, notify, render, schedule, serve, weather
+from . import access, events, notify, render, schedule, serve, weather, web
 from .config import PACKAGE_ROOT, Config, ConfigError, load_config
 from .db import Closet, Outfit
 from .http import FetchError
@@ -347,6 +347,15 @@ def cmd_serve(args, cfg: Config, closet: Closet) -> None:
         app.close()
 
 
+def cmd_web(args, cfg: Config, closet: Closet | None) -> None:
+    access_cfg = access.load_access_config(
+        root=cfg.root,
+        host=args.host,
+        port=args.port,
+    )
+    web.run_web(access_cfg, app_config=cfg)
+
+
 def cmd_items(args, cfg: Config, closet: Closet) -> None:
     statuses = (
         None if args.all else ((args.status,) if args.status else ("available", "laundry", "away"))
@@ -680,6 +689,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=8787, help="port (default 8787)")
     sp.set_defaults(func=cmd_serve)
 
+    sp = sub.add_parser("web", help="run the Cloudflare Access-protected web app")
+    sp.add_argument("--host", help="address to listen on (default: APP_HOST or 127.0.0.1)")
+    sp.add_argument("--port", type=int, help="port (default: APP_PORT or 8000)")
+    sp.set_defaults(func=cmd_web, needs_db=False)
+
     sp = sub.add_parser("items", help="list the closet")
     sp.add_argument("--category", choices=list(CATEGORIES))
     sp.add_argument("--status", choices=list(STATUSES))
@@ -759,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
         events.CalendarError,
         FetchError,
         serve.ServeError,
+        access.StartupConfigError,
+        web.WebError,
         OSError,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
