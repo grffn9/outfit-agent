@@ -31,12 +31,14 @@ from .web import (
     not_found,
 )
 from .web_closet import (
+    MAX_PHOTO_BYTES,
     MAX_PHOTOS,
     PHOTO_TYPES,
     ClosetEntry,
     ClosetNotFoundError,
     UploadError,
     UserCloset,
+    check_photo_count,
     check_upload,
 )
 
@@ -487,11 +489,20 @@ anything is saved.</p>
         try:
             if self._other_user(request, form):
                 return forbidden()
+            parts = [
+                part
+                for part in form.getlist("photo")
+                if isinstance(part, UploadFile) and (part.filename or part.size != 0)
+            ]
             files: list[tuple[str, str, bytes]] = []
-            for part in form.getlist("photo"):
-                if isinstance(part, UploadFile):
-                    data = await part.read()
+            try:
+                check_photo_count(len(parts))  # before reading any of them
+                for part in parts:
+                    # One byte over the limit is enough for check_upload to refuse it.
+                    data = await part.read(MAX_PHOTO_BYTES + 1)
                     files.append((part.filename or "", part.content_type or "", data))
+            except UploadError as e:
+                return self._render_add(request, error=e.message, status_code=e.status)
             description = str(form.get("description") or "")[:500]
         finally:
             await form.close()

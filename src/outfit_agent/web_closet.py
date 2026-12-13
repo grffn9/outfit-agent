@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS web_item_refs (
     owner TEXT NOT NULL,
     ref TEXT NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS web_item_photos (
+    name TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL
+);
 """
 
 PHOTO_TYPES = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
@@ -107,14 +111,20 @@ def _looks_heic(filename: str, content_type: str) -> bool:
     return name.endswith((".heic", ".heif")) or kind in ("image/heic", "image/heif")
 
 
+def check_photo_count(count: int) -> None:
+    """Refuse an upload of too many photos; callers run this before reading any of them."""
+    if count > MAX_PHOTOS:
+        raise UploadError(f"Upload at most {MAX_PHOTOS} photos at a time.", status=413)
+
+
 def check_upload(files: Sequence[tuple[str, str, bytes]]) -> list[tuple[str, bytes]]:
     """[(suffix, bytes)] for uploaded `(filename, content_type, data)` parts, or an UploadError
-    whose message the user can act on. HEIC is refused with how to get a JPEG instead."""
+    whose message the user can act on. HEIC is refused with how to get a JPEG instead. Callers
+    read at most MAX_PHOTO_BYTES + 1 bytes of each part, which is enough to refuse one too big."""
     chosen = [(name, kind, data) for name, kind, data in files if name or data]
     if not chosen:
         raise UploadError(f"Choose a photo to upload. {UPLOAD_HELP}.", status=422)
-    if len(chosen) > MAX_PHOTOS:
-        raise UploadError(f"Upload at most {MAX_PHOTOS} photos at a time.", status=413)
+    check_photo_count(len(chosen))
     out = []
     for name, kind, data in chosen:
         label = name or "That file"
@@ -247,17 +257,41 @@ class UserCloset:
                 upload.replace(target)
                 moved.append(target)
             with self._closet() as closet:
-                item = closet.add(fields, [p.name for p in moved])
-                ref = self._refs(closet, [item.id])[item.id]
+                item, ref = self._insert(closet, fields, [p.name for p in moved])
         except Exception:
             for upload, target in zip(uploads, moved, strict=False):
                 target.replace(upload)  # back to pending, so the user can try again
             raise
         return ClosetEntry(item, ref)
 
+    def _insert(self, closet: Closet, fields: dict, photos: list[str]) -> tuple[Item, str]:
+        """Save the item, its ref and its photo index in one transaction. `BEGIN IMMEDIATE`
+        takes the write lock before `next_id` reads, so two adds to the same category can't
+        pick the same ID; any failure rolls all three writes back."""
+        conn = closet.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            item = closet.add(fields, photos, commit=False)
+            ref = _new_ref()
+            conn.execute(
+                "INSERT INTO web_item_refs (item_id, owner, ref) VALUES (?, ?, ?)",
+                (item.id, self.owner, ref),
+            )
+            conn.executemany(
+                "INSERT INTO web_item_photos (name, item_id) VALUES (?, ?)",
+                [(name, item.id) for name in photos],
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return item, ref
+
     def update(self, ref: str, raw: Mapping[str, object]) -> ClosetEntry:
         fields = form_fields(raw)
         fields.pop("category", None)  # changing it would change the item's ID
+        if "name" in fields and not " ".join(str(fields["name"] or "").split()):
+            raise ItemError("an item needs a name")
         with self._closet() as closet:
             item_id = self._item_id(closet, ref)
             return ClosetEntry(closet.update(item_id, fields), ref)
@@ -294,11 +328,39 @@ class UserCloset:
         if not _PHOTO_NAME.fullmatch(name or "") or not self.store.db_path.is_file():
             raise ClosetNotFoundError(name)
         with self._closet() as closet:
-            owned = any(name in it.photos for it in closet.items(None))
+            owned = self._photo_owner(closet, name) is not None
         path = self.photos_dir / name
         if not owned or not path.is_file():
             raise ClosetNotFoundError(name)
         return path
+
+    @staticmethod
+    def _photo_owner(closet: Closet, name: str) -> str | None:
+        """The ID of the item that lists photo `name`, via the `web_item_photos` primary key
+        (one row per lookup, not a load of the whole closet). A photo the index doesn't know
+        yet (an item written by something other than `add`) is searched for in SQL and then
+        indexed, so it is only searched for once."""
+        conn = closet.conn
+        row = conn.execute("SELECT item_id FROM web_item_photos WHERE name = ?", (name,)).fetchone()
+        if row is not None:
+            listed = conn.execute(
+                "SELECT 1 FROM items, json_each(items.photos) "
+                "WHERE items.id = ? AND json_each.value = ?",
+                (row["item_id"], name),
+            ).fetchone()
+            return row["item_id"] if listed else None
+        row = conn.execute(
+            "SELECT items.id FROM items, json_each(items.photos) WHERE json_each.value = ? LIMIT 1",
+            (name,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "INSERT OR IGNORE INTO web_item_photos (name, item_id) VALUES (?, ?)",
+            (name, row["id"]),
+        )
+        conn.commit()
+        return row["id"]
 
     def stash(self, photos: Sequence[tuple[str, bytes]]) -> list[str]:
         """Keep checked uploads while the user reviews them; returns their pending names."""

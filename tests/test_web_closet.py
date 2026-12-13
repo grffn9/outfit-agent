@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import struct
+import threading
 import zlib
 from pathlib import Path
 
 import pytest
+from starlette.datastructures import UploadFile
 from starlette.testclient import TestClient
 
-from outfit_agent import web
+from outfit_agent import web, web_closet
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
 from outfit_agent.db import Closet
 from outfit_agent.http import FetchError
@@ -21,6 +24,7 @@ from outfit_agent.items import ItemError
 from outfit_agent.secrets_box import SecretBox
 from outfit_agent.web_ai import UserCredential, load_catalog, user_chain
 from outfit_agent.web_closet import (
+    MAX_PHOTO_BYTES,
     ClosetNotFoundError,
     UploadError,
     UserCloset,
@@ -555,6 +559,119 @@ def test_failed_save_puts_reviewed_photos_back(data_dir):
         closet.add({"name": "", "category": "top"}, [pending])
     assert closet.pending_file(pending).is_file()
     assert list(closet.photos_dir.glob("*.jpg")) == []
+
+
+def test_concurrent_adds_to_one_category_get_distinct_ids(data_dir):
+    storage = _storage(data_dir)
+    UserCloset(storage).add({"name": "First tee", "category": "top"})
+    start = threading.Barrier(8)
+    errors: list[BaseException] = []
+
+    def add_some(worker: int) -> None:
+        closet = UserCloset(storage)
+        start.wait()
+        try:
+            for n in range(5):
+                closet.add({"name": f"Tee {worker}-{n}", "category": "top"})
+        except BaseException as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=add_some, args=(w,)) for w in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    entries = UserCloset(storage).entries()
+    assert len(entries) == 41
+    assert {e.item.id for e in entries} == {f"TOP-{n:03d}" for n in range(1, 42)}
+    assert len({e.ref for e in entries}) == 41
+
+
+def test_failed_ref_write_saves_no_item_and_puts_photos_back(data_dir, monkeypatch):
+    closet = UserCloset(_storage(data_dir))
+    taken = closet.add({"name": "Old tee", "category": "top"}).ref
+    (pending,) = closet.stash([(".jpg", JPEG)])
+    monkeypatch.setattr(web_closet, "_new_ref", lambda: taken)  # UNIQUE ref clash
+    with pytest.raises(sqlite3.IntegrityError):
+        closet.add({"name": "New tee", "category": "top"}, [pending])
+    assert [e.item.name for e in closet.entries()] == ["Old tee"]
+    assert closet.pending_file(pending).is_file()
+    assert list(closet.photos_dir.glob("*.jpg")) == []
+
+    monkeypatch.undo()
+    entry = closet.add({"name": "New tee", "category": "top"}, [pending])  # the retry works
+    assert entry.item.id == "TOP-002"
+    assert [e.item.name for e in closet.entries()] == ["Old tee", "New tee"]
+
+
+def test_edit_refuses_a_blank_name(client, rsa_key, data_dir):
+    alice = as_user(rsa_key)
+    url = _add(client, alice, name="Linen shirt", category="top")
+    for blank in ("   ", "\t \n"):
+        res = _post(client, alice, url, {"name": blank, "warmth": "2", "formality": "2"})
+        assert res.status_code == 422 and "needs a name" in res.text
+    assert UserCloset(_storage(data_dir)).entry(url.rsplit("/", 1)[1]).item.name == "Linen shirt"
+    assert ">Linen shirt</a>" in client.get("/closet", headers=alice).text
+
+
+def test_photo_lookup_uses_the_index_not_the_whole_closet(data_dir, monkeypatch):
+    storage = _storage(data_dir)
+    closet = UserCloset(storage)
+    names = []
+    for n in range(3):
+        (pending,) = closet.stash([(".jpg", JPEG)])
+        names.append(closet.add({"name": f"Tee {n}", "category": "top"}, [pending]).item.photos[0])
+
+    # A photo on an item written outside `add` is found once by SQL, then indexed.
+    storage.ensure_dirs()
+    cli = Closet(storage.db_path)
+    outside = "f" * 32 + ".png"
+    (closet.photos_dir / outside).write_bytes(PNG)
+    cli.add({"name": "Imported scarf", "category": "accessory"}, [outside])
+    cli.close()
+
+    def no_full_load(*args, **kwargs):
+        raise AssertionError("photo lookups must not load the whole closet")
+
+    monkeypatch.setattr(Closet, "items", no_full_load)
+    for name in (*names, outside, outside):
+        assert closet.photo_file(name).name == name
+    with pytest.raises(ClosetNotFoundError):
+        closet.photo_file("e" * 32 + ".jpg")
+    monkeypatch.undo()
+
+    cli = Closet(storage.db_path)
+    indexed = {row["name"] for row in cli.conn.execute("SELECT name FROM web_item_photos")}
+    # An index row for a photo its item no longer lists doesn't grant access.
+    cli.conn.execute("UPDATE items SET photos = '[]' WHERE id = 'TOP-001'")
+    cli.conn.commit()
+    cli.close()
+    assert indexed == {*names, outside}
+    with pytest.raises(ClosetNotFoundError):
+        closet.photo_file(names[0])
+
+
+def test_upload_refuses_extra_photos_before_reading_and_bounds_each_read(
+    client, rsa_key, monkeypatch
+):
+    reads: list[int] = []
+    real_read = UploadFile.read
+
+    async def counting_read(self, size: int = -1) -> bytes:
+        reads.append(size)
+        return await real_read(self, size)
+
+    monkeypatch.setattr(UploadFile, "read", counting_read)
+    alice = as_user(rsa_key)
+    many = _upload(client, alice, *[(f"{n}.jpg", JPEG, "image/jpeg") for n in range(4)])
+    assert many.status_code == 413 and "at most 3 photos" in many.text
+    assert reads == []
+
+    big = JPEG + b"\x00" * (MAX_PHOTO_BYTES + 4096)
+    res = _upload(client, alice, ("big.jpg", big, "image/jpeg"))
+    assert res.status_code == 413 and "over 10 MB" in res.text
+    assert reads == [MAX_PHOTO_BYTES + 1]
 
 
 # ---- the chain ---------------------------------------------------------------------------------
