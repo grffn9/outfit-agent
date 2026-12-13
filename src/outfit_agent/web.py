@@ -342,6 +342,8 @@ class Pages:
             "outfit_agent.web_outfit_pages",
             "outfit_agent.web_calendars",
             "outfit_agent.web_calendar_pages",
+            "outfit_agent.web_shop",
+            "outfit_agent.web_shop_pages",
             "outfit_agent.access",
             "outfit_agent.csrf",
         ):
@@ -382,7 +384,7 @@ class Pages:
             '<a href="/today">Today</a>\n<a href="/history">History</a>\n'
             '<a href="/with">Items with me</a>\n'
             '<a href="/closet">Closet</a>\n<a href="/closet/add">Add item</a>\n'
-            '<a href="/calendars">Calendars</a>\n'
+            '<a href="/calendars">Calendars</a>\n<a href="/shop">Shop</a>\n'
             '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
             if identity.is_user
             else ""
@@ -619,9 +621,16 @@ file, so each pick knows your events.</p>
 <p>Add, test, reorder, edit, and remove your encrypted personal LLM provider keys.</p>
 <p><a class="btn" href="/keys">Manage AI provider keys</a></p>
 </section>
+<section class="card" aria-labelledby="shopping">
+<h2 id="shopping">Shopping</h2>
+<p>Plan a trip to the stores around what your closet is missing, get a verdict on each thing you
+find by text or photo against your budget, or get online picks with checked product links.</p>
+<p class="actions"><a class="btn" href="/shop">Go shopping</a>
+<a class="btn secondary" href="/shop/online">Shop online</a></p>
+</section>
 <section class="card" aria-labelledby="next">
 <h2 id="next">What's here</h2>
-<p>Trip packing and shopping will appear on these pages; until then they work from the
+<p>Trip packing will appear on these pages; until then it works from the
 <code>outfit</code> command line.</p>
 </section>
 <section class="card" aria-labelledby="leave">
@@ -1220,21 +1229,25 @@ def create_app(
     llm_post: Callable[..., bytes] | None = None,
     weather_get: Callable[..., object] | None = None,
     calendar_fetch: Transport | None = None,
+    link_check: Callable[[str, str, str], str] | None = None,
     morning_every: float | None = None,
     shutdown_grace: float | None = None,
 ) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys,
     a fake `http_get` for key checks, a fake `llm_post` for model calls and a fake
     `weather_get` for Open-Meteo and a fake `calendar_fetch` for calendar feeds, OAuth token
-    endpoints and calendar APIs. With `morning_every` (seconds), a background thread makes
-    each user's morning pick while the server runs (`run` turns it on); on shutdown the app
-    waits up to `shutdown_grace` seconds (default `web_outfits.SHUTDOWN_GRACE`) for them."""
+    endpoints and calendar APIs, and a fake `link_check` for shopping product links. With
+    `morning_every` (seconds), a background thread makes each user's morning pick while the
+    server runs (`run` turns it on); on shutdown the app waits up to `shutdown_grace` seconds
+    (default `web_outfits.SHUTDOWN_GRACE`) for them."""
     # These import this module, so not at the top.
     from .web_calendar_pages import CalendarPages
     from .web_calendars import Calendars
     from .web_closet_pages import ClosetPages
     from .web_outfit_pages import OutfitPages
     from .web_outfits import SHUTDOWN_GRACE, Outfits
+    from .web_shop import Shopping
+    from .web_shop_pages import ShopPages
 
     shutdown_grace = SHUTDOWN_GRACE if shutdown_grace is None else shutdown_grace
 
@@ -1274,6 +1287,16 @@ def create_app(
     )
     outfit_pages = OutfitPages(pages, outfits)
     calendar_pages = CalendarPages(pages, calendars)
+    shop_pages = ShopPages(
+        pages,
+        Shopping(
+            storage,
+            resolved_catalog,
+            llm_post=llm_post,
+            link_check=link_check,
+            redactor=pages.redactor,
+        ),
+    )
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -1312,6 +1335,7 @@ def create_app(
             *closet.routes(),
             *outfit_pages.routes(),
             *calendar_pages.routes(),
+            *shop_pages.routes(),
         ],
     )
     guarded = CSRFGuard(routes, tokens)
