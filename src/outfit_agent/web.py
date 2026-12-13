@@ -344,6 +344,8 @@ class Pages:
             "outfit_agent.web_calendar_pages",
             "outfit_agent.web_shop",
             "outfit_agent.web_shop_pages",
+            "outfit_agent.web_trips",
+            "outfit_agent.web_trip_pages",
             "outfit_agent.access",
             "outfit_agent.csrf",
         ):
@@ -385,6 +387,7 @@ class Pages:
             '<a href="/with">Items with me</a>\n'
             '<a href="/closet">Closet</a>\n<a href="/closet/add">Add item</a>\n'
             '<a href="/calendars">Calendars</a>\n<a href="/shop">Shop</a>\n'
+            '<a href="/trips">Trips</a>\n'
             '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
             if identity.is_user
             else ""
@@ -628,10 +631,12 @@ find by text or photo against your budget, or get online picks with checked prod
 <p class="actions"><a class="btn" href="/shop">Go shopping</a>
 <a class="btn secondary" href="/shop/online">Shop online</a></p>
 </section>
-<section class="card" aria-labelledby="next">
-<h2 id="next">What's here</h2>
-<p>Trip packing will appear on these pages; until then it works from the
-<code>outfit</code> command line.</p>
+<section class="card" aria-labelledby="trips">
+<h2 id="trips">Trips</h2>
+<p>Plan what to pack for a trip from your closet: a packing list, an outfit to travel in, an
+outfit for each day and what your closet is missing, on the forecast for trips within 16 days
+and typical weather from past years for trips further out.</p>
+<p><a class="btn" href="/trips">Plan a trip</a></p>
 </section>
 <section class="card" aria-labelledby="leave">
 <h2 id="leave">Sign out</h2>
@@ -1235,11 +1240,11 @@ def create_app(
 ) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys,
     a fake `http_get` for key checks, a fake `llm_post` for model calls and a fake
-    `weather_get` for Open-Meteo and a fake `calendar_fetch` for calendar feeds, OAuth token
-    endpoints and calendar APIs, and a fake `link_check` for shopping product links. With
-    `morning_every` (seconds), a background thread makes each user's morning pick while the
-    server runs (`run` turns it on); on shutdown the app waits up to `shutdown_grace` seconds
-    (default `web_outfits.SHUTDOWN_GRACE`) for them."""
+    `weather_get` for Open-Meteo (daily picks and trips) and a fake `calendar_fetch` for
+    calendar feeds, OAuth token endpoints and calendar APIs, and a fake `link_check` for
+    shopping product links. With `morning_every` (seconds), a background thread makes each
+    user's morning pick while the server runs (`run` turns it on); on shutdown the app waits up
+    to `shutdown_grace` seconds (default `web_outfits.SHUTDOWN_GRACE`) for them."""
     # These import this module, so not at the top.
     from .web_calendar_pages import CalendarPages
     from .web_calendars import Calendars
@@ -1248,6 +1253,8 @@ def create_app(
     from .web_outfits import SHUTDOWN_GRACE, Outfits
     from .web_shop import Shopping
     from .web_shop_pages import ShopPages
+    from .web_trip_pages import TripPages
+    from .web_trips import Trips
 
     shutdown_grace = SHUTDOWN_GRACE if shutdown_grace is None else shutdown_grace
 
@@ -1298,6 +1305,17 @@ def create_app(
         ),
     )
 
+    trip_pages = TripPages(
+        pages,
+        Trips(
+            storage,
+            resolved_catalog,
+            weather_get=weather_get,
+            llm_post=llm_post,
+            redactor=pages.redactor,
+        ),
+    )
+
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         stop = threading.Event()
@@ -1336,6 +1354,7 @@ def create_app(
             *outfit_pages.routes(),
             *calendar_pages.routes(),
             *shop_pages.routes(),
+            *trip_pages.routes(),
         ],
     )
     guarded = CSRFGuard(routes, tokens)
