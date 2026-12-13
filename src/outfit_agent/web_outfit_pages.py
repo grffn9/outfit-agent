@@ -31,6 +31,7 @@ from .web import (
     not_found,
 )
 from .web_outfits import (
+    LOG_BACK,
     MAX_OCCASION,
     PICK_AHEAD,
     OutfitEntry,
@@ -159,6 +160,13 @@ class OutfitPages:
             f'<button type="submit"{css}>{_e(label)}</button></form>'
         )
 
+    def _skip_day_form(self, token: str, day: date) -> str:
+        return (
+            f'<form method="post" action="/today/skip">{self._csrf(token)}'
+            f'<input type="hidden" name="date" value="{day.isoformat()}">'
+            '<button type="submit" class="danger">Skip this day</button></form>'
+        )
+
     @staticmethod
     def _item_options(items: Sequence[Item], selected: Sequence[str] = ()) -> str:
         chosen = set(selected)
@@ -178,6 +186,7 @@ class OutfitPages:
         items: Mapping[str, Item],
         *,
         nxt: str,
+        today: date,
         heading_id: str = "pick",
         show_repick: bool = True,
     ) -> str:
@@ -208,15 +217,16 @@ class OutfitPages:
 
         # Order matters to people scanning the buttons: change it, confirm it, or skip it.
         actions = []
-        if show_repick and status != "worn":
-            actions.append(self._pick_form(token, entry.day, "Re-pick", repick=True))
-        if status != "worn" and outfit.items:
+        if show_repick and status != "worn" and today <= entry.day:
+            label = "Re-pick" if outfit.items else "Pick an outfit"
+            actions.append(self._pick_form(token, entry.day, label, repick=True))
+        if status != "worn" and outfit.items and entry.day <= today:  # not before it happens
             actions.append(self._status_form(token, entry, "worn", "Wore this", nxt))
         if status != "skipped":
             actions.append(
                 self._status_form(token, entry, "skipped", "Skip this day", nxt, "danger")
             )
-        else:
+        elif outfit.items:  # an empty skipped day is undone by picking or logging instead
             actions.append(
                 self._status_form(token, entry, "planned", "Undo skip", nxt, "secondary")
             )
@@ -328,9 +338,9 @@ so the next picks know what you wore.</p>
         ]
         wearable = [it for it in items.values() if it.status != "retired"]
         if entry is not None:
-            parts.append(self._outfit_card(token, entry, items, nxt="today"))
-            if day <= today:
-                parts.append(self._override_form(token, day, wearable, entry.outfit.items))
+            parts.append(self._outfit_card(token, entry, items, nxt="today", today=today))
+            if day <= today:  # starts empty, so only what the user chooses gets logged
+                parts.append(self._override_form(token, day, wearable, ()))
         else:
             available = any(it.status == "available" for it in items.values())
             label = "Pick today's outfit" if day == today else f"Pick an outfit for {day:%A}"
@@ -342,11 +352,13 @@ so the next picks know what you wore.</p>
                 else ""
             )
             pick_form = self._pick_form(token, day, label) if can_pick else ""
+            can_skip = today - timedelta(days=LOG_BACK) <= day <= today + timedelta(days=PICK_AHEAD)
+            skip_form = self._skip_day_form(token, day) if can_skip else ""
             parts.append(
                 '<section class="card" aria-labelledby="pick">'
                 '<h2 id="pick">No outfit yet</h2>'
                 f"{self._waiting_text(context, day, today, not available)}"
-                f'<div class="actions">{pick_form}{log_link}</div></section>'
+                f'<div class="actions">{pick_form}{log_link}{skip_form}</div></section>'
             )
         if any(it.status == "available" for it in items.values()):
             parts.append(self._day_form(token, day, today))
@@ -420,6 +432,29 @@ so the next picks know what you wore.</p>
         if nxt == "outfit":
             return self._redirect(f"/outfits/{entry.ref}?notice={status}")
         return self._redirect(self._day_url(entry.day, status))
+
+    async def skip_day(self, request: Request) -> Response:
+        """Skip a day by date, whether or not it has an outfit yet."""
+        user = self._user(request)
+        if user is None:
+            return forbidden()
+        form = await request.form()
+        try:
+            if self._other_user(request, form):
+                return forbidden()
+            raw_date = str(form.get("date") or "")
+        finally:
+            await form.close()
+        context = await self.pages.user_context(request)
+        day = context.today()
+        try:
+            day = parse_day(raw_date, day)
+            entry = await run_in_threadpool(user.skip_day, day)
+        except OutfitError as e:
+            return await self._render_today(
+                request, user, context, day, error=e.message, status_code=e.status
+            )
+        return self._redirect(self._day_url(entry.day, "skipped"))
 
     async def wore(self, request: Request) -> Response:
         return await self._set_status(request, "worn")
@@ -640,9 +675,12 @@ weather and your preferences.</p>
         user = self._user(request)
         if user is None or self._other_user(request):
             return forbidden()
-        entries = await run_in_threadpool(user.history)
+        raw_page = request.query_params.get("page", "1")
+        number = int(raw_page) if raw_page.isdigit() and len(raw_page) < 7 else 1
+        result = await run_in_threadpool(user.history_page, number)
+        entries = result.entries
         items = await run_in_threadpool(user.items_by_id)
-        counts = {s: sum(1 for e in entries if e.status == s) for s in STATUS_TEXT}
+        counts = result.totals
         if entries:
             rows = []
             for entry in entries:
@@ -662,15 +700,25 @@ weather and your preferences.</p>
                 "start your history.</p>"
             )
         summary = (
-            f"{counts['worn']} worn, {counts['skipped']} skipped, {counts['planned']} picked "
-            "and not logged yet."
+            f"In all: {counts['worn']} worn, {counts['skipped']} skipped, {counts['planned']} "
+            "picked and not logged yet."
         )
+        pager = ""
+        if result.pages > 1:
+            links = []
+            if result.page > 1:
+                links.append(f'<a href="/history?page={result.page - 1}" rel="prev">Newer</a>')
+            links.append(f"<span>Page {result.page} of {result.pages}</span>")
+            if result.page < result.pages:
+                links.append(f'<a href="/history?page={result.page + 1}" rel="next">Older</a>')
+            pager = f'<nav class="filters" aria-label="History pages">{" ".join(links)}</nav>'
         body = f"""<h1>Outfit history</h1>
 {_notice(request)}
 <section class="card" aria-labelledby="days">
 <h2 id="days">Picks, worn outfits and skipped days</h2>
 <p class="muted">{_e(summary)} Picked outfits count as worn for variety unless skipped.</p>
 {listing}
+{pager}
 </section>
 <p class="actions"><a class="btn secondary" href="/today">Today's outfit</a>
 <a class="btn secondary" href="/today/worn">Log what you wore</a></p>
@@ -687,7 +735,10 @@ weather and your preferences.</p>
             return not_found()
         items = await run_in_threadpool(user.items_by_id)
         token = self._token(request)
-        card = self._outfit_card(token, entry, items, nxt="outfit", show_repick=False)
+        context = await self.pages.user_context(request)
+        card = self._outfit_card(
+            token, entry, items, nxt="outfit", today=context.today(), show_repick=False
+        )
         body = (
             f"<h1>Outfit for {_e(_day_text(entry.day))}</h1>{_notice(request)}{card}"
             f'<p class="actions"><a class="btn secondary" href="{self._day_url(entry.day)}">'
@@ -701,6 +752,7 @@ weather and your preferences.</p>
             Route("/today/pick", self.pick, methods=["POST"]),
             Route("/today/worn", self.log_page, methods=["GET"]),
             Route("/today/worn", self.log_worn, methods=["POST"]),
+            Route("/today/skip", self.skip_day, methods=["POST"]),
             Route("/with", self.with_page, methods=["GET"]),
             Route("/with", self.with_pick, methods=["POST"]),
             Route("/history", self.history, methods=["GET"]),

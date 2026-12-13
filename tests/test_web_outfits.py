@@ -7,7 +7,9 @@ from __future__ import annotations
 import html
 import logging
 import re
+import sqlite3
 import threading
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -369,6 +371,115 @@ def test_wore_skip_and_override_show_up_in_history(client, rsa_key, data_dir):
     assert "Skipped" in history and "1 worn, 1 skipped" in history
 
 
+def test_picks_never_replace_a_day_logged_as_worn(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    day = _today().isoformat()
+    _post(client, alice, "/today/pick", {"date": day})
+    worn = _outfits(data_dir).for_day(_today())
+    _post(client, alice, f"/outfits/{worn.ref}/wore", {"next": "today"})
+    for path, data in (
+        ("/today/pick", {"date": day}),  # the visible "Pick for a day" form
+        ("/with", {"items": ["TOP-002", "BTM-001", "SHO-001"], "wear": "yes", "date": day}),
+    ):
+        res = _post(client, alice, path, data)
+        assert res.status_code == 409 and "already logged as worn" in res.text, path
+        kept = _outfits(data_dir).for_day(_today())
+        assert kept.ref == worn.ref and kept.status == "worn", path
+
+    res = _post(client, alice, "/today/worn", {"date": day, "items": ["TOP-002", "BTM-001"]})
+    assert res.status_code == 303  # corrections go through "Log what I actually wore"
+    assert _outfits(data_dir).for_day(_today()).outfit.items == ["TOP-002", "BTM-001"]
+
+
+def test_wore_this_during_a_slow_repick_is_kept(data_dir):
+    _seed(data_dir)
+    first = _outfits(data_dir).pick(_today()).entry  # offline rules: no key yet
+    _storage(data_dir).add_key("openai", ALICE_KEY)
+
+    def racing_post(url: str, data: bytes, headers: dict, **kw: object) -> bytes:
+        _outfits(data_dir).set_status(first.ref, "worn")  # "Wore this" while the model answers
+        return FakeProviders(GOOD_ANSWER)(url, data, headers, **kw)
+
+    with pytest.raises(OutfitError) as refused:
+        _outfits(data_dir, llm_post=racing_post).pick(_today(), origin="repick", repick=True)
+    assert refused.value.status == 409
+    kept = _outfits(data_dir).for_day(_today())
+    assert kept.ref == first.ref and kept.status == "worn"
+
+
+def test_future_outfits_cannot_be_logged_as_worn(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    tomorrow = _today() + timedelta(days=1)
+    _post(client, alice, "/today/pick", {"date": tomorrow.isoformat()})
+    entry = _outfits(data_dir).for_day(tomorrow)
+    for path in (f"/today?date={tomorrow.isoformat()}", f"/outfits/{entry.ref}"):
+        page = client.get(path, headers=alice).text
+        assert "Wore this" not in page and "Skip this day" in page, path
+    res = _post(client, alice, f"/outfits/{entry.ref}/wore", {"next": "today"})
+    assert res.status_code == 422 and "hasn&#x27;t happened yet" in res.text
+    assert _outfits(data_dir).for_day(tomorrow).status == "planned"
+
+
+def test_override_form_starts_with_nothing_selected(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    _post(client, alice, "/today/pick", {"date": _today().isoformat()})
+    page = client.get("/today", headers=alice).text
+    select = page.split('id="worn-items"', 1)[1].split("</select>", 1)[0]
+    assert "TOP-001" in select and " selected" not in select
+
+
+def test_a_day_without_an_outfit_can_be_skipped(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    yesterday = _today() - timedelta(days=1)
+    page = client.get(f"/today?date={yesterday.isoformat()}", headers=alice).text
+    assert 'action="/today/skip"' in page and "Skip this day" in page
+
+    plain = client.post(
+        "/today/skip", data={"date": yesterday.isoformat()}, headers={**alice, "Origin": ORIGIN}
+    )
+    assert plain.status_code == 403  # CSRF-protected like every other write
+    res = _post(client, alice, "/today/skip", {"date": yesterday.isoformat()})
+    assert res.status_code == 303 and "notice=skipped" in res.headers["location"]
+    skipped = _outfits(data_dir).for_day(yesterday)
+    assert skipped.status == "skipped" and skipped.outfit.items == []
+    history = client.get("/history", headers=alice).text
+    assert yesterday.isoformat() in history and "Skipped by you" in history
+    with pytest.raises(OutfitError):
+        _outfits(data_dir).set_status(skipped.ref, "planned")  # pick or log instead
+
+    tomorrow = _today() + timedelta(days=1)  # a day that has a pick: that pick is skipped
+    _post(client, alice, "/today/pick", {"date": tomorrow.isoformat()})
+    picked = _outfits(data_dir).for_day(tomorrow)
+    _post(client, alice, "/today/skip", {"date": tomorrow.isoformat()})
+    after = _outfits(data_dir).for_day(tomorrow)
+    assert after.ref == picked.ref and after.status == "skipped"
+    far = (_today() + timedelta(days=40)).isoformat()
+    assert _post(client, alice, "/today/skip", {"date": far}).status_code == 422
+
+
+def test_history_pages_through_every_record_with_overall_totals(client, rsa_key, data_dir):
+    _seed(data_dir)
+    outfits = _outfits(data_dir)
+    for back in range(1, 56):
+        outfits.log_worn(_today() - timedelta(days=back), ["TOP-001", "BTM-001"])
+    alice = as_user(rsa_key)
+    first = client.get("/history", headers=alice).text
+    assert "In all: 55 worn" in first and "Page 1 of 2" in first
+    assert 'href="/history?page=2"' in first
+    second = client.get("/history?page=2", headers=alice).text
+    assert "Page 2 of 2" in second and 'href="/history?page=1"' in second
+    first_refs, second_refs = _refs(first), _refs(second)
+    assert len(first_refs) == 50 and len(second_refs) == 5
+    assert not set(first_refs) & set(second_refs)
+    assert (_today() - timedelta(days=55)).isoformat() in second
+    assert _refs(client.get("/history?page=99", headers=alice).text) == second_refs
+    assert _refs(client.get("/history?page=x", headers=alice).text) == first_refs
+
+
 def test_skipped_days_do_not_count_as_worn(data_dir):
     _seed(data_dir)
     outfits = _outfits(data_dir)
@@ -542,6 +653,150 @@ def test_scheduler_thread_runs_with_the_server(tmp_path, data_dir, rsa_key):
             threading.Event().wait(0.05)
     entry = _outfits(data_dir).for_day(_today())
     assert entry is not None and entry.origin == "morning"
+
+
+def test_a_morning_claim_left_by_a_stopped_process_expires(data_dir):
+    _seed(data_dir, timezone="America/New_York", morning_time="07:00")
+    outfits = _outfits(data_dir)
+    now = _at(8)
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+    stopped = outfits._claim_morning(day)  # claimed, then the process stopped before saving
+    assert stopped
+    assert outfits.ensure_morning(now) is None  # its lease is still running
+
+    def expire() -> None:
+        with closing(sqlite3.connect(_storage(data_dir).db_path)) as conn:
+            conn.execute("UPDATE web_morning_runs SET lease_until = '2000-01-01T00:00:00+00:00'")
+            conn.commit()
+
+    expire()
+    retry = outfits._claim_morning(day)  # after a restart, the next pass takes the day
+    assert retry and retry != stopped
+    late = outfits.pick(day, origin="morning", now=now, only_if_empty=True, claim=stopped)
+    assert late.entry is None and outfits.for_day(day) is None  # the old claim can't save
+    saved = outfits.pick(day, origin="morning", now=now, only_if_empty=True, claim=retry)
+    assert saved.entry is not None
+    expire()
+    assert outfits.ensure_morning(now) is None  # done: never picked twice for the day
+    assert len(outfits.history()) == 1
+
+
+def test_a_crashed_morning_pick_is_retried_by_ensure_morning(data_dir):
+    _seed(data_dir, timezone="America/New_York", morning_time="07:00")
+    outfits = _outfits(data_dir)
+    now = _at(8)
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+    assert outfits._claim_morning(day)
+    with closing(sqlite3.connect(_storage(data_dir).db_path)) as conn:
+        conn.execute("UPDATE web_morning_runs SET lease_until = '2000-01-01T00:00:00+00:00'")
+        conn.commit()
+    entry = outfits.ensure_morning(now)
+    assert entry is not None and entry.origin == "morning"
+
+
+def test_scheduler_skips_accounts_removed_from_the_allowlist(data_dir, providers):
+    _seed(data_dir, timezone="America/New_York", morning_time="07:00")
+    _seed(data_dir, BOB, timezone="America/New_York", morning_time="07:00")
+    _storage(data_dir, BOB).add_key("anthropic", BOB_KEY)
+    storage = WebStorage(data_dir, SecretBox(SECRET))
+    catalog = _storage(data_dir).catalog
+    service = Outfits(
+        storage,
+        catalog,
+        weather_get=FakeWeather(),
+        llm_post=providers,
+        allowed_emails={" ALICE@example.com "},
+    )
+    assert [i.email for i in service.users()] == [ALICE]
+    assert service.run_morning(_at(8)) == 1
+    assert providers.calls == []  # Bob's saved key is never used
+    bob_day = _at(8).astimezone(ZoneInfo("America/New_York")).date()
+    assert _outfits(data_dir, BOB).for_day(bob_day) is None
+    assert Outfits(storage, catalog, allowed_emails=set()).users() == []
+
+
+def test_server_scheduler_uses_the_access_allowlist(tmp_path, data_dir, rsa_key):
+    _seed(data_dir, morning_time="00:00")
+    _seed(data_dir, "carol@example.com", morning_time="00:00")  # not in ALLOWED_EMAILS
+    env = good_env(APP_SECRET_KEY=SECRET, OUTFIT_WEB_DATA=str(data_dir))
+    settings = web.load_settings(env, root=tmp_path)
+    keys = SigningKeys(settings.access.certs_url, fetch=FakeCerts(rsa_key))
+    app = web.create_app(
+        settings,
+        AccessVerifier(settings.access, keys),
+        weather_get=FakeWeather(),
+        morning_every=0.05,
+    )
+    with TestClient(app, base_url=ORIGIN):
+        for _ in range(100):
+            if _outfits(data_dir).for_day(_today()) is not None:
+                break
+            threading.Event().wait(0.05)
+        threading.Event().wait(0.3)
+    assert _outfits(data_dir).for_day(_today()) is not None
+    assert _outfits(data_dir, "carol@example.com").for_day(_today()) is None
+
+
+def test_development_scheduler_only_picks_for_the_local_identity(tmp_path, data_dir):
+    _seed(data_dir, morning_time="00:00")
+    _seed(data_dir, BOB, morning_time="00:00")
+    env = {
+        "APP_ENV": "development",
+        "DEV_AUTH_EMAIL": BOB,
+        "APP_SECRET_KEY": SECRET,
+        "OUTFIT_WEB_DATA": str(data_dir),
+    }
+    app = web.create_app(
+        web.load_settings(env, root=tmp_path), weather_get=FakeWeather(), morning_every=0.05
+    )
+    with TestClient(app, base_url=ORIGIN):
+        for _ in range(100):
+            if _outfits(data_dir, BOB).for_day(_today()) is not None:
+                break
+            threading.Event().wait(0.05)
+        threading.Event().wait(0.3)
+    assert _outfits(data_dir, BOB).for_day(_today()) is not None
+    assert _outfits(data_dir).for_day(_today()) is None
+
+
+def test_a_slow_morning_pick_does_not_hold_up_other_users(data_dir):
+    _seed(data_dir, timezone="America/New_York", morning_time="07:00")
+    _seed(data_dir, BOB, timezone="America/New_York", morning_time="07:00")
+    _storage(data_dir).add_key("openai", ALICE_KEY)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_post(url: str, data: bytes, headers: dict, **kw: object) -> bytes:
+        started.set()
+        release.wait(10)
+        return FakeProviders(GOOD_ANSWER)(url, data, headers, **kw)
+
+    service = Outfits(
+        WebStorage(data_dir, SecretBox(SECRET)),
+        _storage(data_dir).catalog,
+        weather_get=FakeWeather(),
+        llm_post=slow_post,
+        workers=2,
+    )
+    now = _at(8)
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+    try:
+        jobs = service.start_morning(now)
+        assert len(jobs) == 2
+        assert started.wait(5)
+        for _ in range(100):  # Bob (offline rules) is done while Alice's provider still waits
+            if _outfits(data_dir, BOB).for_day(day) is not None:
+                break
+            threading.Event().wait(0.05)
+        assert _outfits(data_dir, BOB).for_day(day) is not None
+        assert _outfits(data_dir).for_day(day) is None
+        assert service.start_morning(now) == []  # Alice's pick isn't queued twice
+        release.set()
+        assert sum(job.result(10) for job in jobs) == 2
+        assert _outfits(data_dir).for_day(day).outfit.source == "openai"
+    finally:
+        release.set()
+        if service._pool is not None:
+            service._pool.shutdown(wait=True)
 
 
 def test_today_page_makes_the_morning_pick_and_shows_when_it_will_come(client, rsa_key, data_dir):

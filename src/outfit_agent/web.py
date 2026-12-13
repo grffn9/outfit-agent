@@ -1215,6 +1215,14 @@ def create_app(
         weather_get=weather_get,
         llm_post=llm_post,
         redactor=pages.redactor,
+        # The scheduler picks only for accounts that could still sign in right now.
+        allowed_emails=(
+            {settings.dev_email}
+            if settings.dev_email
+            else settings.access.allowed_emails
+            if settings.access
+            else set()
+        ),
     )
     outfit_pages = OutfitPages(pages, outfits)
 
