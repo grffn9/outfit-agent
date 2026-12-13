@@ -51,7 +51,7 @@ NOTICES = {
     "repicked": "Picked again.",
     "worn": "Logged as worn.",
     "skipped": "Skipped: this day won't count as worn.",
-    "planned": "Marked as not logged yet.",
+    "planned": "Back to picked: not logged as worn or skipped.",
     "logged": "Logged what you wore.",
     "with": "Saved as the day's outfit.",
 }
@@ -151,12 +151,23 @@ class OutfitPages:
             f'<button type="submit"{cls}>{_e(label)}</button></form>'
         )
 
-    def _pick_form(self, token: str, day: date, label: str, *, repick: bool = False) -> str:
+    def _pick_form(
+        self, token: str, day: date, label: str, *, repick: bool = False, occasion: str = ""
+    ) -> str:
+        """A pick button. A re-pick reuses the saved occasion unless the form sends another, so
+        when there is one it is shown, filled in, to keep, change or clear."""
         again = '<input type="hidden" name="again" value="1">' if repick else ""
         css = ' class="secondary"' if repick else ""
+        field = (
+            f'<label for="repick-occasion-{day.isoformat()}">Occasion for the re-pick</label>'
+            f'<input id="repick-occasion-{day.isoformat()}" name="occasion" type="text" '
+            f'maxlength="{MAX_OCCASION}" value="{_e(occasion)}">'
+            if repick and occasion
+            else ""
+        )
         return (
             f'<form method="post" action="/today/pick">{self._csrf(token)}'
-            f'<input type="hidden" name="date" value="{day.isoformat()}">{again}'
+            f'<input type="hidden" name="date" value="{day.isoformat()}">{again}{field}'
             f'<button type="submit"{css}>{_e(label)}</button></form>'
         )
 
@@ -201,6 +212,8 @@ class OutfitPages:
         parts.append(f" · {_e(source)}</p>" if source else "</p>")
         if entry.weather:
             parts.append(f"<p><strong>Weather:</strong> {_e(entry.weather)}</p>")
+        if entry.occasion:
+            parts.append(f"<p><strong>Occasion:</strong> {_e(entry.occasion)}</p>")
         if outfit.items:
             parts.append(_item_rows(outfit.items, items))
         else:
@@ -219,9 +232,16 @@ class OutfitPages:
         actions = []
         if show_repick and status != "worn" and today <= entry.day:
             label = "Re-pick" if outfit.items else "Pick an outfit"
-            actions.append(self._pick_form(token, entry.day, label, repick=True))
+            actions.append(
+                self._pick_form(token, entry.day, label, repick=True, occasion=entry.occasion)
+            )
         if status != "worn" and outfit.items and entry.day <= today:  # not before it happens
             actions.append(self._status_form(token, entry, "worn", "Wore this", nxt))
+        if status == "worn" and entry.origin != "manual" and outfit.kind != "manual":
+            # A confirmed pick can go back to picked; a hand-logged outfit is changed by logging.
+            actions.append(
+                self._status_form(token, entry, "planned", "Undo worn", nxt, "secondary")
+            )
         if status != "skipped":
             actions.append(
                 self._status_form(token, entry, "skipped", "Skip this day", nxt, "danger")
@@ -386,7 +406,8 @@ so the next picks know what you wore.</p>
             dates = [d for d in form.getlist("date") if isinstance(d, str) and d.strip()]
             raw_date = dates[-1] if dates else ""
             again = form.get("again") == "1"
-            occasion = str(form.get("occasion") or "")
+            raw_occasion = form.get("occasion")  # absent: a re-pick keeps the saved occasion
+            occasion = None if raw_occasion is None else str(raw_occasion)
         finally:
             await form.close()
         context = await self.pages.user_context(request)

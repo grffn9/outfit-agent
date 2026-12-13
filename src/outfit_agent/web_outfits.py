@@ -11,16 +11,22 @@ variety rules read the same history the CLI writes. `web_outfits` adds what the 
 
 `web_morning_runs` records each local day a morning pick ran for. The scheduler and page views
 both call `ensure_morning`; whichever claims the day first picks, so a day never gets two morning
-picks, and a day that already has an outfit gets none. A claim is a lease with an owner token: it
-is marked done in the same transaction that saves the outfit, and a claim left behind by a
-process that stopped mid-pick expires after `MORNING_LEASE`, so the next pass can try again.
+picks, and a day that already has an outfit gets none. A claim is a lease with an owner token,
+renewed while its pick runs: it is marked done in the same transaction that saves the outfit,
+and a claim left behind by a process that stopped mid-pick expires after `MORNING_LEASE`, so the
+next pass can try again. When nothing in the closet suits the morning, the claim waits for a
+closet change or `MORNING_RETRY`, whichever comes first; only a day with an outfit is done.
 
 The scheduler (`Outfits.loop`) only picks for accounts the app still lets in (the Access email
 allowlist, or the development identity). Each pass checks who is due without any network calls,
-then runs those picks on a small thread pool, so one slow forecast or provider doesn't hold up
-everyone else's morning.
+then runs those picks on a few daemon worker threads, so one slow forecast or provider doesn't
+hold up everyone else's morning. On shutdown (`Outfits.close`) nothing new is queued, running
+picks start no new provider or weather requests, and the app waits a bounded time for them.
 
-A day logged as worn is never replaced by a pick; only "Log what I actually wore" changes it.
+Every pick is saved only if the day's outfit and the chosen items are as they were when the pick
+began: a skip, a "Wore this", another pick or an item moved to the laundry while the provider was
+answering makes the save a conflict (409) instead of overwriting it. A day logged as worn is
+never replaced by a pick; only "Log what I actually wore" changes it.
 
 Every model answer goes through `recommend.suggest`, which checks it with `check_answer` against
 the items offered and falls back to the offline rules. Only the requesting user's own decrypted
@@ -29,14 +35,17 @@ keys are used (`web_ai.user_chain`), and they are redacted from logs while in us
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import queue
 import re
 import secrets
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_for
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -45,7 +54,7 @@ from . import http, weather
 from .access import Identity, normalize
 from .db import Closet, Outfit
 from .http import FetchError
-from .items import Item
+from .items import STATUSES, Item
 from .recommend import Suggestion, SuggestionError, suggest
 from .secrets_box import SecretRedactingFilter
 from .web_ai import ProviderCatalog, UserCredential, user_chain
@@ -61,6 +70,7 @@ CREATE TABLE IF NOT EXISTS web_outfits (
     origin TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
     weather TEXT NOT NULL DEFAULT '',
+    occasion TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS web_morning_runs (
@@ -70,15 +80,23 @@ CREATE TABLE IF NOT EXISTS web_morning_runs (
     token TEXT NOT NULL DEFAULT '',
     lease_until TEXT NOT NULL DEFAULT '',
     done INTEGER NOT NULL DEFAULT 0,
+    closet TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (owner, day)
 );
 """
-# Columns added to `web_morning_runs` after it was first created; older rows count as done.
-CLAIM_COLUMNS = {
-    "token": "TEXT NOT NULL DEFAULT ''",
-    "lease_until": "TEXT NOT NULL DEFAULT ''",
-    "done": "INTEGER NOT NULL DEFAULT 1",
+# Columns added after the tables were first created; older morning claims count as done.
+ADDED_COLUMNS = {
+    "web_outfits": {"occasion": "TEXT NOT NULL DEFAULT ''"},
+    "web_morning_runs": {
+        "token": "TEXT NOT NULL DEFAULT ''",
+        "lease_until": "TEXT NOT NULL DEFAULT ''",
+        "done": "INTEGER NOT NULL DEFAULT 1",
+        "closet": "TEXT NOT NULL DEFAULT ''",
+    },
 }
+# `web_morning_runs.done`: the pick is running (until `lease_until`), the day has an outfit, or
+# nothing suited (try again after `lease_until` or once the available items change).
+RUNNING, DONE, NOTHING_SUITED = 0, 1, 2
 
 ORIGINS = {
     "morning": "Morning pick",
@@ -97,6 +115,10 @@ MAX_REF_TEXT = 120
 FEELS_SHIFT = {"runs_cold": -8.0, "runs_warm": 8.0}  # °F the offline rules shift feels-like by
 MORNING_EVERY = 60.0  # seconds between scheduler passes
 MORNING_LEASE = timedelta(minutes=15)  # a claim left by a stopped process expires after this
+MORNING_RENEW = 60.0  # seconds between lease renewals while a morning pick runs
+MORNING_RETRY = timedelta(hours=1)  # when nothing suited, try again after this (or a change)
+SHUTDOWN_GRACE = 10.0  # seconds the app waits for running morning picks when it stops
+WEARABLE = tuple(s for s in STATUSES if s != "retired")
 MORNING_WORKERS = 4  # morning picks run at once (each waits on weather and a provider)
 _REF = re.compile(r"[0-9a-f]{16}")
 
@@ -113,6 +135,14 @@ WORN_MESSAGE = (
     'This day\'s outfit is already logged as worn. Use "Log what I actually wore" to change it, '
     "or skip the day first."
 )
+CHANGED_MESSAGE = (
+    "This day's outfit changed while the pick was being made (skipped, logged or picked "
+    "elsewhere), so nothing was saved. Check the day, then pick again if you still want to."
+)
+ITEMS_CHANGED_MESSAGE = (
+    "An item in this pick was moved to the laundry, put away, retired or deleted while the pick "
+    "was being made, so nothing was saved. Pick again."
+)
 
 
 class OutfitError(ValueError):
@@ -128,6 +158,10 @@ class OutfitNotFoundError(LookupError):
     """No such outfit in this user's history."""
 
 
+class ShuttingDownError(RuntimeError):
+    """The app is stopping: a background pick starts no new provider or weather requests."""
+
+
 @dataclass(frozen=True)
 class OutfitEntry:
     """One saved outfit with what the web keeps about it."""
@@ -138,6 +172,7 @@ class OutfitEntry:
     note: str = ""
     weather: str = ""
     created: str = ""
+    occasion: str = ""
 
     @property
     def day(self) -> date:
@@ -188,6 +223,18 @@ def _new_ref() -> str:
     return secrets.token_hex(8)
 
 
+def _later(delta: timedelta) -> str:
+    return (datetime.now(UTC) + delta).isoformat(timespec="seconds")
+
+
+def _rollback_on_error(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        conn.rollback()
+
+
+Snapshot = tuple[tuple[int, str], ...]  # the day's (outfit id, status) rows when a pick began
+
+
 def parse_day(text: str | None, today: date) -> date:
     """'', 'today', 'tomorrow' or YYYY-MM-DD -> a date, else OutfitError."""
     value = (text or "").strip().lower()
@@ -226,12 +273,28 @@ class UserOutfits:
         weather_get: weather.Getter | None = None,
         llm_post: Callable[..., bytes] | None = None,
         redactor: SecretRedactingFilter | None = None,
+        stopping: threading.Event | None = None,
     ):
+        """`stopping` (background picks only): once set, no new provider or weather request
+        starts; the pick ends with ShuttingDownError instead."""
         self.store = store
         self.catalog = catalog
-        self.weather_get = weather_get or http.get_json
-        self.llm_post = llm_post
+        self.stopping = stopping
+        self.weather_get = self._guarded(weather_get or http.get_json)
+        self.llm_post = self._guarded(llm_post or http.request) if stopping else llm_post
         self.redactor = redactor
+
+    def _guarded(self, call: Callable) -> Callable:
+        stopping = self.stopping
+        if stopping is None:
+            return call
+
+        def guarded(*args: object, **kwargs: object):
+            if stopping.is_set():
+                raise ShuttingDownError("the app is stopping")
+            return call(*args, **kwargs)
+
+        return guarded
 
     @property
     def owner(self) -> str:
@@ -243,10 +306,11 @@ class UserOutfits:
         closet = Closet(self.store.db_path)
         try:
             closet.conn.executescript(SCHEMA)
-            have = {r["name"] for r in closet.conn.execute("PRAGMA table_info(web_morning_runs)")}
-            for column, spec in CLAIM_COLUMNS.items():
-                if column not in have:
-                    closet.conn.execute(f"ALTER TABLE web_morning_runs ADD COLUMN {column} {spec}")
+            for table, columns in ADDED_COLUMNS.items():
+                have = {r["name"] for r in closet.conn.execute(f"PRAGMA table_info({table})")}
+                for column, spec in columns.items():
+                    if column not in have:
+                        closet.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
             closet.conn.commit()
             yield closet
         finally:
@@ -305,7 +369,8 @@ class UserOutfits:
     ) -> list[OutfitEntry]:
         query = (
             "SELECT o.*, w.ref AS web_ref, w.origin AS web_origin, w.note AS web_note, "
-            "w.weather AS web_weather, w.created AS web_created FROM outfits o "
+            "w.weather AS web_weather, w.created AS web_created, w.occasion AS web_occasion "
+            "FROM outfits o "
             "LEFT JOIN web_outfits w ON w.outfit_id = o.id AND w.owner = ? "
             f"WHERE o.kind != 'trip' {where} ORDER BY o.day DESC, o.id DESC LIMIT ? OFFSET ?"
         )
@@ -327,6 +392,7 @@ class UserOutfits:
                 note=row["web_note"] or "",
                 weather=row["web_weather"] or "",
                 created=row["web_created"] or "",
+                occasion=row["web_occasion"] or "",
             )
             for row in rows
         ]
@@ -372,6 +438,54 @@ class UserOutfits:
 
     # ---- writing outfits -------------------------------------------------------------------------
 
+    @staticmethod
+    def _snapshot(closet: Closet, day: date) -> Snapshot:
+        rows = closet.conn.execute(
+            "SELECT id, status FROM outfits WHERE day = ? AND kind != 'trip' ORDER BY id",
+            (day.isoformat(),),
+        ).fetchall()
+        return tuple((row["id"], row["status"]) for row in rows)
+
+    def _insert(
+        self,
+        conn: sqlite3.Connection,
+        outfit: Outfit,
+        origin: str,
+        *,
+        note: str = "",
+        weather_line: str = "",
+        occasion: str = "",
+    ) -> OutfitEntry:
+        """Make `outfit` the day's outfit (replacing any other, as the CLI does) with a new
+        ref. Runs inside the caller's transaction."""
+        conn.execute("DELETE FROM outfits WHERE day = ? AND kind != 'trip'", (outfit.day,))
+        cur = conn.execute(
+            "INSERT INTO outfits (day, kind, items, bring, summary, why, tips, source, "
+            "status, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                outfit.day,
+                outfit.kind,
+                json.dumps(outfit.items),
+                json.dumps(outfit.bring),
+                outfit.summary,
+                outfit.why,
+                json.dumps(outfit.tips),
+                outfit.source,
+                outfit.status,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        outfit.id = cur.lastrowid
+        conn.execute("DELETE FROM web_outfits WHERE outfit_id NOT IN (SELECT id FROM outfits)")
+        ref = _new_ref()
+        created = _utc_now()
+        conn.execute(
+            "INSERT INTO web_outfits (outfit_id, owner, ref, origin, note, weather, occasion, "
+            "created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (outfit.id, self.owner, ref, origin, note, weather_line, occasion, created),
+        )
+        return OutfitEntry(outfit, ref, origin, note, weather_line, created, occasion)
+
     def _save(
         self,
         closet: Closet,
@@ -380,88 +494,102 @@ class UserOutfits:
         *,
         note: str = "",
         weather_line: str = "",
+        occasion: str = "",
         only_if_empty: bool = False,
         keep_worn: bool = True,
+        expect: Snapshot | None = None,
+        statuses: Collection[str] = (),
         claim: str = "",
     ) -> OutfitEntry | None:
-        """Make `outfit` the day's outfit (replacing any other, as the CLI does) with its ref, in
-        one transaction. With `only_if_empty` nothing is written if the day already has one.
-        With `keep_worn` (everything but a hand-logged worn outfit) a day logged as worn is
-        never replaced: OutfitError (409). With `claim` (a morning claim's token) nothing is
-        written unless that claim is still held, and the claim is marked done with the save."""
+        """Make `outfit` the day's outfit in one transaction that first checks:
+
+        - `only_if_empty`: the day has no outfit (else nothing is written, None);
+        - `keep_worn` (everything but a hand-logged worn outfit): the day isn't logged as worn;
+        - `expect`: the day's outfit rows are still what they were when the pick began;
+        - `statuses`: every item worn or brought still exists with one of these statuses;
+        - `claim` (a morning claim's token): the claim is still held (else None); it is marked
+          done with the save.
+
+        A failed check other than `only_if_empty` or `claim` is OutfitError (409)."""
         conn = closet.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            current = conn.execute(
-                "SELECT status FROM outfits WHERE day = ? AND kind != 'trip'", (outfit.day,)
-            ).fetchall()
+            current = self._snapshot(closet, date.fromisoformat(outfit.day))
             if only_if_empty and current:
                 conn.rollback()
                 return None
-            if keep_worn and any(row["status"] == "worn" for row in current):
-                conn.rollback()
+            if keep_worn and any(status == "worn" for _, status in current):
                 raise OutfitError(WORN_MESSAGE, status=409)
+            if expect is not None and current != expect:
+                raise OutfitError(CHANGED_MESSAGE, status=409)
+            if statuses:
+                ids = list(dict.fromkeys([*outfit.items, *outfit.bring]))
+                marks = ", ".join("?" * len(ids))
+                found = dict(
+                    conn.execute(
+                        f"SELECT id, status FROM items WHERE id IN ({marks})", ids
+                    ).fetchall()
+                )
+                if any(found.get(item_id) not in statuses for item_id in ids):
+                    raise OutfitError(ITEMS_CHANGED_MESSAGE, status=409)
             if claim:
                 done = conn.execute(
-                    "UPDATE web_morning_runs SET done = 1 WHERE owner = ? AND day = ? "
-                    "AND token = ? AND done = 0",
-                    (self.owner, outfit.day, claim),
+                    "UPDATE web_morning_runs SET done = ? WHERE owner = ? AND day = ? "
+                    "AND token = ? AND done = ?",
+                    (DONE, self.owner, outfit.day, claim, RUNNING),
                 )
                 if done.rowcount != 1:  # the lease ran out and another pass took the day
                     conn.rollback()
                     return None
-            conn.execute("DELETE FROM outfits WHERE day = ? AND kind != 'trip'", (outfit.day,))
-            cur = conn.execute(
-                "INSERT INTO outfits (day, kind, items, bring, summary, why, tips, source, "
-                "status, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    outfit.day,
-                    outfit.kind,
-                    json.dumps(outfit.items),
-                    json.dumps(outfit.bring),
-                    outfit.summary,
-                    outfit.why,
-                    json.dumps(outfit.tips),
-                    outfit.source,
-                    outfit.status,
-                    datetime.now().isoformat(timespec="seconds"),
-                ),
-            )
-            outfit.id = cur.lastrowid
-            conn.execute(
-                "DELETE FROM web_outfits WHERE outfit_id NOT IN (SELECT id FROM outfits)",
-            )
-            ref = _new_ref()
-            created = _utc_now()
-            conn.execute(
-                "INSERT INTO web_outfits (outfit_id, owner, ref, origin, note, weather, created) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (outfit.id, self.owner, ref, origin, note, weather_line, created),
+            entry = self._insert(
+                conn,
+                outfit,
+                origin,
+                note=note,
+                weather_line=weather_line,
+                occasion=occasion,
             )
             conn.commit()
         except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
+            _rollback_on_error(conn)
             raise
-        return OutfitEntry(outfit, ref, origin, note, weather_line, created)
+        return entry
+
+    @staticmethod
+    def _check_status(outfit: Outfit, status: str, today: date) -> None:
+        if status == "worn":
+            if not outfit.items:
+                raise OutfitError("This day has no items to wear; log what you wore instead.")
+            if date.fromisoformat(outfit.day) > today:
+                raise OutfitError("That day hasn't happened yet, so it can't be logged as worn.")
+        if status == "planned" and not outfit.items:
+            raise OutfitError("Pick an outfit or log what you wore for this day instead.")
 
     def set_status(self, ref: str, status: str, now: datetime | None = None) -> OutfitEntry:
-        """Confirm an outfit as worn, skip it (it won't count as worn), or put it back."""
+        """Confirm an outfit as worn, skip it (it won't count as worn), or put it back, checked
+        and written in one transaction."""
         if status not in ("worn", "skipped", "planned"):
             raise OutfitError("Unknown outfit status.")
-        entry = self.entry(ref)
-        if status == "worn":
-            if not entry.outfit.items:
-                raise OutfitError("This day has no items to wear; log what you wore instead.")
-            if entry.day > self._today(now):
-                raise OutfitError("That day hasn't happened yet, so it can't be logged as worn.")
-        if status == "planned" and not entry.outfit.items:
-            raise OutfitError("Pick an outfit or log what you wore for this day instead.")
+        if not _REF.fullmatch(ref or "") or not self.store.db_path.is_file():
+            raise OutfitNotFoundError(ref)
+        today = self._today(now)
         with self._db() as closet:
-            closet.conn.execute(
-                "UPDATE outfits SET status = ? WHERE id = ?", (status, entry.outfit.id)
-            )
-            closet.conn.commit()
+            conn = closet.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT o.* FROM outfits o JOIN web_outfits w ON w.outfit_id = o.id "
+                    "AND w.owner = ? WHERE w.ref = ? AND o.kind != 'trip'",
+                    (self.owner, ref),
+                ).fetchone()
+                if row is None:  # never this user's, or replaced by a newer pick
+                    raise OutfitNotFoundError(ref)
+                self._check_status(Closet._outfit(row), status, today)
+                conn.execute("UPDATE outfits SET status = ? WHERE id = ?", (status, row["id"]))
+                conn.commit()
+            except BaseException:
+                _rollback_on_error(conn)
+                raise
         return self.entry(ref)
 
     def log_worn(
@@ -492,30 +620,45 @@ class UserOutfits:
 
     def skip_day(self, day: date, now: datetime | None = None) -> OutfitEntry:
         """Skip `day` so it won't count as worn: its outfit if it has one, else an empty
-        record of the skip."""
+        record of the skip. The lookup and the write are one transaction, so a re-pick in
+        another tab can't make a valid skip miss."""
         today = self._today(now)
         if day > today + timedelta(days=PICK_AHEAD):
             raise OutfitError(f"Days can be skipped up to {PICK_AHEAD} days ahead.")
         if day < today - timedelta(days=LOG_BACK):
             raise OutfitError(f"Days can be skipped up to {LOG_BACK} days back.")
         with self._db() as closet:
-            entry = self._save(
-                closet,
-                Outfit(
-                    day=day.isoformat(),
-                    kind="manual",
-                    items=[],
-                    summary="Skipped day",
-                    status="skipped",
-                ),
-                "skip",
-                only_if_empty=True,
-            )
-        if entry is not None:
-            return entry
-        current = self.for_day(day)  # the day has an outfit: skip that one
-        assert current is not None
-        return self.set_status(current.ref, "skipped", now)
+            conn = closet.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT id FROM outfits WHERE day = ? AND kind != 'trip' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (day.isoformat(),),
+                ).fetchone()
+                if row is not None:
+                    conn.execute(
+                        "UPDATE outfits SET status = 'skipped' WHERE day = ? AND kind != 'trip'",
+                        (day.isoformat(),),
+                    )
+                    outfit_id = row["id"]
+                else:
+                    skipped = Outfit(
+                        day=day.isoformat(),
+                        kind="manual",
+                        items=[],
+                        summary="Skipped day",
+                        status="skipped",
+                    )
+                    outfit_id = self._insert(conn, skipped, "skip").outfit.id
+                conn.commit()
+            except BaseException:
+                _rollback_on_error(conn)
+                raise
+            rows = self._rows(closet, "AND o.id = ?", (outfit_id,), 1)
+        if not rows:
+            raise OutfitError(CHANGED_MESSAGE, status=409)
+        return rows[0]
 
     # ---- picking ---------------------------------------------------------------------------------
 
@@ -583,7 +726,9 @@ class UserOutfits:
             self.redactor.protect(*(k.api_key for k in keys)) if self.redactor else nullcontext()
         )
         with guard:
-            sug = suggest(ctx, items, history, chain, restricted=restricted, avoid=list(avoid))
+            sug = suggest(
+                ctx, items, history, chain, restricted=restricted, avoid=list(avoid), vary=True
+            )
         notes = []
         if sug.source == "rules":
             notes.append(NO_KEY_NOTE if chain is None else FAILED_NOTE)
@@ -616,19 +761,20 @@ class UserOutfits:
         day: date | None = None,
         *,
         origin: str = "pick",
-        occasion: str = "",
+        occasion: str | None = None,
         repick: bool = False,
         now: datetime | None = None,
         only_if_empty: bool = False,
         claim: str = "",
     ) -> Pick:
         """Pick and save the day's outfit from the available items. A re-pick steers away from
-        the outfit it replaces; a day logged as worn is not re-picked."""
+        the outfit it replaces and keeps its occasion unless `occasion` is given; a day logged
+        as worn is not re-picked. The save is a conflict (409) if the day's outfit or the
+        chosen items changed while the pick was being made."""
         context = self.context()
         today = context.local(now).date() if now else context.today()
         day = day or today
         _check_pick_day(day, today)
-        occasion = clean_occasion(occasion)
         items = self.items()
         if not items:
             raise OutfitError(
@@ -637,10 +783,15 @@ class UserOutfits:
             )
         with self._db() as closet:
             history = closet.history(day)
-            current = closet.outfit_for(day)
+            rows = self._rows(closet, "AND o.day = ?", (day.isoformat(),), 1)
+            snapshot = self._snapshot(closet, day)
+        current = rows[0] if rows else None
         if current is not None and current.status == "worn" and not only_if_empty:
             raise OutfitError(WORN_MESSAGE, status=409)  # checked again when saving
-        avoid = current.items if repick and current is not None else []
+        if occasion is None:
+            occasion = current.occasion if repick and current is not None else ""
+        occasion = clean_occasion(occasion)
+        avoid = current.outfit.items if repick and current is not None else []
         pick = self._suggest(context, day, items, history, occasion=occasion, avoid=avoid)
         if not pick.suggestion.items:
             raise OutfitError("Nothing in your closet suits this day; check your closet.")
@@ -651,7 +802,10 @@ class UserOutfits:
                 origin,
                 note=" ".join(pick.notes),
                 weather_line=pick.weather,
+                occasion=occasion,
                 only_if_empty=only_if_empty,
+                expect=snapshot,
+                statuses=("available",),
                 claim=claim,
             )
         return pick
@@ -667,7 +821,8 @@ class UserOutfits:
         now: datetime | None = None,
     ) -> Pick:
         """The best outfit from only the named or selected items; saved as the day's outfit
-        only when `wear` is set (like `outfit with --wear`)."""
+        only when `wear` is set (like `outfit with --wear`), and then only if the day's outfit
+        and the chosen items didn't change meanwhile."""
         today = self._today(now)
         _check_pick_day(day, today)
         occasion = clean_occasion(occasion)
@@ -675,6 +830,7 @@ class UserOutfits:
         with self._db() as closet:
             history = closet.history(day)
             current = closet.outfit_for(day)
+            snapshot = self._snapshot(closet, day)
         if wear and current is not None and current.status == "worn":
             raise OutfitError(WORN_MESSAGE, status=409)  # checked again when saving
         pick = self._suggest(
@@ -690,6 +846,9 @@ class UserOutfits:
                     "with",
                     note=" ".join(pick.notes),
                     weather_line=pick.weather,
+                    occasion=occasion,
+                    expect=snapshot,
+                    statuses=WEARABLE,
                 )
         return pick
 
@@ -706,10 +865,33 @@ class UserOutfits:
             return None
         return local.date()
 
+    @staticmethod
+    def _closet_mark(conn: sqlite3.Connection) -> str:
+        """A fingerprint of the available items: a claim where nothing suited is retried as
+        soon as it changes."""
+        rows = conn.execute("SELECT * FROM items WHERE status = 'available' ORDER BY id")
+        text = json.dumps([list(row) for row in rows], default=str)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _blocked(self, conn: sqlite3.Connection, day: date) -> bool:
+        """Whether the day's morning claim stops a new pick: done, still running within its
+        lease, or nothing suited and neither the cooldown nor the closet has changed since."""
+        row = conn.execute(
+            "SELECT lease_until, done, closet FROM web_morning_runs WHERE owner = ? AND day = ?",
+            (self.owner, day.isoformat()),
+        ).fetchone()
+        if row is None:
+            return False
+        if row["done"] == DONE:
+            return True
+        if row["lease_until"] <= _utc_now():
+            return False
+        return row["done"] == RUNNING or row["closet"] == self._closet_mark(conn)
+
     def morning_due(self, now: datetime | None = None) -> date | None:
         """The local day a morning pick should be made for now, or None: it must be due
         (`morning_day`), the day must have no outfit, there must be something to wear, and no
-        claim for the day may be done or still running. Reads only; no network calls."""
+        claim for the day may block it (`_blocked`). Reads only; no network calls."""
         if not self.store.db_path.is_file():
             return None
         day = self.morning_day(now)
@@ -718,19 +900,14 @@ class UserOutfits:
         with self._db() as closet:
             if closet.outfit_for(day) is not None or not closet.items():
                 return None
-            row = closet.conn.execute(
-                "SELECT lease_until, done FROM web_morning_runs WHERE owner = ? AND day = ?",
-                (self.owner, day.isoformat()),
-            ).fetchone()
-        if row is not None and (row["done"] or row["lease_until"] > _utc_now()):
-            return None
+            if self._blocked(closet.conn, day):
+                return None
         return day
 
     def _claim_morning(self, day: date) -> str:
         """Take the day's morning claim; its token, or '' if the day has an outfit or another
-        claim is done or still within its lease."""
+        claim blocks it."""
         token = secrets.token_hex(8)
-        lease_until = (datetime.now(UTC) + MORNING_LEASE).isoformat(timespec="seconds")
         with self._db() as closet:
             conn = closet.conn
             conn.execute("BEGIN IMMEDIATE")
@@ -738,48 +915,90 @@ class UserOutfits:
                 has_outfit = conn.execute(
                     "SELECT 1 FROM outfits WHERE day = ? AND kind != 'trip'", (day.isoformat(),)
                 ).fetchone()
-                row = conn.execute(
-                    "SELECT lease_until, done FROM web_morning_runs WHERE owner = ? AND day = ?",
-                    (self.owner, day.isoformat()),
-                ).fetchone()
-                if has_outfit or (
-                    row is not None and (row["done"] or row["lease_until"] > _utc_now())
-                ):
+                if has_outfit or self._blocked(conn, day):
                     conn.rollback()
                     return ""
                 conn.execute(
                     "INSERT OR REPLACE INTO web_morning_runs "
-                    "(owner, day, created, token, lease_until, done) VALUES (?, ?, ?, ?, ?, 0)",
-                    (self.owner, day.isoformat(), _utc_now(), token, lease_until),
+                    "(owner, day, created, token, lease_until, done, closet) "
+                    "VALUES (?, ?, ?, ?, ?, ?, '')",
+                    (
+                        self.owner,
+                        day.isoformat(),
+                        _utc_now(),
+                        token,
+                        _later(MORNING_LEASE),
+                        RUNNING,
+                    ),
                 )
                 conn.commit()
             except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
+                _rollback_on_error(conn)
                 raise
         return token
 
-    def _end_claim(self, day: date, token: str, *, done: bool) -> None:
-        """Mark a claim done (don't try the day again) or let it go (the next pass retries)."""
+    def _renew_claim(self, day: date, token: str) -> bool:
+        """Push a running claim's lease out again; False once the claim is no longer held."""
         with self._db() as closet:
-            if done:
-                closet.conn.execute(
-                    "UPDATE web_morning_runs SET done = 1 "
-                    "WHERE owner = ? AND day = ? AND token = ?",
-                    (self.owner, day.isoformat(), token),
+            cur = closet.conn.execute(
+                "UPDATE web_morning_runs SET lease_until = ? WHERE owner = ? AND day = ? "
+                "AND token = ? AND done = ?",
+                (_later(MORNING_LEASE), self.owner, day.isoformat(), token, RUNNING),
+            )
+            closet.conn.commit()
+            return cur.rowcount == 1
+
+    @contextmanager
+    def _keeping_claim(self, day: date, token: str) -> Iterator[None]:
+        """Renew the claim's lease every `MORNING_RENEW` seconds while the pick runs, so a slow
+        provider never lets the lease lapse and another worker start the same pick."""
+        finished = threading.Event()
+
+        def renew() -> None:
+            while not finished.wait(MORNING_RENEW):
+                try:
+                    if not self._renew_claim(day, token):
+                        return
+                except Exception as e:  # the pick itself reports real database trouble
+                    log.warning("Morning claim renewal failed: %s", type(e).__name__)
+
+        thread = threading.Thread(target=renew, name="morning-claim", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            finished.set()
+
+    def _end_claim(self, day: date, token: str, *, outcome: str) -> None:
+        """'done' (the day has an outfit), 'nothing' (nothing suited: retry after
+        `MORNING_RETRY` or a closet change) or 'retry' (let it go; the next pass tries)."""
+        with self._db() as closet:
+            conn = closet.conn
+            key = (self.owner, day.isoformat(), token, RUNNING)
+            if outcome == "done":
+                conn.execute(
+                    "UPDATE web_morning_runs SET done = ? "
+                    "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
+                    (DONE, *key),
+                )
+            elif outcome == "nothing":
+                conn.execute(
+                    "UPDATE web_morning_runs SET done = ?, lease_until = ?, closet = ? "
+                    "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
+                    (NOTHING_SUITED, _later(MORNING_RETRY), self._closet_mark(conn), *key),
                 )
             else:
-                closet.conn.execute(
-                    "DELETE FROM web_morning_runs WHERE owner = ? AND day = ? AND token = ? "
-                    "AND done = 0",
-                    (self.owner, day.isoformat(), token),
+                conn.execute(
+                    "DELETE FROM web_morning_runs "
+                    "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
+                    key,
                 )
-            closet.conn.commit()
+            conn.commit()
 
     def ensure_morning(self, now: datetime | None = None) -> OutfitEntry | None:
         """Make today's morning pick if it is due and the day has no outfit yet. Returns the
-        new entry, or None when nothing was due, the day already had an outfit, or another
-        request or the scheduler claimed the day first."""
+        new entry, or None when nothing was due, the day already had an outfit, nothing in the
+        closet suited it, or another request or the scheduler claimed the day first."""
         day = self.morning_due(now)
         if day is None:
             return None
@@ -787,15 +1006,20 @@ class UserOutfits:
         if not token:
             return None
         try:
-            pick = self.pick(day, origin="morning", now=now, only_if_empty=True, claim=token)
-        except (OutfitError, SuggestionError):
-            self._end_claim(day, token, done=True)  # nothing suits: don't retry every minute
+            with self._keeping_claim(day, token):
+                pick = self.pick(day, origin="morning", now=now, only_if_empty=True, claim=token)
+        except OutfitError as e:
+            # 409: an item changed mid-pick, so try again next pass; else nothing suits for now.
+            self._end_claim(day, token, outcome="retry" if e.status == 409 else "nothing")
+            return None
+        except SuggestionError:
+            self._end_claim(day, token, outcome="nothing")
             return None
         except BaseException:
-            self._end_claim(day, token, done=False)  # an unexpected failure: try again later
+            self._end_claim(day, token, outcome="retry")  # e.g. a crash or shutdown
             raise
-        if pick.entry is None:  # the day got an outfit meanwhile; nothing more to do
-            self._end_claim(day, token, done=True)
+        if pick.entry is None:  # the day got an outfit meanwhile, or the claim was lost
+            self._end_claim(day, token, outcome="done")
         return pick.entry
 
 
@@ -825,17 +1049,24 @@ class Outfits:
             None if allowed_emails is None else frozenset(normalize(e) for e in allowed_emails)
         )
         self.workers = max(1, workers)
-        self._pool: ThreadPoolExecutor | None = None
-        self._running: set[str] = set()
+        self._closing = threading.Event()
+        self._queue: queue.SimpleQueue[tuple[Identity, datetime, Future[bool]] | None] = (
+            queue.SimpleQueue()
+        )
+        self._threads: list[threading.Thread] = []
+        self._running: dict[str, Future[bool]] = {}
         self._lock = threading.Lock()
 
-    def for_user(self, identity: Identity) -> UserOutfits:
+    def for_user(self, identity: Identity, *, background: bool = False) -> UserOutfits:
+        """The user's outfits. A `background` (scheduler) instance stops making provider and
+        weather requests once the app starts shutting down."""
         return UserOutfits(
             self.storage.for_user(identity),
             self.catalog,
             weather_get=self.weather_get,
             llm_post=self.llm_post,
             redactor=self.redactor,
+            stopping=self._closing if background else None,
         )
 
     def users(self) -> list[Identity]:
@@ -878,29 +1109,75 @@ class Outfits:
 
     def _morning_job(self, identity: Identity, now: datetime | None) -> bool:
         try:
-            return self.for_user(identity).ensure_morning(now) is not None
+            if self._closing.is_set():
+                return False
+            return self.for_user(identity, background=True).ensure_morning(now) is not None
+        except ShuttingDownError:
+            return False  # the claim was let go; the next start picks again
         except Exception as e:  # one user's failure must not stop the others
             log.warning("Morning pick failed for one user: %s", type(e).__name__)
             return False
-        finally:
-            with self._lock:
-                self._running.discard(identity.email)
+
+    def _work(self) -> None:
+        while (job := self._queue.get()) is not None:
+            identity, now, future = job
+            try:
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(self._morning_job(identity, now))
+                    except BaseException as e:
+                        future.set_exception(e)
+            finally:
+                with self._lock:
+                    if self._running.get(identity.email) is future:
+                        del self._running[identity.email]
+
+    def start(self) -> None:
+        """Accept morning jobs again (the app calls this when it starts)."""
+        self._closing.clear()
 
     def start_morning(self, now: datetime | None = None) -> list[Future[bool]]:
-        """Check who is due, then hand their picks to the worker pool (at most `workers` at
-        once). A user whose pick is still running isn't queued again. Returns the new jobs."""
+        """Check who is due, then hand their picks to the worker threads (at most `workers`
+        at once). A user whose pick is still running isn't queued again, and nothing is queued
+        once the app is closing. Returns the new jobs."""
+        if self._closing.is_set():
+            return []
         now = now or datetime.now(UTC)  # every job picks for the local day it was due on
-        jobs = []
+        jobs: list[Future[bool]] = []
         for identity in self.due(now):
             with self._lock:
+                if self._closing.is_set():
+                    break
                 if identity.email in self._running:
                     continue
-                self._running.add(identity.email)
-                if self._pool is None:
-                    self._pool = ThreadPoolExecutor(self.workers, "morning-pick")
-                pool = self._pool
-            jobs.append(pool.submit(self._morning_job, identity, now))
+                future: Future[bool] = Future()
+                self._running[identity.email] = future
+                self._threads = [t for t in self._threads if t.is_alive()]
+                if len(self._threads) < self.workers:
+                    # Daemon threads: a provider request still running at exit can't hold it up.
+                    thread = threading.Thread(target=self._work, name="morning-pick", daemon=True)
+                    thread.start()
+                    self._threads.append(thread)
+                self._queue.put((identity, now, future))
+            jobs.append(future)
         return jobs
+
+    def close(self, timeout: float = SHUTDOWN_GRACE) -> bool:
+        """Stop queuing morning picks, cancel queued ones, stop running ones from starting new
+        provider or weather requests, and wait up to `timeout` seconds for them to finish.
+        True if they all finished in time."""
+        self._closing.set()
+        with self._lock:
+            active = list(self._running.values())
+            for future in active:
+                future.cancel()  # only queued jobs cancel; running ones keep going
+            for _ in self._threads:
+                self._queue.put(None)
+            self._threads = []
+        _, pending = wait_for(active, timeout=max(0.0, timeout))
+        if pending:
+            log.warning("%d morning pick(s) still running at shutdown", len(pending))
+        return not pending
 
     def run_morning(self, now: datetime | None = None) -> int:
         """One scheduler pass that waits for its picks. Returns how many were made."""
@@ -911,7 +1188,8 @@ class Outfits:
 
     def loop(self, stop: threading.Event, every: float = MORNING_EVERY) -> None:
         """Check for due morning picks now and every `every` seconds until `stop` is set,
-        without waiting for slow picks before the next check."""
+        without waiting for slow picks before the next check. Stopping queues nothing more;
+        `close` waits for the picks still running."""
         try:
             while True:
                 try:
@@ -921,7 +1199,4 @@ class Outfits:
                 if stop.wait(every):
                     break
         finally:
-            with self._lock:
-                pool, self._pool = self._pool, None
-            if pool is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
+            self._closing.set()

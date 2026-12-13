@@ -11,6 +11,7 @@ forms, so they work without JavaScript.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import secrets
@@ -1184,15 +1185,19 @@ def create_app(
     llm_post: Callable[..., bytes] | None = None,
     weather_get: Callable[..., object] | None = None,
     morning_every: float | None = None,
+    shutdown_grace: float | None = None,
 ) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys,
     a fake `http_get` for key checks, a fake `llm_post` for model calls and a fake
     `weather_get` for Open-Meteo. With `morning_every` (seconds), a background thread makes
-    each user's morning pick while the server runs (`run` turns it on)."""
+    each user's morning pick while the server runs (`run` turns it on); on shutdown the app
+    waits up to `shutdown_grace` seconds (default `web_outfits.SHUTDOWN_GRACE`) for them."""
     # These import this module, so not at the top.
     from .web_closet_pages import ClosetPages
     from .web_outfit_pages import OutfitPages
-    from .web_outfits import Outfits
+    from .web_outfits import SHUTDOWN_GRACE, Outfits
+
+    shutdown_grace = SHUTDOWN_GRACE if shutdown_grace is None else shutdown_grace
 
     resolved_catalog = catalog or load_catalog()
     storage = WebStorage(
@@ -1229,6 +1234,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         stop = threading.Event()
+        outfits.start()
         if morning_every:
             threading.Thread(
                 target=outfits.loop, args=(stop, morning_every), name="morning-picks", daemon=True
@@ -1237,6 +1243,9 @@ def create_app(
             yield
         finally:
             stop.set()
+            # Queue nothing more, start no new provider requests, and wait a bounded time for
+            # running picks off the event loop; their daemon threads can't delay exit after.
+            await asyncio.to_thread(outfits.close, shutdown_grace)
 
     routes = Starlette(
         lifespan=lifespan,

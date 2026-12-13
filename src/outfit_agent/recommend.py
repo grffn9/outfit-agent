@@ -419,9 +419,7 @@ def suggest(
             try:
                 answer = chain.ask_json(prompt)
                 suggestion = check_answer(answer, allowed, complete=True)
-                repeat = repeat_reason(
-                    suggestion.items, allowed, ctx.day, history, replaced, vary
-                )
+                repeat = repeat_reason(suggestion.items, allowed, ctx.day, history, replaced, vary)
                 if repeat:
                     # A repeat only counts when nothing else fits: if the rules can offer an
                     # outfit (not an empty one) that doesn't repeat, ask again, then use it.
