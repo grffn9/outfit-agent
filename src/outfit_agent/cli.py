@@ -617,7 +617,7 @@ def cmd_web(args, cfg: Config, closet: Closet | None) -> None:
         stream=sys.stderr,
     )
     try:
-        settings = web.load_settings(os.environ)
+        settings = web.load_settings(os.environ, root=cfg.root)
     except web.WebConfigError as e:
         raise CLIError(f"web app not started: {e}") from e
     host = (args.host or os.environ.get("APP_HOST") or web.DEFAULT_HOST).strip()
