@@ -10,20 +10,32 @@ Each verified user identity gets its own directory under `OUTFIT_WEB_DATA` (defa
 
 Every database row is also stamped and queried with `owner = canonical_owner(identity)`, and
 every encrypted key is authenticated with `owner` as associated data.
+
+Preferences (location, country, units, clock, timezone, morning time and style) live in the
+same per-user database, one row per owner. `UserContext` turns them into what the rest of the web
+app needs: the place to look up weather for, temperatures and times shown the user's way, and
+the profile and style lines for outfit prompts.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, replace
+from datetime import date, datetime, time, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import http, weather
 from .access import Identity
+from .config import Config
 from .db import SCHEMA as CLOSET_SCHEMA
+from .recommend import MAX_STYLE
+from .recommend import Context as OutfitContext
 from .secrets_box import SecretBox, mask_secret
 from .web_ai import KeyCheckResult, ProviderCatalog, load_catalog
 
@@ -43,6 +55,21 @@ CREATE TABLE IF NOT EXISTS provider_keys (
     updated TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS provider_keys_owner_pos ON provider_keys (owner, position);
+CREATE TABLE IF NOT EXISTS user_preferences (
+    owner TEXT PRIMARY KEY,
+    location TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'US',
+    units TEXT NOT NULL DEFAULT 'us',
+    clock TEXT NOT NULL DEFAULT '12',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    morning_time TEXT NOT NULL DEFAULT '07:00',
+    style TEXT NOT NULL DEFAULT '',
+    fit TEXT NOT NULL DEFAULT '',
+    warmth TEXT NOT NULL DEFAULT 'neutral',
+    colors TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
 """
 
 KEY_ID_PREFIX = "key_"
@@ -58,6 +85,279 @@ class KeyValidationError(ValueError):
 
 class KeyChangedError(RuntimeError):
     """The key or provider changed while its verification request was in flight."""
+
+
+class PreferencesValidationError(ValueError):
+    """Raised when settings form input is invalid; `errors` maps field name -> message."""
+
+    def __init__(self, errors: dict[str, str]):
+        super().__init__("; ".join(errors.values()))
+        self.errors = errors
+
+
+# ---- preferences ---------------------------------------------------------------------------
+
+UNIT_CHOICES = (
+    ("us", "US (°F, mph, inches)"),
+    ("metric", "Metric (°C, km/h, mm)"),
+)
+CLOCK_CHOICES = (
+    ("12", "12-hour (6:15 am)"),
+    ("24", "24-hour (06:15)"),
+)
+WARMTH_CHOICES = (
+    ("neutral", "No preference"),
+    ("runs_cold", "Runs cold (dress me warmer)"),
+    ("runs_warm", "Runs warm (dress me lighter)"),
+)
+WARMTH_PROMPTS = {
+    "runs_cold": "runs cold; lean one step warmer than the feels-like temperature suggests",
+    "runs_warm": "runs warm; lean one step lighter than the feels-like temperature suggests",
+}
+MAX_LOCATION = 100
+MAX_FIT = 200
+MAX_COLORS = 200
+MAX_NOTES = 1000
+DEFAULT_TIMEZONE = "UTC"
+DEFAULT_MORNING = "07:00"
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_COUNTRY = re.compile(r"[A-Z]{2}")
+_MORNING = re.compile(r"(\d{1,2}):(\d{2})(?::\d{2})?")
+
+
+@dataclass(frozen=True)
+class Preferences:
+    """A user's saved settings. Every field is already cleaned (see `clean_preferences`)."""
+
+    location: str = ""  # ZIP / postal code or a place name, e.g. "10001" or "Boston, MA"
+    country: str = "US"  # ISO 3166 alpha-2 code used for postal lookups
+    units: str = "us"  # "us" or "metric"
+    clock: str = "12"  # "12" or "24"
+    timezone: str = DEFAULT_TIMEZONE  # IANA name
+    morning_time: str = DEFAULT_MORNING  # HH:MM local time for the daily pick
+    style: str = ""
+    fit: str = ""
+    warmth: str = "neutral"  # see WARMTH_CHOICES
+    colors: str = ""  # comma-separated
+    notes: str = ""  # free-form style notes for the stylist
+    updated: str = ""
+
+
+PREFERENCE_FIELDS = tuple(f.name for f in fields(Preferences) if f.name != "updated")
+
+
+def _one_line(text: object, name: str, limit: int, errors: dict[str, str]) -> str:
+    value = " ".join(str(text or "").split())
+    if _CONTROL.search(value):
+        errors[name] = f"{name.replace('_', ' ').capitalize()} contains invalid characters."
+    elif len(value) > limit:
+        errors[name] = f"{name.replace('_', ' ').capitalize()} must be {limit} characters or fewer."
+    return value
+
+
+def _clean_country(text: object, errors: dict[str, str]) -> str:
+    value = str(text or "").strip().upper() or "US"
+    value = weather.COUNTRY_ALIASES.get(value, value)
+    if not _COUNTRY.fullmatch(value):
+        errors["country"] = "Country must be a two-letter code such as US, GB or DE."
+    return value
+
+
+def _clean_choice(
+    text: object, name: str, choices: tuple[tuple[str, str], ...], errors: dict[str, str]
+) -> str:
+    value = re.sub(r"[\s-]+", "_", str(text or "").strip().lower())
+    allowed = {v for v, _ in choices}
+    if value not in allowed:
+        errors[name] = f"Choose one of the listed {name} options."
+        return choices[0][0]
+    return value
+
+
+def _clean_timezone(text: object, errors: dict[str, str]) -> str:
+    value = str(text or "").strip() or DEFAULT_TIMEZONE
+    if len(value) > 64 or _CONTROL.search(value) or ".." in value or value.startswith("/"):
+        errors["timezone"] = "Timezone should be a name like America/New_York."
+        return DEFAULT_TIMEZONE
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        errors["timezone"] = "Timezone should be a name like America/New_York."
+        return DEFAULT_TIMEZONE
+    return value
+
+
+def _clean_morning(text: object, errors: dict[str, str]) -> str:
+    value = str(text or "").strip() or DEFAULT_MORNING
+    m = _MORNING.fullmatch(value)
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        errors["morning_time"] = "Morning time should be a time like 07:00."
+        return DEFAULT_MORNING
+    return f"{int(m.group(1)):02d}:{m.group(2)}"
+
+
+def _clean_colors(text: object, errors: dict[str, str]) -> str:
+    parts = [" ".join(p.split()) for p in re.split(r"[,;\n]+", str(text or ""))]
+    value = ", ".join(dict.fromkeys(p for p in parts if p))
+    return _one_line(value, "colors", MAX_COLORS, errors)
+
+
+def _clean_notes(text: object, errors: dict[str, str]) -> str:
+    lines = [" ".join(line.split()) for line in str(text or "").replace("\r", "").split("\n")]
+    value = "\n".join(line for line in lines if line).strip()
+    if _CONTROL.search(value):
+        errors["notes"] = "Style notes contain invalid characters."
+    elif len(value) > MAX_NOTES:
+        errors["notes"] = f"Style notes must be {MAX_NOTES} characters or fewer."
+    return value
+
+
+def clean_preferences(raw: Mapping[str, object], current: Preferences | None = None) -> Preferences:
+    """Validate settings input. Fields missing from `raw` keep their `current` value; raises
+    PreferencesValidationError listing every bad field."""
+    base = current or Preferences()
+    merged = {name: raw[name] if name in raw else getattr(base, name) for name in PREFERENCE_FIELDS}
+    errors: dict[str, str] = {}
+    cleaned = Preferences(
+        location=_one_line(merged["location"], "location", MAX_LOCATION, errors),
+        country=_clean_country(merged["country"], errors),
+        units=_clean_choice(merged["units"], "units", UNIT_CHOICES, errors),
+        clock=_clean_choice(merged["clock"], "clock", CLOCK_CHOICES, errors),
+        timezone=_clean_timezone(merged["timezone"], errors),
+        morning_time=_clean_morning(merged["morning_time"], errors),
+        style=_one_line(merged["style"], "style", MAX_STYLE, errors),
+        fit=_one_line(merged["fit"], "fit", MAX_FIT, errors),
+        warmth=_clean_choice(merged["warmth"], "warmth", WARMTH_CHOICES, errors),
+        colors=_clean_colors(merged["colors"], errors),
+        notes=_clean_notes(merged["notes"], errors),
+        updated=base.updated,
+    )
+    if errors:
+        raise PreferencesValidationError(errors)
+    return cleaned
+
+
+def _clock_text(moment: time | datetime, clock: str) -> str:
+    if clock == "24":
+        return f"{moment.hour:02d}:{moment.minute:02d}"
+    suffix = "am" if moment.hour < 12 else "pm"
+    return f"{moment.hour % 12 or 12}:{moment.minute:02d} {suffix}"
+
+
+@dataclass(frozen=True)
+class UserContext:
+    """Per-request view of one verified user's settings, for weather, times and prompts."""
+
+    owner: str
+    preferences: Preferences
+
+    @property
+    def location(self) -> str:
+        return self.preferences.location
+
+    @property
+    def country(self) -> str:
+        return self.preferences.country
+
+    @property
+    def units(self) -> str:
+        return self.preferences.units
+
+    @property
+    def clock(self) -> str:
+        return self.preferences.clock
+
+    @property
+    def timezone(self) -> str:
+        return self.preferences.timezone
+
+    @property
+    def tz(self) -> tzinfo:
+        try:
+            return ZoneInfo(self.preferences.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            return ZoneInfo(DEFAULT_TIMEZONE)
+
+    @property
+    def morning(self) -> time:
+        hour, minute = self.preferences.morning_time.split(":")
+        return time(int(hour), int(minute), tzinfo=self.tz)
+
+    @property
+    def style(self) -> str:
+        return self.preferences.style
+
+    def now(self) -> datetime:
+        return datetime.now(self.tz)
+
+    def today(self) -> date:
+        return self.now().date()
+
+    def local(self, moment: datetime) -> datetime:
+        """An aware datetime in the user's timezone (naive ones are taken as UTC)."""
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=ZoneInfo("UTC"))
+        return moment.astimezone(self.tz)
+
+    def format_time(self, moment: time | datetime) -> str:
+        """'6:15 am' or '06:15', in the user's timezone when given an aware datetime."""
+        if isinstance(moment, datetime):
+            moment = self.local(moment)
+        return _clock_text(moment, self.clock)
+
+    def temp(self, fahrenheit: float) -> str:
+        return weather.temp_text(fahrenheit, self.units)
+
+    @property
+    def degree_sign(self) -> str:
+        return "°C" if self.units == "metric" else "°F"
+
+    def place(self, get: weather.Getter = http.get_json) -> weather.Place:
+        """Look up the saved location (ZIP or city) in the saved country."""
+        return weather.geocode(self.location, self.country, get)
+
+    def day_weather(
+        self, raw: dict, day: date, start_hour: int = 7, end_hour: int = 22
+    ) -> weather.DayWeather:
+        """Summarize an Open-Meteo forecast in the user's units and clock."""
+        return weather.summarize_day(raw, day, start_hour, end_hour, self.units, self.clock)
+
+    def profile_text(self) -> str:
+        """The 'About the user' line for outfit prompts."""
+        p = self.preferences
+        parts = []
+        if p.fit:
+            parts.append(f"Fit: {p.fit}.")
+        if p.warmth in WARMTH_PROMPTS:
+            parts.append(f"Warmth: {WARMTH_PROMPTS[p.warmth]}.")
+        if p.colors:
+            parts.append(f"Favorite colors: {p.colors}.")
+        if p.notes:
+            parts.append(f"Notes: {' '.join(p.notes.split())}")
+        return " ".join(parts)
+
+    def outfit_context(self, day: date | None = None, **extra) -> OutfitContext:
+        """A recommend.Context carrying the user's place, profile and style."""
+        return OutfitContext(
+            day=day or self.today(),
+            place=self.location,
+            profile=self.profile_text(),
+            style=self.style,
+            **extra,
+        )
+
+    def apply_to(self, config: Config) -> Config:
+        """A copy of a CLI Config with this user's location, units, clock, timezone and
+        profile, so shared CLI code paths answer in the user's settings."""
+        return replace(
+            config,
+            zip=self.location,
+            country=self.country,
+            units=self.units,
+            clock=self.clock,
+            tz=self.tz,
+            profile=self.profile_text(),
+        )
 
 
 @dataclass(frozen=True)
@@ -196,6 +496,57 @@ class UserStorage:
             created=row["created"],
             updated=row["updated"],
         )
+
+    def get_preferences(self) -> Preferences:
+        """This user's saved settings, or the defaults when nothing is saved yet."""
+        if not self.db_path.is_file():
+            return Preferences()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM user_preferences WHERE owner = ?", (self.owner,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return Preferences()
+        stored = {name: row[name] for name in PREFERENCE_FIELDS}
+        try:
+            prefs = clean_preferences(stored)
+        except PreferencesValidationError:
+            prefs = Preferences(**{k: v for k, v in stored.items() if isinstance(v, str)})
+        return replace(prefs, updated=row["updated"])
+
+    def save_preferences(self, raw: Mapping[str, object]) -> Preferences:
+        """Validate and store settings for this user only; fields not in `raw` are kept."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM user_preferences WHERE owner = ?", (self.owner,)
+            ).fetchone()
+            current = (
+                Preferences(**{name: row[name] for name in PREFERENCE_FIELDS})
+                if row is not None
+                else Preferences()
+            )
+            prefs = replace(clean_preferences(raw, current), updated=_now())
+            columns = (*PREFERENCE_FIELDS, "updated")
+            values = [getattr(prefs, name) for name in columns]
+            conn.execute(
+                f"INSERT INTO user_preferences (owner, {', '.join(columns)}) "
+                f"VALUES (?, {', '.join('?' for _ in columns)}) "
+                f"ON CONFLICT(owner) DO UPDATE SET "
+                f"{', '.join(f'{c} = excluded.{c}' for c in columns)}",
+                (self.owner, *values),
+            )
+            conn.commit()
+            return prefs
+        finally:
+            conn.close()
+
+    def context(self) -> UserContext:
+        return UserContext(owner=self.owner, preferences=self.get_preferences())
 
     def list_keys(self) -> list[StoredKey]:
         if not self.db_path.is_file():

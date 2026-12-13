@@ -18,6 +18,7 @@ import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import available_timezones
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -47,10 +48,22 @@ from .web_ai import (
     load_catalog,
 )
 from .web_store import (
+    CLOCK_CHOICES,
+    MAX_COLORS,
+    MAX_FIT,
+    MAX_LOCATION,
+    MAX_NOTES,
+    MAX_STYLE,
+    PREFERENCE_FIELDS,
+    UNIT_CHOICES,
+    WARMTH_CHOICES,
     KeyChangedError,
     KeyNotFoundError,
     KeyValidationError,
+    Preferences,
+    PreferencesValidationError,
     StoredKey,
+    UserContext,
     UserStorage,
     WebStorage,
 )
@@ -183,7 +196,8 @@ CSS = """
 body { margin: 0; font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--fg); background: var(--bg); }
 a { color: var(--accent); }
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible {
   outline: 3px solid var(--accent); outline-offset: 2px;
 }
 .skip { position: absolute; left: -999px; }
@@ -205,7 +219,7 @@ h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
 .email { overflow-wrap: anywhere; }
 .muted { color: var(--muted); font-size: .92rem; }
 label { display: block; font-weight: 600; margin: .75rem 0 .25rem; }
-input, select { width: 100%; font: inherit; padding: .55rem .7rem; min-height: 44px;
+input, select, textarea { width: 100%; font: inherit; padding: .55rem .7rem; min-height: 44px;
   border-radius: .5rem; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
 button, .btn { display: inline-flex; align-items: center; justify-content: center; font: inherit;
   padding: .55rem .95rem; min-height: 44px; border-radius: .5rem; text-decoration: none;
@@ -224,6 +238,14 @@ button.danger { background: transparent; color: var(--err); border-color: var(--
 .badge-accepted { color: var(--ok); border-color: var(--ok); }
 .badge-refused { color: var(--err); border-color: var(--err); }
 .badge-unchecked { color: var(--warn); border-color: var(--warn); }
+textarea { min-height: 6rem; resize: vertical; }
+fieldset { border: 0; padding: 0; margin: 0 0 1rem; }
+legend { font-size: 1.15rem; font-weight: 700; padding: 0; }
+.field-error { color: var(--err); font-weight: 600; margin: .25rem 0 0; }
+.facts { margin: .25rem 0 0; }
+.facts div { display: flex; flex-wrap: wrap; gap: 0 .5rem; }
+.facts dt { font-weight: 600; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
 .provider-list { padding-left: 1.2rem; margin: .5rem 0 0; }
 .provider-list li { margin: .4rem 0; }
 code { font-size: .92em; overflow-wrap: anywhere; }
@@ -307,7 +329,11 @@ class Pages:
                 '<p class="card note" role="status">Development mode: Cloudflare Access is off '
                 "and you are signed in from <code>DEV_AUTH_EMAIL</code>.</p>"
             )
-        nav_links = '<a href="/keys">AI keys</a>' if identity.is_user else ""
+        nav_links = (
+            '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
+            if identity.is_user
+            else ""
+        )
         doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -337,6 +363,17 @@ class Pages:
 
     def _user_storage(self, identity: Identity) -> UserStorage:
         return self.storage.for_user(identity)
+
+    async def user_context(self, request: Request) -> UserContext:
+        """The verified user's settings (location, country, units, clock, timezone, style),
+        loaded once per request and kept on `request.state.user_context`."""
+        cached = getattr(request.state, "user_context", None)
+        if isinstance(cached, UserContext):
+            return cached
+        store = self._user_storage(identity_of(request))
+        context = await run_in_threadpool(store.context)
+        request.state.user_context = context
+        return context
 
     def _model_datalist(self, keys: list[StoredKey]) -> str:
         options: dict[str, None] = {}
@@ -491,11 +528,17 @@ class Pages:
         if not identity.is_user:
             return forbidden()
         token = self.tokens.issue(identity)
+        context = await self.user_context(request)
         body = f"""<h1>Welcome to Outfit Agent</h1>
 <section class="card" aria-labelledby="account">
 <h2 id="account">Your account</h2>
 <p>You're signed in through Cloudflare Access as
 <strong class="email">{_e(identity.email)}</strong>.</p>
+</section>
+<section class="card" aria-labelledby="prefs">
+<h2 id="prefs">Your settings</h2>
+{self._context_summary(context)}
+<p><a class="btn" href="/settings">Edit settings and preferences</a></p>
 </section>
 <section class="card" aria-labelledby="keys">
 <h2 id="keys">Personal AI keys</h2>
@@ -518,6 +561,192 @@ browser.</p>
 </section>
 """
         return self.render(request, "Home", body, token)
+
+    @staticmethod
+    def _context_summary(context: UserContext) -> str:
+        prefs = context.preferences
+        place = (
+            f"{_e(prefs.location)} ({_e(prefs.country)})"
+            if prefs.location
+            else "Not set yet: weather needs a ZIP or city."
+        )
+        units = dict(UNIT_CHOICES).get(prefs.units, prefs.units)
+        return f"""<dl class="facts">
+<div><dt>Location</dt><dd>{place}</dd></div>
+<div><dt>Units</dt><dd>{_e(units)}</dd></div>
+<div><dt>Local time</dt><dd>{_e(context.format_time(context.now()))}
+({_e(prefs.timezone)})</dd></div>
+<div><dt>Morning pick</dt><dd>{_e(context.format_time(context.morning))}</dd></div>
+<div><dt>Style</dt><dd>{_e(prefs.style) or "No style set"}</dd></div>
+</dl>"""
+
+    @staticmethod
+    def _options(choices: tuple[tuple[str, str], ...], selected: str) -> str:
+        return "".join(
+            f'<option value="{_e(value)}"{" selected" if value == selected else ""}>'
+            f"{_e(label)}</option>"
+            for value, label in choices
+        )
+
+    def _render_settings_page(
+        self,
+        request: Request,
+        context: UserContext,
+        values: Mapping[str, str],
+        *,
+        notice_html: str = "",
+        errors: Mapping[str, str] | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        identity = identity_of(request)
+        token = self.tokens.issue(identity)
+        errors = errors or {}
+
+        def v(name: str) -> str:
+            return _e(values.get(name, ""))
+
+        def err(name: str) -> str:
+            if name not in errors:
+                return ""
+            return f'<p class="field-error" id="{name}-error">{_e(errors[name])}</p>'
+
+        def described(name: str, hint: str = "") -> str:
+            ids = " ".join(x for x in (hint, f"{name}-error" if name in errors else "") if x)
+            invalid = ' aria-invalid="true"' if name in errors else ""
+            return (f' aria-describedby="{ids}"' if ids else "") + invalid
+
+        error_html = ""
+        if errors:
+            items = "".join(
+                f'<li><a href="#{_e(FORM_FIELD.get(name, name))}">{_e(message)}</a></li>'
+                for name, message in errors.items()
+            )
+            error_html = (
+                '<section class="card err" role="alert" aria-labelledby="settings-errors">'
+                '<h2 id="settings-errors">Settings were not saved</h2>'
+                f"<ul>{items}</ul></section>"
+            )
+        zones = "".join(f'<option value="{_e(z)}">' for z in _timezone_names())
+        saved = context.preferences.updated
+        saved_html = (
+            f'<p class="muted">Last saved {_e(saved.replace("T", " "))}.</p>' if saved else ""
+        )
+        body = f"""<h1>Settings and preferences</h1>
+{notice_html}{error_html}
+<section class="card" aria-labelledby="current">
+<h2 id="current">Right now</h2>
+{self._context_summary(context)}
+{saved_html}
+</section>
+<form method="post" action="/settings" class="card" novalidate>
+<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
+<fieldset>
+<legend>Location</legend>
+<label for="location">ZIP, postal code or city</label>
+<input id="location" name="location" type="text" value="{v("location")}"
+ maxlength="{MAX_LOCATION}" autocomplete="postal-code" placeholder="A ZIP code or a city name"
+{described("location", "location-hint")}>
+<p class="muted" id="location-hint">Used to look up your weather.</p>
+{err("location")}
+<label for="country">Country (two-letter code)</label>
+<input id="country" name="country" type="text" value="{v("country")}" maxlength="2"
+ autocomplete="country" placeholder="US"{described("country")}>
+{err("country")}
+</fieldset>
+<fieldset>
+<legend>Units and time</legend>
+<label for="units">Units</label>
+<select id="units" name="units"{described("units")}>
+{self._options(UNIT_CHOICES, values.get("units", ""))}
+</select>
+{err("units")}
+<label for="clock">Clock format</label>
+<select id="clock" name="clock"{described("clock")}>
+{self._options(CLOCK_CHOICES, values.get("clock", ""))}
+</select>
+{err("clock")}
+<label for="timezone">Timezone</label>
+<input id="timezone" name="timezone" type="text" list="timezone-choices"
+ value="{v("timezone")}" maxlength="64" placeholder="e.g. America/New_York"
+ autocomplete="off"{described("timezone", "timezone-hint")}>
+<datalist id="timezone-choices">{zones}</datalist>
+<p class="muted" id="timezone-hint">An IANA name such as America/New_York or Europe/London.</p>
+{err("timezone")}
+<label for="morning_time">Local morning time</label>
+<input id="morning_time" name="morning_time" type="time" value="{v("morning_time")}"
+{described("morning_time", "morning-hint")}>
+<p class="muted" id="morning-hint">When your daily outfit should be ready.</p>
+{err("morning_time")}
+</fieldset>
+<fieldset>
+<legend>Style</legend>
+<label for="style">Style</label>
+<input id="style" name="style" type="text" value="{v("style")}" maxlength="{MAX_STYLE}"
+ placeholder="e.g. minimalist"{described("style")}>
+{err("style")}
+<label for="fit">Fit</label>
+<input id="fit" name="fit" type="text" value="{v("fit")}" maxlength="{MAX_FIT}"
+ placeholder="e.g. slim through the shoulders"{described("fit")}>
+{err("fit")}
+<label for="warmth">Warmth preference</label>
+<select id="warmth" name="warmth"{described("warmth")}>
+{self._options(WARMTH_CHOICES, values.get("warmth", ""))}
+</select>
+{err("warmth")}
+<label for="colors">Colors you like</label>
+<input id="colors" name="colors" type="text" value="{v("colors")}" maxlength="{MAX_COLORS}"
+ placeholder="e.g. black, grey, rust"{described("colors")}>
+{err("colors")}
+<label for="style_notes">Style notes</label>
+<textarea id="style_notes" name="style_notes" maxlength="{MAX_NOTES}"
+ placeholder="Anything the stylist should know, e.g. no wool next to skin"
+{described("notes")}>{v("notes")}</textarea>
+{err("notes")}
+</fieldset>
+<div class="actions">
+<button type="submit">Save settings</button>
+<a class="btn secondary" href="/">Back to home</a>
+</div>
+</form>
+"""
+        return self.render(request, "Settings", body, token=token, status_code=status_code)
+
+    async def settings_page(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        context = await self.user_context(request)
+        notice = request.query_params.get("notice", "").strip()
+        notice_html = (
+            '<p class="card ok" role="status">Settings saved.</p>' if notice == "saved" else ""
+        )
+        values = _preference_values(context.preferences)
+        return self._render_settings_page(request, context, values, notice_html=notice_html)
+
+    async def settings_save(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        form = await request.form()
+        try:
+            raw: dict[str, str] = {}
+            for name in PREFERENCE_FIELDS:
+                value = form.get(FORM_FIELD.get(name, name))
+                if isinstance(value, str):
+                    raw[name] = value
+        finally:
+            await form.close()
+
+        store = self._user_storage(identity)
+        try:
+            await run_in_threadpool(store.save_preferences, raw)
+        except PreferencesValidationError as e:
+            context = await self.user_context(request)
+            values = {**_preference_values(context.preferences), **raw}
+            return self._render_settings_page(
+                request, context, values, errors=e.errors, status_code=422
+            )
+        return RedirectResponse("/settings?notice=saved", status_code=303, headers=SECURITY_HEADERS)
 
     def _secret_required_response(self, request: Request) -> Response:
         if request.method == "DELETE":
@@ -854,6 +1083,25 @@ unset <code>DEV_AUTH_EMAIL</code> to sign out.</p>
         return self.render(request, "Sign out", body)
 
 
+FORM_FIELD = {"notes": "style_notes"}  # preference name -> form control name, where they differ
+
+
+def _preference_values(prefs: Preferences) -> dict[str, str]:
+    return {name: str(getattr(prefs, name)) for name in PREFERENCE_FIELDS}
+
+
+_TIMEZONES: tuple[str, ...] = ()
+
+
+def _timezone_names() -> tuple[str, ...]:
+    global _TIMEZONES
+    if not _TIMEZONES:
+        _TIMEZONES = tuple(
+            sorted(z for z in available_timezones() if "/" in z and not z.startswith("Etc/"))
+        ) + ("UTC",)
+    return _TIMEZONES
+
+
 def forbidden() -> Response:
     return Response(
         FORBIDDEN_HTML, status_code=403, media_type="text/html", headers=SECURITY_HEADERS
@@ -891,6 +1139,8 @@ def create_app(
     routes = Starlette(
         routes=[
             Route("/", pages.home, methods=["GET"]),
+            Route("/settings", pages.settings_page, methods=["GET"]),
+            Route("/settings", pages.settings_save, methods=["POST"]),
             Route("/keys", pages.keys_index, methods=["GET"]),
             Route("/keys", pages.keys_add, methods=["POST"]),
             Route("/keys/{key_id}", pages.keys_detail, methods=["GET"]),
