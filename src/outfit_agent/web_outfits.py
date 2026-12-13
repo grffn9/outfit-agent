@@ -7,7 +7,12 @@ variety rules read the same history the CLI writes. `web_outfits` adds what the 
 - a random `ref` (16 hex characters) per outfit for its URL, so another user's outfit is simply
   not found (404), even though both databases number outfits 1, 2, 3, ...;
 - how the outfit was made (morning, on demand, re-pick, from items with you, logged by hand);
-- the note shown when the offline rules picked it, and the weather line it was picked for.
+- the note shown when the offline rules picked it, and the weather line it was picked for;
+- the day's calendar events it was picked for, as display lines.
+
+Picks read the day's events from the user's own calendars (`web_calendars`): private ICS links,
+uploaded files and read-only Google or Microsoft connections. Calendar text is untrusted: it is
+cleaned to short single lines, the prompt marks it as data, and the model gets no tools.
 
 `web_morning_runs` records each local day a morning pick ran for. The scheduler and page views
 both call `ensure_morning`; whichever claims the day first picks, so a day never gets two morning
@@ -53,11 +58,13 @@ from datetime import UTC, date, datetime, timedelta
 from . import http, weather
 from .access import Identity, normalize
 from .db import Closet, Outfit
+from .events import Event, active_hours
 from .http import FetchError
 from .items import STATUSES, Item
 from .recommend import Suggestion, SuggestionError, suggest
 from .secrets_box import SecretRedactingFilter
 from .web_ai import ProviderCatalog, UserCredential, user_chain
+from .web_calendars import Calendars, DayEvents, UserCalendars, fetch
 from .web_store import UserContext, UserStorage, WebStorage, user_dir_name
 
 log = logging.getLogger(__name__)
@@ -71,6 +78,7 @@ CREATE TABLE IF NOT EXISTS web_outfits (
     note TEXT NOT NULL DEFAULT '',
     weather TEXT NOT NULL DEFAULT '',
     occasion TEXT NOT NULL DEFAULT '',
+    events TEXT NOT NULL DEFAULT '[]',
     created TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS web_morning_runs (
@@ -86,7 +94,10 @@ CREATE TABLE IF NOT EXISTS web_morning_runs (
 """
 # Columns added after the tables were first created; older morning claims count as done.
 ADDED_COLUMNS = {
-    "web_outfits": {"occasion": "TEXT NOT NULL DEFAULT ''"},
+    "web_outfits": {
+        "occasion": "TEXT NOT NULL DEFAULT ''",
+        "events": "TEXT NOT NULL DEFAULT '[]'",
+    },
     "web_morning_runs": {
         "token": "TEXT NOT NULL DEFAULT ''",
         "lease_until": "TEXT NOT NULL DEFAULT ''",
@@ -131,6 +142,8 @@ FAILED_NOTE = (
 )
 NO_PLACE_NOTE = "No location is saved in Settings, so this pick doesn't know the weather."
 NO_WEATHER_NOTE = "The weather forecast was unavailable, so this pick doesn't account for it."
+NO_CALENDAR_NOTE = "Your calendars couldn't be read, so this pick doesn't know your events."
+DAY_HOURS = (7, 22)  # the hours a day's weather covers, stretched to fit its events
 WORN_MESSAGE = (
     'This day\'s outfit is already logged as worn. Use "Log what I actually wore" to change it, '
     "or skip the day first."
@@ -173,6 +186,7 @@ class OutfitEntry:
     weather: str = ""
     created: str = ""
     occasion: str = ""
+    events: tuple[str, ...] = ()
 
     @property
     def day(self) -> date:
@@ -213,6 +227,31 @@ class Pick:
     place: str = ""
     notes: list[str] = field(default_factory=list)
     entry: OutfitEntry | None = None
+    events: list[str] = field(default_factory=list)  # the day's events, as display lines
+
+
+def event_line(event: Event, context: UserContext) -> str:
+    """'9:30 am-10:45 am Design review @ Studio 201' in the user's clock (all-day events say
+    so). Floating times (no timezone) are shown as written."""
+    if event.all_day:
+        when = "All day"
+    else:
+        start = event.start
+        assert isinstance(start, datetime)
+        when = context.format_time(start if start.tzinfo else start.time())
+        end = event.end
+        if isinstance(end, datetime):
+            when += f"-{context.format_time(end if end.tzinfo else end.time())}"
+    where = f" @ {event.location}" if event.location else ""
+    return f"{when} {event.title}{where}"
+
+
+def _event_lines(raw: object) -> tuple[str, ...]:
+    try:
+        lines = json.loads(str(raw or "[]"))
+    except ValueError:
+        return ()
+    return tuple(str(x) for x in lines) if isinstance(lines, list) else ()
 
 
 def _utc_now() -> str:
@@ -274,15 +313,22 @@ class UserOutfits:
         llm_post: Callable[..., bytes] | None = None,
         redactor: SecretRedactingFilter | None = None,
         stopping: threading.Event | None = None,
+        calendars: Calendars | None = None,
     ):
-        """`stopping` (background picks only): once set, no new provider or weather request
-        starts; the pick ends with ShuttingDownError instead."""
+        """`stopping` (background picks only): once set, no new provider, weather or calendar
+        request starts; the pick ends with ShuttingDownError instead. `calendars` reads the
+        user's calendar sources for each pick (none: picks see a free day)."""
         self.store = store
         self.catalog = catalog
         self.stopping = stopping
         self.weather_get = self._guarded(weather_get or http.get_json)
         self.llm_post = self._guarded(llm_post or http.request) if stopping else llm_post
         self.redactor = redactor
+        self.calendars: UserCalendars | None = (
+            calendars.for_user(store, transport=self._guarded(calendars.transport or fetch))
+            if calendars is not None
+            else None
+        )
 
     def _guarded(self, call: Callable) -> Callable:
         stopping = self.stopping
@@ -369,7 +415,8 @@ class UserOutfits:
     ) -> list[OutfitEntry]:
         query = (
             "SELECT o.*, w.ref AS web_ref, w.origin AS web_origin, w.note AS web_note, "
-            "w.weather AS web_weather, w.created AS web_created, w.occasion AS web_occasion "
+            "w.weather AS web_weather, w.created AS web_created, w.occasion AS web_occasion, "
+            "w.events AS web_events "
             "FROM outfits o "
             "LEFT JOIN web_outfits w ON w.outfit_id = o.id AND w.owner = ? "
             f"WHERE o.kind != 'trip' {where} ORDER BY o.day DESC, o.id DESC LIMIT ? OFFSET ?"
@@ -393,6 +440,7 @@ class UserOutfits:
                 weather=row["web_weather"] or "",
                 created=row["web_created"] or "",
                 occasion=row["web_occasion"] or "",
+                events=_event_lines(row["web_events"]),
             )
             for row in rows
         ]
@@ -455,6 +503,7 @@ class UserOutfits:
         note: str = "",
         weather_line: str = "",
         occasion: str = "",
+        events: Sequence[str] = (),
     ) -> OutfitEntry:
         """Make `outfit` the day's outfit (replacing any other, as the CLI does) with a new
         ref. Runs inside the caller's transaction."""
@@ -481,10 +530,22 @@ class UserOutfits:
         created = _utc_now()
         conn.execute(
             "INSERT INTO web_outfits (outfit_id, owner, ref, origin, note, weather, occasion, "
-            "created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (outfit.id, self.owner, ref, origin, note, weather_line, occasion, created),
+            "events, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                outfit.id,
+                self.owner,
+                ref,
+                origin,
+                note,
+                weather_line,
+                occasion,
+                json.dumps(list(events)),
+                created,
+            ),
         )
-        return OutfitEntry(outfit, ref, origin, note, weather_line, created, occasion)
+        return OutfitEntry(
+            outfit, ref, origin, note, weather_line, created, occasion, tuple(events)
+        )
 
     def _save(
         self,
@@ -495,6 +556,7 @@ class UserOutfits:
         note: str = "",
         weather_line: str = "",
         occasion: str = "",
+        events: Sequence[str] = (),
         only_if_empty: bool = False,
         keep_worn: bool = True,
         expect: Snapshot | None = None,
@@ -548,6 +610,7 @@ class UserOutfits:
                 note=note,
                 weather_line=weather_line,
                 occasion=occasion,
+                events=events,
             )
             conn.commit()
         except BaseException:
@@ -684,8 +747,20 @@ class UserOutfits:
             closet.cache_set(key, place.__dict__)
         return place
 
+    def _events(self, context: UserContext, day: date) -> DayEvents:
+        """The day's events from the user's calendars; a failure costs only the events."""
+        if self.calendars is None:
+            return DayEvents()
+        try:
+            return self.calendars.day_events(day, context.tz)
+        except ShuttingDownError:
+            raise
+        except Exception as e:  # one broken calendar must never stop a pick
+            log.warning("Calendars unavailable for a pick: %s", type(e).__name__)
+            return DayEvents(notes=[NO_CALENDAR_NOTE])
+
     def _weather(
-        self, context: UserContext, day: date
+        self, context: UserContext, day: date, hours: tuple[int, int] = DAY_HOURS
     ) -> tuple[weather.DayWeather | None, str, str]:
         """(the day's weather, the place name, a note when there's no weather)."""
         if not context.location:
@@ -693,7 +768,7 @@ class UserOutfits:
         try:
             place = self._place(context)
             raw = weather.fetch_day(place, day, self.weather_get)
-            return context.day_weather(raw, day), place.name, ""
+            return context.day_weather(raw, day, *hours), place.name, ""
         except (weather.WeatherError, FetchError, KeyError, IndexError, TypeError, ValueError) as e:
             log.info("Weather unavailable for a pick: %s", type(e).__name__)
             return None, "", NO_WEATHER_NOTE
@@ -709,11 +784,14 @@ class UserOutfits:
         restricted: bool = False,
         avoid: Sequence[str] = (),
     ) -> Pick:
-        wx, place, weather_note = self._weather(context, day)
+        calendar = self._events(context, day)
+        hours = active_hours(calendar.events, DAY_HOURS)
+        wx, place, weather_note = self._weather(context, day, hours)
         prefs = context.preferences
         ctx = context.outfit_context(
             day,
             weather=wx,
+            events=calendar.events,
             occasion=occasion,
             feels_shift=FEELS_SHIFT.get(prefs.warmth, 0.0),
             colors=tuple(c for c in prefs.colors.split(",") if c.strip()),
@@ -741,7 +819,9 @@ class UserOutfits:
             )
         if weather_note:
             notes.append(weather_note)
-        return Pick(sug, day, wx.line() if wx else "", place, notes)
+        notes += calendar.notes
+        lines = [event_line(e, context) for e in calendar.events]
+        return Pick(sug, day, wx.line() if wx else "", place, notes, events=lines)
 
     def _outfit_from(self, pick: Pick, kind: str = "daily") -> Outfit:
         sug = pick.suggestion
@@ -803,6 +883,7 @@ class UserOutfits:
                 note=" ".join(pick.notes),
                 weather_line=pick.weather,
                 occasion=occasion,
+                events=pick.events,
                 only_if_empty=only_if_empty,
                 expect=snapshot,
                 statuses=("available",),
@@ -847,6 +928,7 @@ class UserOutfits:
                     note=" ".join(pick.notes),
                     weather_line=pick.weather,
                     occasion=occasion,
+                    events=pick.events,
                     expect=snapshot,
                     statuses=WEARABLE,
                 )
@@ -1037,6 +1119,7 @@ class Outfits:
         redactor: SecretRedactingFilter | None = None,
         allowed_emails: Collection[str] | None = None,
         workers: int = MORNING_WORKERS,
+        calendars: Calendars | None = None,
     ):
         """`allowed_emails` is who the scheduler may pick for: the Access allowlist, or just
         the development identity. None (tests, tools) means every user with saved settings."""
@@ -1045,6 +1128,7 @@ class Outfits:
         self.weather_get = weather_get
         self.llm_post = llm_post
         self.redactor = redactor
+        self.calendars = calendars
         self.allowed = (
             None if allowed_emails is None else frozenset(normalize(e) for e in allowed_emails)
         )
@@ -1067,6 +1151,7 @@ class Outfits:
             llm_post=self.llm_post,
             redactor=self.redactor,
             stopping=self._closing if background else None,
+            calendars=self.calendars,
         )
 
     def users(self) -> list[Identity]:

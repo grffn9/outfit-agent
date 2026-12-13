@@ -214,6 +214,12 @@ class OutfitPages:
             parts.append(f"<p><strong>Weather:</strong> {_e(entry.weather)}</p>")
         if entry.occasion:
             parts.append(f"<p><strong>Occasion:</strong> {_e(entry.occasion)}</p>")
+        if entry.events:  # calendar text is someone else's: shown escaped, never as markup
+            lines = "".join(f"<li>{_e(line)}</li>" for line in entry.events)
+            parts.append(
+                f'<h3>On your calendar</h3><ul class="events" aria-label="Events this outfit was '
+                f'picked for">{lines}</ul>'
+            )
         if outfit.items:
             parts.append(_item_rows(outfit.items, items))
         else:

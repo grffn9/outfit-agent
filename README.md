@@ -317,8 +317,9 @@ own search page couldn't be checked, the search link is a web search of just tha
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
 city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
-personal AI provider keys, `/closet` for each user's own clothes, and daily outfits at
-`/today`, `/with` and `/history`; trips and shopping still live in the CLI.
+personal AI provider keys, `/closet` for each user's own clothes, `/calendars` for each user's
+own calendars, and daily outfits at `/today`, `/with` and `/history`; trips and shopping still
+live in the CLI.
 
 Daily outfits use the same picker as `outfit today`: your available items, the weather at your
 saved location in your units, your style, fit, warmth, color and notes preferences, and what you
@@ -361,6 +362,42 @@ In `/closet` you can:
   how to get a JPEG instead.
 - open an item to edit its details, add notes, and set its status to `available`, `laundry`,
   `away` or `retired`, and mark everything in the laundry clean in one go.
+
+In `/calendars` each user adds their own calendars, and every pick (on demand, re-pick, from
+items with you, and the morning pick) reads that day's events from all of them, recurring ones
+included. The outfit page lists the events it was picked for under **On your calendar**.
+
+- **Connect Google Calendar** and **Connect Microsoft Outlook** send you to the provider's own
+  sign-in page and ask only for read-only access: the `https://www.googleapis.com/auth/calendar.readonly`
+  scope from Google, and `Calendars.Read` (plus `offline_access`, for a refresh token) from
+  Microsoft. The flow uses PKCE and a one-time `state` that is stored for your account only and
+  expires after 10 minutes, so a callback that was forged, reused, started by someone else or
+  cancelled saves nothing. Access tokens are refreshed when they expire, and **Disconnect**
+  deletes the saved tokens (Google's are also revoked), so nothing more is imported.
+- **Add a private ICS link** takes the secret address your calendar publishes (`https://` or
+  `webcal://`). **Upload a calendar file** takes an exported `.ics` file of up to 1 MB. Both are
+  read with `icalendar` and `recurring-ical-events`; **Remove** stops imports.
+- Links, uploaded files and OAuth tokens are encrypted at rest with `APP_SECRET_KEY`, bound to
+  their owner. Pages show a link as its host followed by `••••••••` and tokens masked, and logs
+  name at most the host.
+- Event titles and places are written by whoever sent the invite, so they are cut to one short
+  line each, shown escaped, and given to the model as untrusted data with no tools; the answer is
+  still checked against your closet before it is saved.
+
+To turn on the Connect buttons, register an OAuth app with each provider and set its client ID
+and secret in `.env`:
+
+- **Google**: in Google Cloud console, enable the Google Calendar API, configure the consent
+  screen with the `calendar.readonly` scope, and create an OAuth client of type "Web
+  application" with the redirect URI `https://app.example.com/oauth/google/callback`. Set
+  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+- **Microsoft**: in Microsoft Entra admin center, register an app for "Accounts in any
+  organizational directory and personal Microsoft accounts", add the Web redirect URI
+  `https://app.example.com/oauth/microsoft/callback`, add the delegated Microsoft Graph
+  permission `Calendars.Read`, and create a client secret. Set `MICROSOFT_CLIENT_ID` and
+  `MICROSOFT_CLIENT_SECRET` (and `MICROSOFT_TENANT` to limit sign-ins to one tenant).
+- Set `APP_BASE_URL=https://app.example.com` so the redirect URIs use your public address. The
+  callbacks sit behind Cloudflare Access like every other route.
 
 Each user's closet and photos live in their own folder under `OUTFIT_WEB_DATA` (default
 `data/web`), separate from the CLI's `data/`. Item pages and photos use random URLs and are only
