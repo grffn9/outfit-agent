@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import available_timezones
 
 from starlette.applications import Starlette
@@ -50,6 +51,7 @@ from .web_ai import (
     key_format_warning,
     load_catalog,
 )
+from .web_calendars import OAuthClient, Transport, oauth_clients_from_env
 from .web_store import (
     CLOCK_CHOICES,
     MAX_COLORS,
@@ -101,6 +103,8 @@ class WebSettings:
     warnings: tuple[str, ...] = ()
     data_dir: Path = Path("data/web")
     ephemeral_secret: bool = False
+    calendar_clients: tuple[OAuthClient, ...] = ()  # read-only Google / Microsoft calendars
+    base_url: str = ""  # APP_BASE_URL: the public origin for OAuth redirect URIs
 
     @property
     def logout_url(self) -> str:
@@ -167,6 +171,19 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
     elif len(secret) < MIN_SECRET:
         raise WebConfigError(f"APP_SECRET_KEY must be at least {MIN_SECRET} characters long")
 
+    try:
+        calendar_clients = oauth_clients_from_env(env)
+    except ValueError as e:
+        raise WebConfigError(f"Calendar OAuth: {e}") from None
+
+    base_url = get("APP_BASE_URL").rstrip("/")
+    if base_url:
+        parts = urlsplit(base_url)
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.query:
+            raise WebConfigError(
+                "APP_BASE_URL should be the app's public origin, e.g. https://app.example.com"
+            )
+
     base_root = root or project_root()
     raw_data = get("OUTFIT_WEB_DATA")
     if raw_data:
@@ -183,6 +200,8 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
         warnings=tuple(warnings),
         data_dir=data_dir,
         ephemeral_secret=ephemeral_secret,
+        calendar_clients=calendar_clients,
+        base_url=base_url,
     )
 
 
@@ -321,6 +340,8 @@ class Pages:
             "outfit_agent.web_closet_pages",
             "outfit_agent.web_outfits",
             "outfit_agent.web_outfit_pages",
+            "outfit_agent.web_calendars",
+            "outfit_agent.web_calendar_pages",
             "outfit_agent.access",
             "outfit_agent.csrf",
         ):
@@ -330,6 +351,9 @@ class Pages:
         form_targets = "'self'"
         if settings.access is not None:
             form_targets += f" {settings.access.issuer}"
+        for client in settings.calendar_clients:  # "Connect" posts, then redirects to consent
+            parts = urlsplit(client.spec.auth_url)
+            form_targets += f" {parts.scheme}://{parts.netloc}"
         self.csp = (
             "default-src 'self'; img-src 'self' data:; style-src 'self'; "
             f"frame-ancestors 'none'; base-uri 'none'; form-action {form_targets}"
@@ -358,6 +382,7 @@ class Pages:
             '<a href="/today">Today</a>\n<a href="/history">History</a>\n'
             '<a href="/with">Items with me</a>\n'
             '<a href="/closet">Closet</a>\n<a href="/closet/add">Add item</a>\n'
+            '<a href="/calendars">Calendars</a>\n'
             '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
             if identity.is_user
             else ""
@@ -578,6 +603,12 @@ or away.</p>
 <p class="actions"><a class="btn" href="/closet">Open your closet</a>
 <a class="btn secondary" href="/closet/add">Add an item</a></p>
 </section>
+<section class="card" aria-labelledby="calendars">
+<h2 id="calendars">Your calendars</h2>
+<p>Connect a calendar account read-only, add a private ICS link or upload an <code>.ics</code>
+file, so each pick knows your events.</p>
+<p><a class="btn" href="/calendars">Manage calendars</a></p>
+</section>
 <section class="card" aria-labelledby="prefs">
 <h2 id="prefs">Your settings</h2>
 {self._context_summary(context)}
@@ -753,6 +784,10 @@ browser.</p>
 <a class="btn secondary" href="/">Back to home</a>
 </div>
 </form>
+<section class="card" aria-labelledby="calendar-settings">
+<h2 id="calendar-settings">Calendars</h2>
+<p>Your events help pick the right outfit. <a href="/calendars">Manage your calendars</a>.</p>
+</section>
 """
         return self.render(request, "Settings", body, token=token, status_code=status_code)
 
@@ -1184,15 +1219,19 @@ def create_app(
     catalog: ProviderCatalog | None = None,
     llm_post: Callable[..., bytes] | None = None,
     weather_get: Callable[..., object] | None = None,
+    calendar_fetch: Transport | None = None,
     morning_every: float | None = None,
     shutdown_grace: float | None = None,
 ) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys,
     a fake `http_get` for key checks, a fake `llm_post` for model calls and a fake
-    `weather_get` for Open-Meteo. With `morning_every` (seconds), a background thread makes
+    `weather_get` for Open-Meteo and a fake `calendar_fetch` for calendar feeds, OAuth token
+    endpoints and calendar APIs. With `morning_every` (seconds), a background thread makes
     each user's morning pick while the server runs (`run` turns it on); on shutdown the app
     waits up to `shutdown_grace` seconds (default `web_outfits.SHUTDOWN_GRACE`) for them."""
     # These import this module, so not at the top.
+    from .web_calendar_pages import CalendarPages
+    from .web_calendars import Calendars
     from .web_closet_pages import ClosetPages
     from .web_outfit_pages import OutfitPages
     from .web_outfits import SHUTDOWN_GRACE, Outfits
@@ -1214,12 +1253,16 @@ def create_app(
         http_get=http_get,
     )
     closet = ClosetPages(pages, llm_post=llm_post)
+    calendars = Calendars(
+        settings.calendar_clients, transport=calendar_fetch, redactor=pages.redactor
+    )
     outfits = Outfits(
         storage,
         resolved_catalog,
         weather_get=weather_get,
         llm_post=llm_post,
         redactor=pages.redactor,
+        calendars=calendars,
         # The scheduler picks only for accounts that could still sign in right now.
         allowed_emails=(
             {settings.dev_email}
@@ -1230,6 +1273,7 @@ def create_app(
         ),
     )
     outfit_pages = OutfitPages(pages, outfits)
+    calendar_pages = CalendarPages(pages, calendars)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -1267,6 +1311,7 @@ def create_app(
             Route(LOGOUT_PATH, pages.access_logout, methods=["GET"]),
             *closet.routes(),
             *outfit_pages.routes(),
+            *calendar_pages.routes(),
         ],
     )
     guarded = CSRFGuard(routes, tokens)
