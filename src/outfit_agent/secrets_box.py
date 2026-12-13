@@ -11,7 +11,10 @@ from __future__ import annotations
 import base64
 import logging
 import os
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -22,6 +25,7 @@ TOKEN_PREFIX = "v1:"
 NONCE_BYTES = 12
 MASK_MIN_REVEAL = 14
 MASK_SOLID = "••••••••"
+_PROVIDER_TOKEN = re.compile(r"(?:sk-|gho_|ghu_|github_pat_|AIza)[A-Za-z0-9_-]+")
 
 
 class SecretError(RuntimeError):
@@ -100,32 +104,34 @@ def redact_text(text: str, secrets_to_hide: Iterable[str]) -> str:
 
 
 class SecretRedactingFilter(logging.Filter):
-    """Logging filter that scrubs registered secrets from log messages and args."""
+    """Redact provider tokens and any credential in use by the current request."""
 
-    def __init__(self) -> None:
+    def __init__(self, app_secret: str = "") -> None:
         super().__init__()
-        self._secrets: set[str] = set()
+        defaults = (app_secret,) if app_secret else ()
+        self._active: ContextVar[tuple[str, ...]] = ContextVar(
+            "active_log_secrets", default=defaults
+        )
 
-    def add(self, secret: str) -> None:
-        if secret and len(secret) >= 4:
-            self._secrets.add(secret)
-
-    def remove(self, secret: str) -> None:
-        self._secrets.discard(secret)
+    @contextmanager
+    def protect(self, *secrets: str) -> Iterator[None]:
+        token = self._active.set(self._active.get() + tuple(s for s in secrets if s))
+        try:
+            yield
+        finally:
+            self._active.reset(token)
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not self._secrets:
-            return True
-        if isinstance(record.msg, str):
-            record.msg = redact_text(record.msg, self._secrets)
-        if record.args:
-            if isinstance(record.args, tuple):
-                record.args = tuple(
-                    redact_text(a, self._secrets) if isinstance(a, str) else a for a in record.args
-                )
-            elif isinstance(record.args, dict):
-                record.args = {
-                    k: redact_text(v, self._secrets) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
+        def scrub(text: str) -> str:
+            return _PROVIDER_TOKEN.sub("[REDACTED]", redact_text(text, self._active.get()))
+
+        record.msg = scrub(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_info = None
+        if record.exc_text:
+            record.exc_text = scrub(record.exc_text)
+        if record.stack_info:
+            record.stack_info = scrub(record.stack_info)
         return True

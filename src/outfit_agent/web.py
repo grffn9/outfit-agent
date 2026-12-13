@@ -14,6 +14,7 @@ from __future__ import annotations
 import html
 import logging
 import secrets
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -238,18 +239,6 @@ def identity_of(request: Request) -> Identity:
     return identity
 
 
-def _install_redacting_filter(secret_key: str) -> SecretRedactingFilter:
-    root_logger = logging.getLogger("outfit_agent")
-    for flt in root_logger.filters:
-        if isinstance(flt, SecretRedactingFilter):
-            flt.add(secret_key)
-            return flt
-    redactor = SecretRedactingFilter()
-    redactor.add(secret_key)
-    root_logger.addFilter(redactor)
-    return redactor
-
-
 class Pages:
     def __init__(
         self,
@@ -258,14 +247,25 @@ class Pages:
         storage: WebStorage,
         catalog: ProviderCatalog,
         http_get: HttpGetFn | None = None,
-        redactor: SecretRedactingFilter | None = None,
     ):
         self.settings = settings
         self.tokens = tokens
         self.storage = storage
         self.catalog = catalog
         self.http_get = http_get
-        self.redactor = redactor
+        self.redactor = SecretRedactingFilter(settings.secret_key)
+        # Ancestor logger filters do not run on propagated records. Install at the emitters.
+        for name in (
+            "outfit_agent",
+            __name__,
+            "outfit_agent.web_ai",
+            "outfit_agent.web_store",
+            "outfit_agent.access",
+            "outfit_agent.csrf",
+        ):
+            logger = logging.getLogger(name)
+            logger.addFilter(self.redactor)
+            weakref.finalize(self, logger.removeFilter, self.redactor)
         form_targets = "'self'"
         if settings.access is not None:
             form_targets += f" {settings.access.issuer}"
@@ -560,12 +560,11 @@ browser.</p>
         finally:
             await form.close()
 
-        if self.redactor is not None and api_key.strip():
-            self.redactor.add(api_key.strip())
-
         store = self._user_storage(identity)
         try:
-            saved = await run_in_threadpool(store.add_key, provider, api_key, model)
+            with self.redactor.protect(api_key.strip()):
+                saved = await run_in_threadpool(store.add_key, provider, api_key, model)
+                warn = key_format_warning(saved.provider, api_key, self.catalog)
         except KeyValidationError as e:
             keys = await run_in_threadpool(store.list_keys)
             err = f'<p class="card err" role="alert">{_e(str(e))}</p>'
@@ -578,7 +577,6 @@ browser.</p>
                 entered_model=model,
             )
 
-        warn = key_format_warning(saved.provider, api_key, self.catalog)
         target = "/keys?notice=added_warn" if warn else "/keys?notice=added"
         return RedirectResponse(target, status_code=303, headers=SECURITY_HEADERS)
 
@@ -686,18 +684,16 @@ browser.</p>
             pos = int(raw_pos)
 
         new_secret = str(api_key) if isinstance(api_key, str) else None
-        if self.redactor is not None and new_secret and new_secret.strip():
-            self.redactor.add(new_secret.strip())
-
         try:
-            await run_in_threadpool(
-                store.update_key,
-                key_id,
-                provider=str(provider) if isinstance(provider, str) else None,
-                model=str(model) if isinstance(model, str) else None,
-                api_key=new_secret,
-                position=pos,
-            )
+            with self.redactor.protect((new_secret or "").strip()):
+                await run_in_threadpool(
+                    store.update_key,
+                    key_id,
+                    provider=str(provider) if isinstance(provider, str) else None,
+                    model=str(model) if isinstance(model, str) else None,
+                    api_key=new_secret,
+                    position=pos,
+                )
         except KeyNotFoundError:
             return not_found()
         except KeyValidationError as e:
@@ -718,16 +714,14 @@ browser.</p>
         except KeyNotFoundError:
             return not_found()
 
-        if self.redactor is not None and plaintext:
-            self.redactor.add(plaintext)
-
-        result = await run_in_threadpool(
-            check_provider_key,
-            item.provider,
-            plaintext,
-            catalog=self.catalog,
-            http_get=self.http_get,
-        )
+        with self.redactor.protect(plaintext):
+            result = await run_in_threadpool(
+                check_provider_key,
+                item.provider,
+                plaintext,
+                catalog=self.catalog,
+                http_get=self.http_get,
+            )
         await run_in_threadpool(store.record_test_result, key_id, result)
         return RedirectResponse(
             f"/keys?notice=tested&key={key_id}",
@@ -823,7 +817,6 @@ def create_app(
     catalog: ProviderCatalog | None = None,
 ) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys."""
-    redactor = _install_redacting_filter(settings.secret_key)
     resolved_catalog = catalog or load_catalog()
     storage = WebStorage(
         settings.data_dir,
@@ -837,7 +830,6 @@ def create_app(
         storage,
         resolved_catalog,
         http_get=http_get,
-        redactor=redactor,
     )
     routes = Starlette(
         routes=[

@@ -34,7 +34,7 @@ from outfit_agent.web_ai import (
     load_catalog,
     parse_provider_models,
 )
-from outfit_agent.web_store import KeyNotFoundError, KeyValidationError, WebStorage
+from outfit_agent.web_store import KeyNotFoundError, KeyValidationError, UserStorage, WebStorage
 from tests.test_web import FakeCerts, Key, as_user, claims, csrf_token, good_env
 
 ALICE = "alice@example.com"
@@ -143,10 +143,17 @@ def test_mask_secret_and_redaction():
     assert redact_text(f"failed with {long_key}", [long_key]) == "failed with [REDACTED]"
 
     flt = SecretRedactingFilter()
-    flt.add(long_key)
     rec = logging.LogRecord("test", logging.INFO, __file__, 1, "token=%s", (long_key,), None)
     assert flt.filter(rec)
     assert long_key not in rec.getMessage()
+    # Opaque values are protected only in the operation handling them, even on rejection.
+    opaque = "unprefixed-value"
+    with pytest.raises(ValueError), flt.protect(opaque):
+        rec = logging.makeLogRecord({"msg": "headers %s", "args": ({"key": opaque},)})
+        assert flt.filter(rec) and opaque not in rec.getMessage()
+        raise ValueError()
+    rec = logging.makeLogRecord({"msg": opaque})
+    assert flt.filter(rec) and rec.getMessage() == opaque
 
 
 # ---- per-user storage and CLI isolation ----------------------------------------------------
@@ -375,6 +382,41 @@ def test_parse_provider_models_filters_non_chat():
 
 
 # ---- full web lifecycle, CSRF, masking, logs, and cross-user isolation ---------------------
+
+
+def test_app_redacts_child_logger_messages_in_request_workers(tmp_path, monkeypatch, caplog):
+    key = "opaque-personal-credential"
+    rsa = Key("k1")
+
+    def provider(url, headers, timeout):
+        try:
+            raise ValueError(headers["Authorization"])
+        except ValueError:
+            logging.getLogger("outfit_agent.web_ai").exception("checking headers %s", headers)
+        return 200, b"{}"
+
+    add_key = UserStorage.add_key
+
+    def logging_add(store, provider, api_key, model):
+        logging.getLogger("outfit_agent.web").warning("saving %s with %s", api_key, SECRET)
+        return add_key(store, provider, api_key, model)
+
+    monkeypatch.setattr(UserStorage, "add_key", logging_add)
+    client, _, _ = _make_client(tmp_path, rsa, provider)
+    headers = {**as_user(rsa, ALICE), "Origin": ORIGIN}
+    form = {"csrf_token": csrf_token(client, headers), "provider": "openai", "api_key": key}
+    assert (
+        client.post("/keys", headers=headers, data={**form, "model": "x" * 201}).status_code == 422
+    )
+    saved = client.post("/keys", headers=headers, data=form)
+    (key_id,) = _extract_key_ids(saved.text)
+    checked = client.post(
+        f"/keys/{key_id}/test", headers=headers, data={"csrf_token": form["csrf_token"]}
+    )
+    assert checked.status_code == 200
+    assert "saving [REDACTED] with [REDACTED]" in caplog.text
+    assert "checking headers" in caplog.text and "ValueError: Bearer [REDACTED]" in caplog.text
+    assert key not in caplog.text and SECRET not in caplog.text
 
 
 def test_keys_routes_require_verified_user_and_csrf(tmp_path: Path):
