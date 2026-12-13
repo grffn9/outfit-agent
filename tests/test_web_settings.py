@@ -238,7 +238,7 @@ def test_settings_are_isolated_per_user(tmp_path, rsa_key):
     assert _selected(bob_page, "units") == "us"
     assert "02108" not in client.get("/", headers=bob).text
 
-    # Bob can't aim a write at Alice's record, whatever he puts in the form.
+    # A write that explicitly names another user is rejected with 403 and changes neither record.
     hostile = {
         "location": "90210",
         "style_notes": "Bob minimalist surfer",
@@ -246,17 +246,26 @@ def test_settings_are_isolated_per_user(tmp_path, rsa_key):
         "email": ALICE,
         "user": ALICE,
     }
-    assert _save(client, bob, hostile).status_code == 303
+    assert _save(client, bob, hostile).status_code == 403
+    token = _token(client, bob)
+    query_attack = client.post(
+        f"/settings?user={ALICE}",
+        data={"location": "90210", "csrf_token": token},
+        headers={**bob, "Origin": ORIGIN},
+    )
+    assert query_attack.status_code == 403
     alice_page = client.get("/settings", headers=alice).text
     _assert_alice_values(alice_page)
     assert "Bob minimalist surfer" not in alice_page
     bob_page = client.get("/settings", headers=bob).text
-    assert _field_value(bob_page, "location") == "90210"
+    assert _field_value(bob_page, "location") == ""
+    assert "Bob minimalist surfer" not in bob_page
     assert "Prefers breathable" not in bob_page
 
     # No per-user URL exists to reach someone else's settings.
     for path in (f"/settings/{ALICE}", "/settings/user:alice@example.com", "/settings/1"):
         assert client.get(path, headers=bob).status_code in (403, 404)
+    assert client.get(f"/settings?owner=user:{ALICE}", headers=bob).status_code == 403
 
     # Service tokens are not users: no settings page, no writes.
     svc = {"Cf-Access-Jwt-Assertion": rsa_key.sign(claims(None, common_name="ci-probe"))}

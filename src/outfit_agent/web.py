@@ -715,7 +715,7 @@ browser.</p>
 
     async def settings_page(self, request: Request) -> Response:
         identity = identity_of(request)
-        if not identity.is_user:
+        if not identity.is_user or _targets_other_user(identity, request.query_params):
             return forbidden()
         context = await self.user_context(request)
         notice = request.query_params.get("notice", "").strip()
@@ -731,6 +731,8 @@ browser.</p>
             return forbidden()
         form = await request.form()
         try:
+            if _targets_other_user(identity, form, request.query_params):
+                return forbidden()
             raw: dict[str, str] = {}
             for name in PREFERENCE_FIELDS:
                 value = form.get(FORM_FIELD.get(name, name))
@@ -1086,6 +1088,21 @@ unset <code>DEV_AUTH_EMAIL</code> to sign out.</p>
 
 
 FORM_FIELD = {"notes": "style_notes"}  # preference name -> form control name, where they differ
+_TARGET_USER_FIELDS = ("owner", "email", "user", "user_id", "owner_id")
+
+
+def _targets_other_user(identity: Identity, *sources: Mapping[str, object]) -> bool:
+    """True when request input explicitly names a user other than ``identity``."""
+    allowed = {identity.email, identity.key}
+    for source in sources:
+        getlist = getattr(source, "getlist", None)
+        for param in _TARGET_USER_FIELDS:
+            values = getlist(param) if callable(getlist) else [source.get(param)]
+            for value in values:
+                if isinstance(value, str) and value.strip():
+                    if value.strip().casefold() not in allowed:
+                        return True
+    return False
 
 
 def _preference_values(prefs: Preferences) -> dict[str, str]:
