@@ -379,12 +379,20 @@ def suggest(
         raise SuggestionError("no items to choose from; add some with `outfit add`")
     allowed = {it.id: it for it in items}
     warnings: list[str] = []
+    replaced = set(avoid or ())
+    fallback: Suggestion | None = None
     if chain is not None:
         prompt = outfit_prompt(ctx, items, history, restricted, avoid)
         for attempt in range(2):
             try:
                 answer = chain.ask_json(prompt)
                 suggestion = check_answer(answer, allowed, complete=True)
+                if replaced and set(suggestion.items) == replaced:
+                    # A re-pick that hands back the same outfit only counts when nothing else
+                    # fits; if the rules can offer a different one, ask again, then use it.
+                    fallback = fallback or rules_outfit(ctx, items, history, avoid=replaced)
+                    if set(fallback.items) != replaced:
+                        raise SuggestionError("it repeated the outfit the user asked to change")
                 suggestion.source = chain.last_backend
                 suggestion.warnings = warnings  # e.g. a first answer that was sent back
                 return suggestion
@@ -395,7 +403,7 @@ def suggest(
             except LLMError as e:
                 warnings.append(str(e))
                 break
-    suggestion = rules_outfit(ctx, items, history, avoid=set(avoid or ()))
+    suggestion = fallback or rules_outfit(ctx, items, history, avoid=replaced)
     suggestion.warnings = warnings + suggestion.warnings
     return suggestion
 
@@ -588,7 +596,8 @@ def _tips(n: Needs, chosen: list[Item], ctx: Context) -> list[str]:
     if w and w.uv_max is not None and w.uv_max >= 6:
         tips.append(f"UV {w.uv_max:.0f}: sunscreen and sunglasses.")
     if n.feels_low < 35 and not outer:
-        feels = temp_text(n.feels_low, w.units if w else "us")
+        # Judged with the user's warmth shift, but the tip quotes the forecast itself.
+        feels = temp_text(w.feels_low if w else n.feels_low, w.units if w else "us")
         tips.append(f"Feels like {feels} and no outerwear was available: bundle up.")
     return tips
 
