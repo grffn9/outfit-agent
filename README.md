@@ -311,6 +311,26 @@ area each have their own store list and currency (`$`, `£`, `€`). Typical pri
 roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
 own search page couldn't be checked, the search link is a web search of just that store's site.
 
+### In a browser (early)
+
+`outfit web` starts the browser version, meant to run behind
+[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
+has a signed-in home page that shows your verified email and a sign-out link; the closet, daily
+picks, trips and shopping still live in the CLI.
+
+```bash
+uv run outfit web                      # APP_HOST/APP_PORT, default 127.0.0.1:8000
+uv run outfit web --host 0.0.0.0 --port 8080
+```
+
+It refuses to start unless `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `ALLOWED_EMAILS` and
+`APP_SECRET_KEY` are set (see `.env.example`). Every request, including the stylesheet and
+`/health`, must carry a valid `Cf-Access-Jwt-Assertion` from your Access team for an allowed email
+(or, for a service token, an allowed `common_name` in `ALLOWED_SERVICE_TOKENS`); anything else gets
+a plain 403. Forms carry a CSRF token and must be posted from the same site. To try it locally
+without Access, set `APP_ENV=development` and `DEV_AUTH_EMAIL=you@example.com`: every request is
+then signed in as that address, with a warning at startup. Never do that on a reachable server.
+
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
@@ -347,6 +367,9 @@ in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs 
 `outfit serve`), `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` (HTTPS for `outfit serve`) and
 `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
 `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
+`outfit web` reads `APP_ENV`, `APP_HOST`, `APP_PORT`, `APP_SECRET_KEY`, `CF_ACCESS_TEAM_DOMAIN`,
+`CF_ACCESS_AUD`, `ALLOWED_EMAILS`, `ALLOWED_SERVICE_TOKENS` and `DEV_AUTH_EMAIL` (see
+[In a browser](#in-a-browser-early)).
 
 ### Outside the US
 
