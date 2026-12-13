@@ -11,11 +11,14 @@ forms, so they work without JavaScript.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import secrets
+import threading
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import available_timezones
@@ -75,6 +78,7 @@ DEVELOPMENT = "development"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 MIN_SECRET = 32
+MORNING_EVERY = 60.0  # seconds between passes of the morning-pick scheduler
 ACCESS_COOKIE = "CF_Authorization"
 REQUIRED_ACCESS = ("CF_ACCESS_TEAM_DOMAIN", "CF_ACCESS_AUD", "ALLOWED_EMAILS")
 NOT_FOUND_HTML = (
@@ -315,6 +319,8 @@ class Pages:
             "outfit_agent.web_store",
             "outfit_agent.web_closet",
             "outfit_agent.web_closet_pages",
+            "outfit_agent.web_outfits",
+            "outfit_agent.web_outfit_pages",
             "outfit_agent.access",
             "outfit_agent.csrf",
         ):
@@ -349,6 +355,8 @@ class Pages:
                 "and you are signed in from <code>DEV_AUTH_EMAIL</code>.</p>"
             )
         nav_links = (
+            '<a href="/today">Today</a>\n<a href="/history">History</a>\n'
+            '<a href="/with">Items with me</a>\n'
             '<a href="/closet">Closet</a>\n<a href="/closet/add">Add item</a>\n'
             '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
             if identity.is_user
@@ -555,6 +563,14 @@ class Pages:
 <p>You're signed in through Cloudflare Access as
 <strong class="email">{_e(identity.email)}</strong>.</p>
 </section>
+<section class="card" aria-labelledby="outfits">
+<h2 id="outfits">Your outfits</h2>
+<p>Get the day's outfit from your closet, the weather, your preferences and what you wore
+recently. Once your settings are saved, a pick is ready every morning at your local morning
+time.</p>
+<p class="actions"><a class="btn" href="/today">See today's outfit</a>
+<a class="btn secondary" href="/history">Outfit history</a></p>
+</section>
 <section class="card" aria-labelledby="closet">
 <h2 id="closet">Your closet</h2>
 <p>Add clothes by hand or from a photo, edit them, add notes, and track what's in the laundry
@@ -574,8 +590,8 @@ or away.</p>
 </section>
 <section class="card" aria-labelledby="next">
 <h2 id="next">What's here</h2>
-<p>Daily picks, trip packing and shopping will appear on these pages; until then they work
-from the <code>outfit</code> command line.</p>
+<p>Trip packing and shopping will appear on these pages; until then they work from the
+<code>outfit</code> command line.</p>
 </section>
 <section class="card" aria-labelledby="leave">
 <h2 id="leave">Sign out</h2>
@@ -1167,10 +1183,21 @@ def create_app(
     http_get: HttpGetFn | None = None,
     catalog: ProviderCatalog | None = None,
     llm_post: Callable[..., bytes] | None = None,
+    weather_get: Callable[..., object] | None = None,
+    morning_every: float | None = None,
+    shutdown_grace: float | None = None,
 ) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys,
-    a fake `http_get` for key checks and a fake `llm_post` for model calls."""
-    from .web_closet_pages import ClosetPages  # imports this module, so not at the top
+    a fake `http_get` for key checks, a fake `llm_post` for model calls and a fake
+    `weather_get` for Open-Meteo. With `morning_every` (seconds), a background thread makes
+    each user's morning pick while the server runs (`run` turns it on); on shutdown the app
+    waits up to `shutdown_grace` seconds (default `web_outfits.SHUTDOWN_GRACE`) for them."""
+    # These import this module, so not at the top.
+    from .web_closet_pages import ClosetPages
+    from .web_outfit_pages import OutfitPages
+    from .web_outfits import SHUTDOWN_GRACE, Outfits
+
+    shutdown_grace = SHUTDOWN_GRACE if shutdown_grace is None else shutdown_grace
 
     resolved_catalog = catalog or load_catalog()
     storage = WebStorage(
@@ -1187,7 +1214,41 @@ def create_app(
         http_get=http_get,
     )
     closet = ClosetPages(pages, llm_post=llm_post)
+    outfits = Outfits(
+        storage,
+        resolved_catalog,
+        weather_get=weather_get,
+        llm_post=llm_post,
+        redactor=pages.redactor,
+        # The scheduler picks only for accounts that could still sign in right now.
+        allowed_emails=(
+            {settings.dev_email}
+            if settings.dev_email
+            else settings.access.allowed_emails
+            if settings.access
+            else set()
+        ),
+    )
+    outfit_pages = OutfitPages(pages, outfits)
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        stop = threading.Event()
+        outfits.start()
+        if morning_every:
+            threading.Thread(
+                target=outfits.loop, args=(stop, morning_every), name="morning-picks", daemon=True
+            ).start()
+        try:
+            yield
+        finally:
+            stop.set()
+            # Queue nothing more, start no new provider requests, and wait a bounded time for
+            # running picks off the event loop; their daemon threads can't delay exit after.
+            await asyncio.to_thread(outfits.close, shutdown_grace)
+
     routes = Starlette(
+        lifespan=lifespan,
         routes=[
             Route("/", pages.home, methods=["GET"]),
             Route("/settings", pages.settings_page, methods=["GET"]),
@@ -1205,7 +1266,8 @@ def create_app(
             Route("/signout", pages.signout, methods=["POST"]),
             Route(LOGOUT_PATH, pages.access_logout, methods=["GET"]),
             *closet.routes(),
-        ]
+            *outfit_pages.routes(),
+        ],
     )
     guarded = CSRFGuard(routes, tokens)
     if settings.dev_email:
@@ -1229,7 +1291,7 @@ def run(settings: WebSettings, host: str, port: int) -> None:
             len(settings.access.allowed_services),
         )
     uvicorn.run(
-        create_app(settings),
+        create_app(settings, morning_every=MORNING_EVERY),
         host=host,
         port=port,
         log_config=None,

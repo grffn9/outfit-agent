@@ -317,8 +317,36 @@ own search page couldn't be checked, the search link is a web search of just tha
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
 city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
-personal AI provider keys, and `/closet` for each user's own clothes; daily picks, trips and
-shopping still live in the CLI.
+personal AI provider keys, `/closet` for each user's own clothes, and daily outfits at
+`/today`, `/with` and `/history`; trips and shopping still live in the CLI.
+
+Daily outfits use the same picker as `outfit today`: your available items, the weather at your
+saved location in your units, your style, fit, warmth, color and notes preferences, and what you
+wore recently: a model answer that repeats a top or dress from the last few days, or a whole
+recent outfit, is sent back when the offline rules find another outfit that fits. Your own
+saved keys are tried in your fallback order, every answer is checked against your closet, and
+with no key, or when every provider fails, the offline rules pick and the page says so.
+
+- `/today` shows the day's outfit. Once you have saved your settings, a pick is made at or after
+  your morning time in your timezone, by a background job while the server runs or when you
+  open the page, whichever comes first; a day that already has an outfit never gets a second
+  one. If the server stops in the middle of a morning pick, it tries again about 15 minutes
+  later; if nothing in your closet suits the morning, it tries again an hour later or as soon
+  as your available items change. Morning picks are only made for emails still in
+  `ALLOWED_EMAILS` (or the `DEV_AUTH_EMAIL` user in development). **Pick today's outfit** picks
+  on demand, **Re-pick** swaps it for a different one (keeping the occasion you gave unless you
+  change it), and **Pick for a day** picks for up to 15 days ahead.
+- **Wore this** confirms the outfit (from its day on) and **Undo worn** takes that back,
+  **Skip this day** keeps it from counting as worn (also for a day with no outfit), and
+  **Wore something else?** logs what you actually had on instead (up to 60 days back). A day
+  logged as worn is never replaced by a pick; change it with **Wore something else?**.
+- A pick is only saved if the day and the items it chose are unchanged when it finishes: if you
+  skip the day, log it or move a chosen item to the laundry while your provider is answering,
+  nothing is overwritten and the page asks you to pick again.
+- `/with` picks from only the items you choose or type (like `outfit with`), and can save the
+  result as the day's outfit.
+- `/history` lists your picks, worn outfits and skipped days, 50 to a page, with totals for your
+  whole history. Each outfit has a random URL, so another user's link answers 404.
 
 In `/closet` you can:
 

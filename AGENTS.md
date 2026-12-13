@@ -38,7 +38,8 @@ Google); offline rules take over when none answers.
   settings, `web.py` `outfit web` startup checks and pages, `web_store.py` per-user web storage, keys and
   preferences, `web_ai.py` provider catalog, key checks and the per-user model chain,
   `web_closet.py` per-user web closet, photos and photo intake, `web_closet_pages.py` the closet
-  pages and photo routes, `access.py` the Cloudflare Access gate in front of every web route,
+  pages and photo routes, `web_outfits.py` per-user web picks, re-picks, subset picks, the morning
+  auto-pick, worn/skip logging and history, `web_outfit_pages.py` the outfit pages, `access.py` the Cloudflare Access gate in front of every web route,
   `csrf.py` web form tokens and same-origin checks.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and
   shopping sessions.

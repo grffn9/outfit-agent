@@ -39,6 +39,9 @@ TOP_RECENCY = {1: 8.0, 2: 5.0, 3: 3.0, 4: 1.0}  # days since worn -> penalty, to
 OTHER_RECENCY = {1: 1.5}
 MAX_STYLE = 200
 STYLE_BONUS = 2.5  # enough to choose between suitable pieces, not to beat weather or recency
+COLOR_BONUS = 0.75  # a favorite color only breaks near-ties
+AVOID_PENALTY = {"top": 6.0, "dress": 6.0}  # a re-pick moves off the last top or dress...
+AVOID_OTHER = 1.0  # ...and nudges the rest, so it still keeps the only coat or pair of shoes
 # What the offline rules know about common styles: formality to aim for, and item words.
 STYLE_WORDS: dict[str, tuple[int | None, str]] = {
     "preppy": (3, "oxford polo chino loafer blazer cardigan button"),
@@ -77,6 +80,8 @@ class Context:
     occasion: str = ""  # extra context the user typed, e.g. "dinner with friends"
     profile: str = ""
     style: str = ""  # the look the user is aiming for this run, e.g. "preppy"
+    feels_shift: float = 0.0  # °F the rules add to feels-like: negative for someone who runs cold
+    colors: tuple[str, ...] = ()  # the user's favorite colors, a tie-breaker for the rules
 
 
 @dataclass
@@ -153,6 +158,7 @@ class Needs:
     day_kind: str
     active: list[Event]
     style_words: frozenset[str] = frozenset()
+    colors: frozenset[str] = frozenset()
 
 
 def day_needs(ctx: Context) -> Needs:
@@ -173,14 +179,15 @@ def day_needs(ctx: Context) -> Needs:
     if hint.formality is not None:  # a style can't dress the user down for work or an interview
         formality = max(hint.formality, formality if kind in ("big day", "work day") else 1)
     return Needs(
-        feels_low=w.feels_low if w else 60.0,
-        feels_high=w.feels_high if w else 70.0,
+        feels_low=(w.feels_low if w else 60.0) + ctx.feels_shift,
+        feels_high=(w.feels_high if w else 70.0) + ctx.feels_shift,
         wet=w.wet if w else False,
         snow=bool(w and w.snow >= 0.1),
         formality=formality,
         day_kind=kind,
         active=[e for e in ctx.events if ACTIVE.search(e.title)],
         style_words=hint.words,
+        colors=frozenset(c.strip().lower() for c in ctx.colors if c.strip()),
     )
 
 
@@ -251,7 +258,24 @@ STYLE_RULE = (
 )
 
 
-def outfit_prompt(ctx: Context, items: list[Item], history: list[Outfit], restricted: bool) -> str:
+def avoid_line(avoid: list[str]) -> str:
+    """Prompt text for a re-pick: what the user already saw and wants to change."""
+    if not avoid:
+        return ""
+    return (
+        f"\nThe user asked for a different outfit than the last suggestion ({', '.join(avoid)}). "
+        "Choose a different top or dress if another one fits the day; keep pieces only when "
+        "nothing else works."
+    )
+
+
+def outfit_prompt(
+    ctx: Context,
+    items: list[Item],
+    history: list[Outfit],
+    restricted: bool,
+    avoid: list[str] | None = None,
+) -> str:
     scope = (
         "The user has ONLY the items listed below with them right now. Make the best outfit "
         "from just these; if something important is missing (too cold, no rain gear), say so "
@@ -261,7 +285,7 @@ def outfit_prompt(ctx: Context, items: list[Item], history: list[Outfit], restri
     )
     style_rule = f"\n{STYLE_RULE}" if ctx.style else ""
     return f"""You are a practical personal stylist choosing what the user wears today.
-{scope}
+{scope}{avoid_line(avoid or [])}
 
 {context_lines(ctx)}
 
@@ -341,24 +365,69 @@ def check_answer(answer: object, allowed: dict[str, Item], complete: bool) -> Su
     )
 
 
+def repeat_reason(
+    items: list[str],
+    allowed: dict[str, Item],
+    day: date,
+    history: list[Outfit],
+    replaced: set[str] | frozenset[str] = frozenset(),
+    vary: bool = False,
+) -> str:
+    """Why `items` repeats what it shouldn't, or '' if it doesn't: the outfit a re-pick
+    replaces, or (with `vary`) a top or dress worn in the last 3 days or a whole outfit from the
+    last 2 weeks, the variety rules the prompt states."""
+    if not items:
+        return ""
+    if replaced and set(items) == set(replaced):
+        return "it repeated the outfit the user asked to change"
+    if not vary:
+        return ""
+    worn = last_worn(history)
+    for item_id in items:
+        item = allowed.get(item_id)
+        ago = _days_ago(day, worn.get(item_id))
+        if item and item.category in ("top", "dress") and ago is not None and ago <= 3:
+            return f"it repeats {item_id}, worn {ago} day(s) ago"
+    for o in history:
+        if (day - date.fromisoformat(o.day)).days <= 14 and set(o.items) == set(items):
+            return f"it repeats the whole outfit from {o.day}"
+    return ""
+
+
 def suggest(
     ctx: Context,
     items: list[Item],
     history: list[Outfit],
     chain: Chain | None,
     restricted: bool = False,
+    avoid: list[str] | None = None,
+    vary: bool = False,
 ) -> Suggestion:
-    """The LLM's pick (one retry if its answer breaks the rules), else the rules' pick."""
+    """The LLM's pick (one retry if its answer breaks the rules), else the rules' pick.
+    `avoid` is the outfit a re-pick replaces: both steer away from it when they can. With
+    `vary`, a model answer that repeats a recent top, dress or whole outfit is sent back (then
+    replaced by the rules' pick) when the rules find a nonempty outfit that doesn't repeat."""
     if not items:
         raise SuggestionError("no items to choose from; add some with `outfit add`")
     allowed = {it.id: it for it in items}
     warnings: list[str] = []
+    replaced = set(avoid or ())
+    fallback: Suggestion | None = None
     if chain is not None:
-        prompt = outfit_prompt(ctx, items, history, restricted)
+        prompt = outfit_prompt(ctx, items, history, restricted, avoid)
         for attempt in range(2):
             try:
                 answer = chain.ask_json(prompt)
                 suggestion = check_answer(answer, allowed, complete=True)
+                repeat = repeat_reason(suggestion.items, allowed, ctx.day, history, replaced, vary)
+                if repeat:
+                    # A repeat only counts when nothing else fits: if the rules can offer an
+                    # outfit (not an empty one) that doesn't repeat, ask again, then use it.
+                    fallback = fallback or rules_outfit(ctx, items, history, avoid=replaced)
+                    if fallback.items and not repeat_reason(
+                        fallback.items, allowed, ctx.day, history, replaced, vary
+                    ):
+                        raise SuggestionError(repeat)
                 suggestion.source = chain.last_backend
                 suggestion.warnings = warnings  # e.g. a first answer that was sent back
                 return suggestion
@@ -369,7 +438,7 @@ def suggest(
             except LLMError as e:
                 warnings.append(str(e))
                 break
-    suggestion = rules_outfit(ctx, items, history)
+    suggestion = fallback or rules_outfit(ctx, items, history, avoid=replaced)
     suggestion.warnings = warnings + suggestion.warnings
     return suggestion
 
@@ -420,14 +489,21 @@ def _score(
         score -= 1.5
     if n.style_words & _item_words(item):
         score += STYLE_BONUS
+    if n.colors & {c.lower() for c in item.colors}:
+        score += COLOR_BONUS
     return score
 
 
 def rules_outfit(
-    ctx: Context, items: list[Item], history: list[Outfit], packed: set[str] | None = None
+    ctx: Context,
+    items: list[Item],
+    history: list[Outfit],
+    packed: set[str] | None = None,
+    avoid: set[str] | None = None,
 ) -> Suggestion:
     n = day_needs(ctx)
     packed = packed or set()
+    avoid = avoid or set()
     worn = last_worn(history)
     recent = [o for o in history if (ctx.day - date.fromisoformat(o.day)) <= timedelta(days=14)]
     counts: dict[str, int] = {}
@@ -435,13 +511,19 @@ def rules_outfit(
         for i in o.items:
             counts[i] = counts.get(i, 0) + 1
 
+    def avoided(it: Item) -> float:
+        return AVOID_PENALTY.get(it.category, AVOID_OTHER) if it.id in avoid else 0.0
+
     def best(category: str, exclude: set[str] = frozenset(), extra=lambda it: 0.0):  # type: ignore[assignment]
         pool = [it for it in items if it.category == category and it.id not in exclude]
         if not pool:
             return None
         return max(
             pool,
-            key=lambda it: (_score(it, n, ctx.day, worn, counts, packed) + extra(it), -_num(it.id)),
+            key=lambda it: (
+                _score(it, n, ctx.day, worn, counts, packed) + extra(it) - avoided(it),
+                -_num(it.id),
+            ),
         )
 
     chosen: list[Item] = []
@@ -453,9 +535,11 @@ def rules_outfit(
 
     bottom = best("bottom", extra=pair_penalty)
     pair_score = sum(
-        _score(it, n, ctx.day, worn, counts, packed) for it in (top, bottom) if it
+        _score(it, n, ctx.day, worn, counts, packed) - avoided(it) for it in (top, bottom) if it
     ) / max(1, len([i for i in (top, bottom) if i]))
-    dress_score = _score(dress, n, ctx.day, worn, counts, packed) if dress else None
+    dress_score = (
+        _score(dress, n, ctx.day, worn, counts, packed) - avoided(dress) if dress else None
+    )
     if (
         dress
         and dress_score is not None
@@ -547,7 +631,8 @@ def _tips(n: Needs, chosen: list[Item], ctx: Context) -> list[str]:
     if w and w.uv_max is not None and w.uv_max >= 6:
         tips.append(f"UV {w.uv_max:.0f}: sunscreen and sunglasses.")
     if n.feels_low < 35 and not outer:
-        feels = temp_text(n.feels_low, w.units if w else "us")
+        # Judged with the user's warmth shift, but the tip quotes the forecast itself.
+        feels = temp_text(w.feels_low if w else n.feels_low, w.units if w else "us")
         tips.append(f"Feels like {feels} and no outerwear was available: bundle up.")
     return tips
 
