@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, timedelta
+from urllib.parse import urlsplit
 
 from .browser import BrowserSession
 from .conftest import JPEG_BYTES, RunningWebApp, disk_contains_plaintext
@@ -177,7 +178,10 @@ def test_two_users_are_strictly_isolated_across_every_resource_and_direct_url(
     id_urls = [
         u
         for u in candidate_urls
-        if re.search(r"/(?:TOP|LYR|OUT|BTM|DRS|SHO|ACC)-\d{3}\b|/\d+\b|/photos?/|/[0-9a-f-]{8,}", u)
+        if re.search(
+            r"/(?:TOP|LYR|OUT|BTM|DRS|SHO|ACC)-\d{3}\b|/\d+\b|/photos?/|/[0-9a-f-]{8,}",
+            urlsplit(u).path,
+        )
     ]
     assert id_urls, "Expected Alice's closet/photos/trips/shopping pages to have addressable URLs"
 
