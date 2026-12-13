@@ -14,10 +14,13 @@ from __future__ import annotations
 import html
 import logging
 import secrets
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -32,8 +35,25 @@ from .access import (
     Identity,
     split_list,
 )
+from .config import project_root
 from .csrf import FIELD as CSRF_FIELD
 from .csrf import CSRFGuard, CSRFTokens
+from .secrets_box import SecretBox, SecretRedactingFilter
+from .web_ai import (
+    HttpGetFn,
+    ProviderCatalog,
+    check_provider_key,
+    key_format_warning,
+    load_catalog,
+)
+from .web_store import (
+    KeyChangedError,
+    KeyNotFoundError,
+    KeyValidationError,
+    StoredKey,
+    UserStorage,
+    WebStorage,
+)
 
 log = logging.getLogger("outfit_agent.web")
 
@@ -44,6 +64,11 @@ DEFAULT_PORT = 8000
 MIN_SECRET = 32
 ACCESS_COOKIE = "CF_Authorization"
 REQUIRED_ACCESS = ("CF_ACCESS_TEAM_DOMAIN", "CF_ACCESS_AUD", "ALLOWED_EMAILS")
+NOT_FOUND_HTML = (
+    b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    b"<title>Not Found</title></head><body><h1>Not Found</h1>"
+    b"<p>The requested resource was not found.</p></body></html>"
+)
 
 
 class WebConfigError(ValueError):
@@ -57,13 +82,15 @@ class WebSettings:
     access: AccessSettings | None = None
     dev_email: str = ""
     warnings: tuple[str, ...] = ()
+    data_dir: Path = Path("data/web")
+    ephemeral_secret: bool = False
 
     @property
     def logout_url(self) -> str:
         return self.access.logout_url if self.access and not self.dev_email else LOGOUT_PATH
 
 
-def load_settings(env: Mapping[str, str]) -> WebSettings:
+def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettings:
     """Check the environment before serving anything; raise WebConfigError if it's unsafe."""
 
     def get(name: str) -> str:
@@ -107,6 +134,7 @@ def load_settings(env: Mapping[str, str]) -> WebSettings:
             raise WebConfigError(f"CF_ACCESS_TEAM_DOMAIN: {e}") from None
 
     secret = get("APP_SECRET_KEY")
+    ephemeral_secret = False
     if not secret:
         if app_env != DEVELOPMENT:
             raise WebConfigError(
@@ -114,9 +142,21 @@ def load_settings(env: Mapping[str, str]) -> WebSettings:
                 'uv run python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
         secret = secrets.token_urlsafe(32)
-        warnings.append("APP_SECRET_KEY is not set: using a random key until this run ends.")
+        ephemeral_secret = True
+        warnings.append(
+            "APP_SECRET_KEY is not set: using a random key until this run ends; "
+            "encrypted key persistence is disabled."
+        )
     elif len(secret) < MIN_SECRET:
         raise WebConfigError(f"APP_SECRET_KEY must be at least {MIN_SECRET} characters long")
+
+    base_root = root or project_root()
+    raw_data = get("OUTFIT_WEB_DATA")
+    if raw_data:
+        parsed_data = Path(raw_data).expanduser()
+        data_dir = parsed_data if parsed_data.is_absolute() else base_root / parsed_data
+    else:
+        data_dir = base_root / "data" / "web"
 
     return WebSettings(
         app_env=app_env,
@@ -124,6 +164,8 @@ def load_settings(env: Mapping[str, str]) -> WebSettings:
         access=access,
         dev_email=dev_email,
         warnings=tuple(warnings),
+        data_dir=data_dir,
+        ephemeral_secret=ephemeral_secret,
     )
 
 
@@ -131,16 +173,19 @@ def load_settings(env: Mapping[str, str]) -> WebSettings:
 
 CSS = """
 :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #f6f5f2; --card: #fff;
-  --muted: #5b5b60; --accent: #2b5d8a; --line: #dcdad4; }
+  --muted: #5b5b60; --accent: #2b5d8a; --line: #dcdad4; --ok: #1d6f42; --err: #b42318;
+  --warn: #8a5700; }
 @media (prefers-color-scheme: dark) {
   :root { --fg: #eeeeec; --bg: #161618; --card: #222225; --muted: #b0b0b6;
-    --accent: #8cb8e0; --line: #3a3a3f; }
+    --accent: #8cb8e0; --line: #3a3a3f; --ok: #5ec285; --err: #f97066; --warn: #f0b449; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--fg); background: var(--bg); }
 a { color: var(--accent); }
-a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 3px solid var(--accent); outline-offset: 2px;
+}
 .skip { position: absolute; left: -999px; }
 .skip:focus { left: 1rem; top: 1rem; background: var(--card); padding: .5rem; }
 .bar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center;
@@ -149,17 +194,44 @@ a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outlin
 .brand { font-weight: 700; text-decoration: none; color: var(--fg); }
 .bar nav { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; }
 .who { color: var(--muted); overflow-wrap: anywhere; }
-main { max-width: 42rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
 h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 1rem; }
 h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: .75rem;
   padding: 1rem 1.25rem; margin: 0 0 1rem; }
-.note { border-left: 4px solid #c27c0e; }
+.note { border-left: 4px solid var(--warn); }
+.ok { border-left: 4px solid var(--ok); }
+.err { border-left: 4px solid var(--err); }
 .email { overflow-wrap: anywhere; }
-button { font: inherit; padding: .6rem 1rem; min-height: 44px; border-radius: .5rem;
+.muted { color: var(--muted); font-size: .92rem; }
+label { display: block; font-weight: 600; margin: .75rem 0 .25rem; }
+input, select { width: 100%; font: inherit; padding: .55rem .7rem; min-height: 44px;
+  border-radius: .5rem; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+button, .btn { display: inline-flex; align-items: center; justify-content: center; font: inherit;
+  padding: .55rem .95rem; min-height: 44px; border-radius: .5rem; text-decoration: none;
   border: 1px solid var(--accent); background: var(--accent); color: var(--bg); cursor: pointer; }
-code { font-size: .95em; }
-@media (max-width: 30rem) { h1 { font-size: 1.35rem; } button { width: 100%; } }
+button.secondary, .btn.secondary { background: transparent; color: var(--accent); }
+button.danger { background: transparent; color: var(--err); border-color: var(--err); }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; align-items: center; }
+.actions form { margin: 0; }
+.key-list { list-style: none; padding: 0; margin: 0; }
+.key-item { border: 1px solid var(--line); border-radius: .6rem; padding: .9rem 1rem;
+  margin: 0 0 .85rem; }
+.key-head { display: flex; flex-wrap: wrap; gap: .5rem; align-items: baseline;
+  justify-content: space-between; }
+.badge { display: inline-block; font-size: .82rem; font-weight: 600; padding: .15rem .5rem;
+  border-radius: 999px; border: 1px solid var(--line); }
+.badge-accepted { color: var(--ok); border-color: var(--ok); }
+.badge-refused { color: var(--err); border-color: var(--err); }
+.badge-unchecked { color: var(--warn); border-color: var(--warn); }
+.provider-list { padding-left: 1.2rem; margin: .5rem 0 0; }
+.provider-list li { margin: .4rem 0; }
+code { font-size: .92em; overflow-wrap: anywhere; }
+@media (max-width: 30rem) {
+  h1 { font-size: 1.35rem; }
+  button, .btn { width: 100%; }
+  .actions form { width: 100%; }
+}
 """
 
 SECURITY_HEADERS = {
@@ -182,9 +254,32 @@ def identity_of(request: Request) -> Identity:
 
 
 class Pages:
-    def __init__(self, settings: WebSettings, tokens: CSRFTokens):
+    def __init__(
+        self,
+        settings: WebSettings,
+        tokens: CSRFTokens,
+        storage: WebStorage,
+        catalog: ProviderCatalog,
+        http_get: HttpGetFn | None = None,
+    ):
         self.settings = settings
         self.tokens = tokens
+        self.storage = storage
+        self.catalog = catalog
+        self.http_get = http_get
+        self.redactor = SecretRedactingFilter(settings.secret_key)
+        # Ancestor logger filters do not run on propagated records. Install at the emitters.
+        for name in (
+            "outfit_agent",
+            __name__,
+            "outfit_agent.web_ai",
+            "outfit_agent.web_store",
+            "outfit_agent.access",
+            "outfit_agent.csrf",
+        ):
+            logger = logging.getLogger(name)
+            logger.addFilter(self.redactor)
+            weakref.finalize(self, logger.removeFilter, self.redactor)
         form_targets = "'self'"
         if settings.access is not None:
             form_targets += f" {settings.access.issuer}"
@@ -197,7 +292,12 @@ class Pages:
         return {**SECURITY_HEADERS, "Content-Security-Policy": self.csp}
 
     def render(
-        self, request: Request, title: str, body: str, token: str | None = None
+        self,
+        request: Request,
+        title: str,
+        body: str,
+        token: str | None = None,
+        status_code: int = 200,
     ) -> HTMLResponse:
         identity = identity_of(request)
         token = token or self.tokens.issue(identity)
@@ -207,6 +307,7 @@ class Pages:
                 '<p class="card note" role="status">Development mode: Cloudflare Access is off '
                 "and you are signed in from <code>DEV_AUTH_EMAIL</code>.</p>"
             )
+        nav_links = '<a href="/keys">AI keys</a>' if identity.is_user else ""
         doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -221,6 +322,7 @@ class Pages:
 <header class="bar">
 <a class="brand" href="/">Outfit Agent</a>
 <nav aria-label="Account">
+{nav_links}
 <span class="who">Signed in as <strong class="email">{_e(identity.label)}</strong></span>
 <a href="{_e(self.settings.logout_url)}">Sign out</a>
 </nav>
@@ -231,7 +333,158 @@ class Pages:
 </body>
 </html>
 """
-        return HTMLResponse(doc, headers=self.headers())
+        return HTMLResponse(doc, status_code=status_code, headers=self.headers())
+
+    def _user_storage(self, identity: Identity) -> UserStorage:
+        return self.storage.for_user(identity)
+
+    def _model_datalist(self, keys: list[StoredKey]) -> str:
+        options: dict[str, None] = {}
+        for model in self.catalog.all_suggested_models():
+            options.setdefault(model, None)
+        for k in keys:
+            if k.model:
+                options.setdefault(k.model, None)
+            for model in k.discovered_models:
+                options.setdefault(model, None)
+        items = "".join(f'<option value="{_e(m)}">' for m in options)
+        return f'<datalist id="model-choices">{items}</datalist>'
+
+    def _provider_options(self, selected: str = "") -> str:
+        parts = []
+        for p in self.catalog.providers:
+            sel = " selected" if p.id == selected else ""
+            parts.append(f'<option value="{_e(p.id)}"{sel}>{_e(p.label)}</option>')
+        return "".join(parts)
+
+    def _render_keys_page(
+        self,
+        request: Request,
+        keys: list[StoredKey],
+        *,
+        notice_html: str = "",
+        error_html: str = "",
+        status_code: int = 200,
+        selected_provider: str = "",
+        entered_model: str = "",
+    ) -> HTMLResponse:
+        identity = identity_of(request)
+        token = self.tokens.issue(identity)
+        if not selected_provider and self.catalog.providers:
+            selected_provider = self.catalog.providers[0].id
+
+        if keys:
+            cards: list[str] = []
+            total = len(keys)
+            for idx, item in enumerate(keys):
+                spec = self.catalog.get(item.provider)
+                model_label = item.model or spec.default_model or "Provider default"
+                badge = self._status_badge(item.last_status)
+                status_detail = (
+                    f'<p class="muted">{_e(item.last_message)}</p>' if item.last_message else ""
+                )
+                up_form = (
+                    f'<form method="post" action="/keys/{_e(item.id)}/move">'
+                    f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
+                    '<input type="hidden" name="direction" value="up">'
+                    '<button type="submit" class="secondary">Move up</button></form>'
+                    if idx > 0
+                    else ""
+                )
+                down_form = (
+                    f'<form method="post" action="/keys/{_e(item.id)}/move">'
+                    f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
+                    '<input type="hidden" name="direction" value="down">'
+                    '<button type="submit" class="secondary">Move down</button></form>'
+                    if idx < total - 1
+                    else ""
+                )
+                cards.append(
+                    f'<li class="key-item">'
+                    f'<div class="key-head">'
+                    f"<strong>#{idx + 1} · {_e(spec.label)}</strong>"
+                    f"{badge}"
+                    f"</div>"
+                    f'<p class="muted">Model: <code>{_e(model_label)}</code> · '
+                    f"Key: <code>{_e(item.masked_key)}</code></p>"
+                    f"{status_detail}"
+                    f'<div class="actions">'
+                    f'<form method="post" action="/keys/{_e(item.id)}/test">'
+                    f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
+                    f'<button type="submit">Test</button></form>'
+                    f"{up_form}{down_form}"
+                    f'<a class="btn secondary" href="/keys/{_e(item.id)}">Edit</a>'
+                    f'<form method="post" action="/keys/{_e(item.id)}/delete">'
+                    f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
+                    f'<button type="submit" class="danger">Remove</button></form>'
+                    f"</div></li>"
+                )
+            keys_block = f'<ol class="key-list">{"".join(cards)}</ol>'
+        else:
+            keys_block = (
+                '<p class="muted">No personal provider keys saved yet. Add one below to use your '
+                "own AI provider.</p>"
+            )
+
+        provider_notes = "".join(
+            f"<li><strong>{_e(p.label)}</strong> (<code>{_e(p.placeholder)}</code>) — "
+            + (f"default <code>{_e(p.default_model)}</code>. " if p.default_model else "")
+            + (
+                f"Models: {', '.join(_e(m) for m in p.suggested_models)}. "
+                if p.suggested_models
+                else ""
+            )
+            + f'<a href="{_e(p.key_url)}" target="_blank" rel="noopener noreferrer">'
+            f"Create key</a></li>"
+            for p in self.catalog.providers
+        )
+
+        body = f"""<h1>Personal AI provider keys</h1>
+{notice_html}{error_html}
+<section class="card" aria-labelledby="saved-keys">
+<h2 id="saved-keys">Saved providers (fallback order)</h2>
+<p class="muted">Keys are encrypted at rest and checked using only your own saved key.</p>
+{keys_block}
+</section>
+<section class="card" aria-labelledby="add-key">
+<h2 id="add-key">Add provider key</h2>
+<form method="post" action="/keys">
+<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
+<label for="provider">Provider</label>
+<select id="provider" name="provider" required>
+{self._provider_options(selected_provider)}
+</select>
+<label for="model">Model (optional)</label>
+<input id="model" name="model" type="text" list="model-choices" value="{_e(entered_model)}"
+ placeholder="Leave blank for provider default">
+{self._model_datalist(keys)}
+<label for="api_key">API key</label>
+<input id="api_key" name="api_key" type="password" autocomplete="off" required
+ placeholder="Paste your personal API key">
+<div class="actions">
+<button type="submit">Add key</button>
+</div>
+</form>
+</section>
+<section class="card" aria-labelledby="supported-providers">
+<h2 id="supported-providers">Supported key-based providers</h2>
+<p class="muted">Providers, key formats, and default model choices from
+<code>model-backends</code>.</p>
+<ul class="provider-list">{provider_notes}</ul>
+</section>
+"""
+        return self.render(request, "AI keys", body, token=token, status_code=status_code)
+
+    @staticmethod
+    def _status_badge(status: str) -> str:
+        labels = {
+            "accepted": ("Verified", "badge-accepted"),
+            "refused": ("Refused", "badge-refused"),
+            "unchecked": ("Unchecked", "badge-unchecked"),
+        }
+        text, cls = labels.get(status, ("Not tested", ""))
+        extra = f" {cls}" if cls else ""
+        return f'<span class="badge{extra}">{_e(text)}</span>'
 
     async def home(self, request: Request) -> Response:
         identity = identity_of(request)
@@ -244,11 +497,15 @@ class Pages:
 <p>You're signed in through Cloudflare Access as
 <strong class="email">{_e(identity.email)}</strong>.</p>
 </section>
+<section class="card" aria-labelledby="keys">
+<h2 id="keys">Personal AI keys</h2>
+<p>Add, test, reorder, edit, and remove your encrypted personal LLM provider keys.</p>
+<p><a class="btn" href="/keys">Manage AI provider keys</a></p>
+</section>
 <section class="card" aria-labelledby="next">
 <h2 id="next">What's here</h2>
-<p>This is the start of the Outfit Agent web app. Your closet, daily picks, trip packing and
-shopping will appear on these pages; until then every feature works from the
-<code>outfit</code> command line.</p>
+<p>Your closet, daily picks, trip packing and shopping will appear on these pages; until then
+every feature works from the <code>outfit</code> command line.</p>
 </section>
 <section class="card" aria-labelledby="leave">
 <h2 id="leave">Sign out</h2>
@@ -261,6 +518,312 @@ browser.</p>
 </section>
 """
         return self.render(request, "Home", body, token)
+
+    def _secret_required_response(self, request: Request) -> Response:
+        if request.method == "DELETE":
+            return JSONResponse(
+                {"error": "APP_SECRET_KEY is required to manage encrypted keys."},
+                status_code=503,
+                headers=SECURITY_HEADERS,
+            )
+        body = """<h1>Personal AI keys</h1>
+<section class="card err" role="alert" aria-labelledby="secret-required">
+<h2 id="secret-required">Encryption secret required</h2>
+<p><code>APP_SECRET_KEY</code> is not set. Development mode is using a temporary key for this
+run, so encrypted provider keys cannot be saved or decrypted across restarts.</p>
+<p>Set a stable <code>APP_SECRET_KEY</code> in <code>.env</code> (for example with
+<code>uv run python -c "import secrets; print(secrets.token_urlsafe(32))"</code>) and restart
+the server.</p>
+<p><a class="btn secondary" href="/">Back to home</a></p>
+</section>
+"""
+        return self.render(request, "Encryption secret required", body, status_code=503)
+
+    async def keys_index(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        store = self._user_storage(identity)
+        keys = await run_in_threadpool(store.list_keys)
+        notice = request.query_params.get("notice", "").strip()
+        key_id = request.query_params.get("key")
+        item = None
+        if key_id is not None or notice == "tested":
+            item = next((key for key in keys if key.id == key_id), None)
+            if item is None:
+                return not_found()
+        notice_html = self._notice_banner(notice, item)
+        return self._render_keys_page(request, keys, notice_html=notice_html)
+
+    def _notice_banner(self, notice: str, match: StoredKey | None) -> str:
+        if notice == "added":
+            return '<p class="card ok" role="status">Provider key saved (encrypted at rest).</p>'
+        if notice == "added_warn":
+            return (
+                '<p class="card note" role="status">Provider key saved (encrypted at rest). '
+                "Note: the key did not match that provider's usual format; click Test to verify "
+                "it.</p>"
+            )
+        if notice == "updated":
+            return '<p class="card ok" role="status">Provider key updated.</p>'
+        if notice == "reordered":
+            return '<p class="card ok" role="status">Provider fallback order updated.</p>'
+        if notice == "removed":
+            return '<p class="card ok" role="status">Provider key removed.</p>'
+        if notice == "tested" and match:
+            spec = self.catalog.get(match.provider)
+            css_cls = (
+                "ok"
+                if match.last_status == "accepted"
+                else ("err" if match.last_status == "refused" else "note")
+            )
+            role = "alert" if match.last_status == "refused" else "status"
+            return (
+                f'<p class="card {css_cls}" role="{role}">'
+                f"<strong>{_e(spec.label)}:</strong> {_e(match.last_message)}</p>"
+            )
+        return ""
+
+    async def keys_add(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        form = await request.form()
+        try:
+            provider = str(form.get("provider") or "")
+            model = str(form.get("model") or "")
+            api_key = str(form.get("api_key") or "")
+        finally:
+            await form.close()
+
+        store = self._user_storage(identity)
+        try:
+            with self.redactor.protect(api_key.strip()):
+                saved = await run_in_threadpool(store.add_key, provider, api_key, model)
+                warn = key_format_warning(saved.provider, api_key, self.catalog)
+        except KeyValidationError as e:
+            keys = await run_in_threadpool(store.list_keys)
+            err = f'<p class="card err" role="alert">{_e(str(e))}</p>'
+            return self._render_keys_page(
+                request,
+                keys,
+                error_html=err,
+                status_code=422,
+                selected_provider=provider,
+                entered_model=model,
+            )
+
+        target = "/keys?notice=added_warn" if warn else "/keys?notice=added"
+        return RedirectResponse(target, status_code=303, headers=SECURITY_HEADERS)
+
+    async def keys_detail(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        key_id = request.path_params.get("key_id", "")
+        store = self._user_storage(identity)
+        try:
+            item = await run_in_threadpool(store.get_key, key_id)
+            keys = await run_in_threadpool(store.list_keys)
+        except KeyNotFoundError:
+            return not_found()
+        return self._render_edit_page(request, item, keys)
+
+    def _render_edit_page(
+        self,
+        request: Request,
+        item: StoredKey,
+        keys: list[StoredKey],
+        *,
+        error_html: str = "",
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        identity = identity_of(request)
+        token = self.tokens.issue(identity)
+        spec = self.catalog.get(item.provider)
+        default_hint = f" ({_e(spec.default_model)})" if spec.default_model else ""
+        pos_options = "".join(
+            f'<option value="{n}"{" selected" if n == item.position else ""}>#{n}</option>'
+            for n in range(1, max(1, len(keys)) + 1)
+        )
+        body = f"""<h1>Edit {_e(spec.label)} key</h1>
+{error_html}
+<section class="card" aria-labelledby="edit-key">
+<h2 id="edit-key">Key details</h2>
+<p class="muted">Current key: <code>{_e(item.masked_key)}</code> · Priority #{item.position}</p>
+<form method="post" action="/keys/{_e(item.id)}">
+<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
+<label for="provider">Provider</label>
+<select id="provider" name="provider" required>
+{self._provider_options(item.provider)}
+</select>
+<label for="model">Model (optional)</label>
+<input id="model" name="model" type="text" list="model-choices" value="{_e(item.model)}"
+ placeholder="Leave blank for provider default{default_hint}">
+{self._model_datalist(keys)}
+<label for="position">Priority order</label>
+<select id="position" name="position">
+{pos_options}
+</select>
+<label for="api_key">Replace API key (optional)</label>
+<input id="api_key" name="api_key" type="password" autocomplete="off" value=""
+ placeholder="Leave blank to keep existing encrypted key">
+<div class="actions">
+<button type="submit">Save changes</button>
+<a class="btn secondary" href="/keys">Back to AI keys</a>
+</div>
+</form>
+<div class="actions">
+<form method="post" action="/keys/{_e(item.id)}/test">
+<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
+<button type="submit" class="secondary">Test key</button>
+</form>
+<form method="post" action="/keys/{_e(item.id)}/delete">
+<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
+<button type="submit" class="danger">Remove key</button>
+</form>
+</div>
+</section>
+"""
+        return self.render(
+            request, f"Edit {spec.label} key", body, token=token, status_code=status_code
+        )
+
+    async def keys_update(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        key_id = request.path_params.get("key_id", "")
+        store = self._user_storage(identity)
+        try:
+            existing = await run_in_threadpool(store.get_key, key_id)
+        except KeyNotFoundError:
+            return not_found()
+
+        form = await request.form()
+        try:
+            provider = form.get("provider")
+            model = form.get("model")
+            api_key = form.get("api_key")
+            raw_pos = str(form.get("position") or "").strip()
+        finally:
+            await form.close()
+
+        pos: int | None = None
+        if raw_pos:
+            if not raw_pos.isdigit():
+                keys = await run_in_threadpool(store.list_keys)
+                err = '<p class="card err" role="alert">Position must be a positive number.</p>'
+                return self._render_edit_page(
+                    request, existing, keys, error_html=err, status_code=422
+                )
+            pos = int(raw_pos)
+
+        new_secret = str(api_key) if isinstance(api_key, str) else None
+        try:
+            with self.redactor.protect((new_secret or "").strip()):
+                await run_in_threadpool(
+                    store.update_key,
+                    key_id,
+                    provider=str(provider) if isinstance(provider, str) else None,
+                    model=str(model) if isinstance(model, str) else None,
+                    api_key=new_secret,
+                    position=pos,
+                )
+        except KeyNotFoundError:
+            return not_found()
+        except KeyValidationError as e:
+            keys = await run_in_threadpool(store.list_keys)
+            err = f'<p class="card err" role="alert">{_e(str(e))}</p>'
+            return self._render_edit_page(request, existing, keys, error_html=err, status_code=422)
+
+        return RedirectResponse("/keys?notice=updated", status_code=303, headers=SECURITY_HEADERS)
+
+    async def keys_test(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        key_id = request.path_params.get("key_id", "")
+        store = self._user_storage(identity)
+        try:
+            credential = await run_in_threadpool(store.decrypt_key, key_id)
+            with self.redactor.protect(credential.plaintext):
+                result = await run_in_threadpool(
+                    check_provider_key,
+                    credential.provider,
+                    credential.plaintext,
+                    catalog=self.catalog,
+                    http_get=self.http_get,
+                )
+                await run_in_threadpool(store.record_test_result, credential, result)
+        except KeyNotFoundError:
+            return not_found()
+        except KeyChangedError:
+            return self.render(
+                request,
+                "Provider key changed",
+                '<p>The key changed during verification. <a href="/keys">Return to AI keys</a> '
+                "to test the current key.</p>",
+                status_code=409,
+            )
+        return RedirectResponse(
+            f"/keys?notice=tested&key={key_id}",
+            status_code=303,
+            headers=SECURITY_HEADERS,
+        )
+
+    async def keys_move(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        key_id = request.path_params.get("key_id", "")
+        form = await request.form()
+        try:
+            direction = str(form.get("direction") or "").strip().lower() or None
+            raw_pos = str(form.get("position") or "").strip()
+        finally:
+            await form.close()
+
+        position = int(raw_pos) if raw_pos.isdigit() else None
+        store = self._user_storage(identity)
+        try:
+            await run_in_threadpool(store.move_key, key_id, direction=direction, position=position)
+        except KeyNotFoundError:
+            return not_found()
+        except KeyValidationError as e:
+            keys = await run_in_threadpool(store.list_keys)
+            err = f'<p class="card err" role="alert">{_e(str(e))}</p>'
+            return self._render_keys_page(request, keys, error_html=err, status_code=422)
+
+        return RedirectResponse("/keys?notice=reordered", status_code=303, headers=SECURITY_HEADERS)
+
+    async def keys_delete(self, request: Request) -> Response:
+        identity = identity_of(request)
+        if not identity.is_user:
+            return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
+        key_id = request.path_params.get("key_id", "")
+        store = self._user_storage(identity)
+        try:
+            await run_in_threadpool(store.delete_key, key_id)
+        except KeyNotFoundError:
+            return not_found()
+        if request.method == "DELETE":
+            return JSONResponse({"deleted": key_id}, headers=SECURITY_HEADERS)
+        return RedirectResponse("/keys?notice=removed", status_code=303, headers=SECURITY_HEADERS)
 
     async def health(self, request: Request) -> Response:
         identity_of(request)
@@ -297,13 +860,45 @@ def forbidden() -> Response:
     )
 
 
-def create_app(settings: WebSettings, verifier: AccessVerifier | None = None) -> ASGIApp:
+def not_found() -> Response:
+    return Response(
+        NOT_FOUND_HTML, status_code=404, media_type="text/html", headers=SECURITY_HEADERS
+    )
+
+
+def create_app(
+    settings: WebSettings,
+    verifier: AccessVerifier | None = None,
+    *,
+    http_get: HttpGetFn | None = None,
+    catalog: ProviderCatalog | None = None,
+) -> ASGIApp:
     """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys."""
+    resolved_catalog = catalog or load_catalog()
+    storage = WebStorage(
+        settings.data_dir,
+        SecretBox(settings.secret_key),
+        catalog=resolved_catalog,
+    )
     tokens = CSRFTokens(settings.secret_key)
-    pages = Pages(settings, tokens)
+    pages = Pages(
+        settings,
+        tokens,
+        storage,
+        resolved_catalog,
+        http_get=http_get,
+    )
     routes = Starlette(
         routes=[
             Route("/", pages.home, methods=["GET"]),
+            Route("/keys", pages.keys_index, methods=["GET"]),
+            Route("/keys", pages.keys_add, methods=["POST"]),
+            Route("/keys/{key_id}", pages.keys_detail, methods=["GET"]),
+            Route("/keys/{key_id}", pages.keys_update, methods=["POST"]),
+            Route("/keys/{key_id}", pages.keys_delete, methods=["DELETE"]),
+            Route("/keys/{key_id}/test", pages.keys_test, methods=["POST"]),
+            Route("/keys/{key_id}/move", pages.keys_move, methods=["POST"]),
+            Route("/keys/{key_id}/delete", pages.keys_delete, methods=["POST"]),
             Route("/health", pages.health, methods=["GET"]),
             Route("/static/app.css", pages.stylesheet, methods=["GET"]),
             Route("/signout", pages.signout, methods=["POST"]),

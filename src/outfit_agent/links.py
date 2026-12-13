@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .http import TLS, USER_AGENT
+from .http import NO_REDIRECT_OPENER, USER_AGENT
 
 LINK_TIMEOUT = 10
 MAX_REDIRECTS = 5
@@ -24,16 +24,6 @@ GONE = re.compile(
 )
 _TITLE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.I | re.S)
 _GENERIC = {"the", "and", "for", "with", "men", "mens", "women", "womens", "unisex", "new"}
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Hand redirects back to fetch_page, which checks each hop."""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=TLS))
 
 
 def on_domain(url: str, domain: str) -> bool:
@@ -54,7 +44,7 @@ def on_domain(url: str, domain: str) -> bool:
 def fetch_page(url: str, domain: str, opener=None) -> tuple[int, str, str]:
     """(status, final URL, start of the page). Leaving the store counts as 404; a network
     failure or redirect loop is status 0."""
-    opener = opener or _OPENER
+    opener = opener or NO_REDIRECT_OPENER
     for _ in range(MAX_REDIRECTS + 1):
         if not on_domain(url, domain):
             return 404, url, ""

@@ -105,3 +105,5 @@ Google); offline rules take over when none answers.
 ## Learned conventions
 
 <!-- When an agent gets something wrong in this repo, add a one-line rule here so no agent repeats it. -->
+
+- Test web key redaction by emitting a credential from a request worker and checking what reaches the log handler.
