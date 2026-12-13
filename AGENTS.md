@@ -41,7 +41,9 @@ Google); offline rules take over when none answers.
   pages and photo routes, `web_outfits.py` per-user web picks, re-picks, subset picks, the morning
   auto-pick, worn/skip logging and history, `web_outfit_pages.py` the outfit pages, `web_calendars.py` per-user calendar sources (ICS links,
   uploaded `.ics` files, read-only Google/Microsoft OAuth) and a day's events for picks,
-  `web_calendar_pages.py` the calendar pages and OAuth callbacks, `access.py` the Cloudflare Access gate in front of every web route,
+  `web_calendar_pages.py` the calendar pages and OAuth callbacks, `web_shop.py` per-user web
+  shopping sessions, find verdicts, find photos and checked online links, `web_shop_pages.py` the
+  shopping pages, `access.py` the Cloudflare Access gate in front of every web route,
   `csrf.py` web form tokens and same-origin checks.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and
   shopping sessions.
