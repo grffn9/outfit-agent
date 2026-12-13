@@ -268,7 +268,16 @@ def _example_models(target: Path, providers: list[dict]) -> dict[str, list[str]]
     if path.is_file():
         by_env = {p["env"]: p["id"] for p in providers if p.get("env")}
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        for backend in doc.get("backends", []):
+        if not isinstance(doc, dict):
+            raise ValueError("connections.yaml root must be a mapping")
+        backends = doc.get("backends", [])
+        if backends is None:
+            backends = []
+        if not isinstance(backends, list):
+            raise ValueError("connections.yaml backends must be a list")
+        for backend in backends:
+            if not isinstance(backend, dict):
+                raise ValueError("connections.yaml backend entry must be a mapping")
             provider = (
                 by_env.get(backend["apiKeyEnv"])
                 if backend.get("apiKeyEnv")

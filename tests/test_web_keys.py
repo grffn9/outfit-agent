@@ -706,3 +706,109 @@ def test_in_flight_check_discards_result_after_key_change(tmp_path, change):
     assert page.status_code == 200
     assert "Verified" not in page.text and "stale-model" not in page.text
     assert (key_id in page.text) == (change != "delete")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "# comment only\n",
+        "- not-a-mapping\n",
+        "backends: not-a-list\n",
+        "backends:\n  - just-a-string\n",
+    ],
+)
+def test_load_catalog_falls_back_on_invalid_connections_yaml(tmp_path, content):
+    mb_dir = tmp_path / "model-backends"
+    (mb_dir / "lib").mkdir(parents=True)
+    (mb_dir / "lib" / "providers.js").write_text(
+        """export const PROVIDERS = [
+          {
+            id: "openai",
+            label: "OpenAI",
+            env: "OPENAI_API_KEY",
+            pattern: "^sk-",
+            keyUrl: "https://platform.openai.com/api-keys",
+            checkUrl: "https://api.openai.com/v1/models",
+            auth: "bearer",
+            refused: [401, 403],
+            placeholder: "sk-…",
+            methods: ["key"],
+            note: "GPT models",
+          },
+        ];
+        """,
+        encoding="utf-8",
+    )
+    examples = mb_dir / "examples"
+    examples.mkdir()
+    (examples / "connections.yaml").write_text(content, encoding="utf-8")
+
+    catalog = load_catalog(mb_dir)
+    assert catalog.source == "builtin"
+    assert catalog.get("openai").id == "openai"
+
+
+def test_dev_without_secret_refuses_persistent_keys_instead_of_crashing(tmp_path):
+    data_dir = tmp_path / "web-data"
+    stable = web.load_settings(
+        {
+            "APP_ENV": "development",
+            "DEV_AUTH_EMAIL": ALICE,
+            "APP_SECRET_KEY": SECRET,
+            "OUTFIT_WEB_DATA": str(data_dir),
+        },
+        root=tmp_path,
+    )
+    stable_client = TestClient(web.create_app(stable), base_url=ORIGIN)
+    form_page = stable_client.get("/keys")
+    assert form_page.status_code == 200
+    token = csrf_token(stable_client, {})
+    saved = stable_client.post(
+        "/keys",
+        headers={"Origin": ORIGIN},
+        data={"csrf_token": token, "provider": "openai", "api_key": "sk-stable-secret"},
+    )
+    assert saved.status_code == 200
+    (key_id,) = _extract_key_ids(saved.text)
+
+    ephemeral = web.load_settings(
+        {
+            "APP_ENV": "development",
+            "DEV_AUTH_EMAIL": ALICE,
+            "OUTFIT_WEB_DATA": str(data_dir),
+        },
+        root=tmp_path,
+    )
+    assert ephemeral.ephemeral_secret is True
+    ephemeral_client = TestClient(web.create_app(ephemeral), base_url=ORIGIN)
+    dev_token = csrf_token(ephemeral_client, {})
+
+    res_index = ephemeral_client.get("/keys")
+    assert res_index.status_code == 503
+    assert "APP_SECRET_KEY" in res_index.text
+
+    res_add = ephemeral_client.post(
+        "/keys",
+        headers={"Origin": ORIGIN},
+        data={"csrf_token": dev_token, "provider": "openai", "api_key": "sk-ephemeral"},
+    )
+    assert res_add.status_code == 503
+    assert "APP_SECRET_KEY" in res_add.text
+
+    res_detail = ephemeral_client.get(f"/keys/{key_id}")
+    assert res_detail.status_code == 503
+
+    res_delete = ephemeral_client.delete(
+        f"/keys/{key_id}", headers={"Origin": ORIGIN, "X-CSRF-Token": dev_token}
+    )
+    assert res_delete.status_code == 503
+
+
+def test_stylesheet_uses_accessible_light_warning_color_and_keeps_dark_override(tmp_path):
+    rsa_key = Key("k1")
+    client, _, _ = _make_client(tmp_path, rsa_key)
+    css = client.get("/static/app.css", headers=as_user(rsa_key, ALICE))
+    assert css.status_code == 200
+    assert "--warn: #8a5700;" in css.text
+    assert "--warn: #f0b449;" in css.text

@@ -83,6 +83,7 @@ class WebSettings:
     dev_email: str = ""
     warnings: tuple[str, ...] = ()
     data_dir: Path = Path("data/web")
+    ephemeral_secret: bool = False
 
     @property
     def logout_url(self) -> str:
@@ -133,6 +134,7 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
             raise WebConfigError(f"CF_ACCESS_TEAM_DOMAIN: {e}") from None
 
     secret = get("APP_SECRET_KEY")
+    ephemeral_secret = False
     if not secret:
         if app_env != DEVELOPMENT:
             raise WebConfigError(
@@ -140,7 +142,11 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
                 'uv run python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
         secret = secrets.token_urlsafe(32)
-        warnings.append("APP_SECRET_KEY is not set: using a random key until this run ends.")
+        ephemeral_secret = True
+        warnings.append(
+            "APP_SECRET_KEY is not set: using a random key until this run ends; "
+            "encrypted key persistence is disabled."
+        )
     elif len(secret) < MIN_SECRET:
         raise WebConfigError(f"APP_SECRET_KEY must be at least {MIN_SECRET} characters long")
 
@@ -159,6 +165,7 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
         dev_email=dev_email,
         warnings=tuple(warnings),
         data_dir=data_dir,
+        ephemeral_secret=ephemeral_secret,
     )
 
 
@@ -167,7 +174,7 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
 CSS = """
 :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #f6f5f2; --card: #fff;
   --muted: #5b5b60; --accent: #2b5d8a; --line: #dcdad4; --ok: #1d6f42; --err: #b42318;
-  --warn: #c27c0e; }
+  --warn: #8a5700; }
 @media (prefers-color-scheme: dark) {
   :root { --fg: #eeeeec; --bg: #161618; --card: #222225; --muted: #b0b0b6;
     --accent: #8cb8e0; --line: #3a3a3f; --ok: #5ec285; --err: #f97066; --warn: #f0b449; }
@@ -512,10 +519,32 @@ browser.</p>
 """
         return self.render(request, "Home", body, token)
 
+    def _secret_required_response(self, request: Request) -> Response:
+        if request.method == "DELETE":
+            return JSONResponse(
+                {"error": "APP_SECRET_KEY is required to manage encrypted keys."},
+                status_code=503,
+                headers=SECURITY_HEADERS,
+            )
+        body = """<h1>Personal AI keys</h1>
+<section class="card err" role="alert" aria-labelledby="secret-required">
+<h2 id="secret-required">Encryption secret required</h2>
+<p><code>APP_SECRET_KEY</code> is not set. Development mode is using a temporary key for this
+run, so encrypted provider keys cannot be saved or decrypted across restarts.</p>
+<p>Set a stable <code>APP_SECRET_KEY</code> in <code>.env</code> (for example with
+<code>uv run python -c "import secrets; print(secrets.token_urlsafe(32))"</code>) and restart
+the server.</p>
+<p><a class="btn secondary" href="/">Back to home</a></p>
+</section>
+"""
+        return self.render(request, "Encryption secret required", body, status_code=503)
+
     async def keys_index(self, request: Request) -> Response:
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         store = self._user_storage(identity)
         keys = await run_in_threadpool(store.list_keys)
         notice = request.query_params.get("notice", "").strip()
@@ -561,6 +590,8 @@ browser.</p>
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         form = await request.form()
         try:
             provider = str(form.get("provider") or "")
@@ -593,6 +624,8 @@ browser.</p>
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         key_id = request.path_params.get("key_id", "")
         store = self._user_storage(identity)
         try:
@@ -666,6 +699,8 @@ browser.</p>
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         key_id = request.path_params.get("key_id", "")
         store = self._user_storage(identity)
         try:
@@ -716,6 +751,8 @@ browser.</p>
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         key_id = request.path_params.get("key_id", "")
         store = self._user_storage(identity)
         try:
@@ -749,6 +786,8 @@ browser.</p>
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         key_id = request.path_params.get("key_id", "")
         form = await request.form()
         try:
@@ -774,6 +813,8 @@ browser.</p>
         identity = identity_of(request)
         if not identity.is_user:
             return forbidden()
+        if self.settings.ephemeral_secret:
+            return self._secret_required_response(request)
         key_id = request.path_params.get("key_id", "")
         store = self._user_storage(identity)
         try:
