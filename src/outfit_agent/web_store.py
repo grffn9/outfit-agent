@@ -181,7 +181,7 @@ def _clean_timezone(text: object, errors: dict[str, str]) -> str:
         return DEFAULT_TIMEZONE
     try:
         ZoneInfo(value)
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         errors["timezone"] = "Timezone should be a name like America/New_York."
         return DEFAULT_TIMEZONE
     return value
@@ -198,7 +198,7 @@ def _clean_morning(text: object, errors: dict[str, str]) -> str:
     ):
         errors["morning_time"] = "Morning time should be a time like 07:00."
         return DEFAULT_MORNING
-    return f"{int(m.group(1)):02d}:{m.group(2)}"
+    return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
 
 
 def _clean_colors(text: object, errors: dict[str, str]) -> str:

@@ -379,13 +379,18 @@ def test_clean_preferences_normalizes_input():
     with pytest.raises(PreferencesValidationError) as err:
         clean_preferences({"style": "x" * 300, "fit": "y" * 300, "notes": "z" * 2000})
     assert set(err.value.errors) == {"style", "fit", "notes"}
-    with pytest.raises(PreferencesValidationError):
+    with pytest.raises(PreferencesValidationError) as err:
         clean_preferences({"timezone": "../../etc/passwd"})
+    assert "timezone" in err.value.errors
+    with pytest.raises(PreferencesValidationError) as err:
+        clean_preferences({"timezone": "America"})
+    assert "timezone" in err.value.errors
     for bad_morning in ("06:15:99", "23:59:60"):
         with pytest.raises(PreferencesValidationError) as err:
             clean_preferences({"morning_time": bad_morning})
         assert "morning_time" in err.value.errors
     assert clean_preferences({"morning_time": "06:15:59"}).morning_time == "06:15"
+    assert clean_preferences({"morning_time": "06:١٥"}).morning_time == "06:15"
 
 
 # ---- per-user context --------------------------------------------------------------------------
