@@ -26,7 +26,7 @@ import secrets
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
-from datetime import date, datetime, time, tzinfo
+from datetime import UTC, date, datetime, time, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -122,7 +122,7 @@ DEFAULT_TIMEZONE = "UTC"
 DEFAULT_MORNING = "07:00"
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _COUNTRY = re.compile(r"[A-Z]{2}")
-_MORNING = re.compile(r"(\d{1,2}):(\d{2})(?::\d{2})?")
+_MORNING = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
 
 
 @dataclass(frozen=True)
@@ -190,7 +190,12 @@ def _clean_timezone(text: object, errors: dict[str, str]) -> str:
 def _clean_morning(text: object, errors: dict[str, str]) -> str:
     value = str(text or "").strip() or DEFAULT_MORNING
     m = _MORNING.fullmatch(value)
-    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+    if (
+        not m
+        or int(m.group(1)) > 23
+        or int(m.group(2)) > 59
+        or (m.group(3) is not None and int(m.group(3)) > 59)
+    ):
         errors["morning_time"] = "Morning time should be a time like 07:00."
         return DEFAULT_MORNING
     return f"{int(m.group(1)):02d}:{m.group(2)}"
@@ -305,6 +310,13 @@ class UserContext:
             moment = self.local(moment)
         return _clock_text(moment, self.clock)
 
+    def format_datetime(self, moment: datetime | str) -> str:
+        """'YYYY-MM-DD 6:15 am' or 'YYYY-MM-DD 06:15' in the user's timezone and clock."""
+        if isinstance(moment, str):
+            moment = datetime.fromisoformat(moment)
+        local = self.local(moment)
+        return f"{local.date().isoformat()} {self.format_time(local)}"
+
     def temp(self, fahrenheit: float) -> str:
         return weather.temp_text(fahrenheit, self.units)
 
@@ -314,7 +326,7 @@ class UserContext:
 
     def place(self, get: weather.Getter = http.get_json) -> weather.Place:
         """Look up the saved location (ZIP or city) in the saved country."""
-        return weather.geocode(self.location, self.country, get)
+        return weather.geocode(self.location, self.country, get, country_only=True)
 
     def day_weather(
         self, raw: dict, day: date, start_hour: int = 7, end_hour: int = 22
@@ -400,7 +412,7 @@ def user_dir_name(identity: Identity) -> str:
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _new_key_id() -> str:

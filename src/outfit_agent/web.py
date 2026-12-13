@@ -629,7 +629,9 @@ browser.</p>
         zones = "".join(f'<option value="{_e(z)}">' for z in _timezone_names())
         saved = context.preferences.updated
         saved_html = (
-            f'<p class="muted">Last saved {_e(saved.replace("T", " "))}.</p>' if saved else ""
+            f'<p class="muted">Last saved {_e(context.format_datetime(saved))}.</p>'
+            if saved
+            else ""
         )
         body = f"""<h1>Settings and preferences</h1>
 {notice_html}{error_html}

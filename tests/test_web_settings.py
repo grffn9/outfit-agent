@@ -177,6 +177,15 @@ def test_saving_settings_persists_and_shows_saved_values(tmp_path, rsa_key):
     assert "02108 (US)" in home and "°C" in home and "Asia/Tokyo" in home
     assert "06:15" in home and "smart casual" in home
 
+    # Saved timestamp is stored offset-aware and rendered in the user's timezone and clock.
+    store = WebStorage(_settings(tmp_path).data_dir, SecretBox(SECRET)).for_user(
+        Identity("user", ALICE)
+    )
+    saved_ts = store.get_preferences().updated
+    assert datetime.fromisoformat(saved_ts).tzinfo is not None
+    expected_saved = store.context().format_datetime(saved_ts)
+    assert f"Last saved {expected_saved}." in page
+
 
 def test_partial_update_keeps_other_saved_fields(tmp_path, rsa_key):
     client = _client(_settings(tmp_path), rsa_key)
@@ -363,6 +372,11 @@ def test_clean_preferences_normalizes_input():
     assert set(err.value.errors) == {"style", "fit", "notes"}
     with pytest.raises(PreferencesValidationError):
         clean_preferences({"timezone": "../../etc/passwd"})
+    for bad_morning in ("06:15:99", "23:59:60"):
+        with pytest.raises(PreferencesValidationError) as err:
+            clean_preferences({"morning_time": bad_morning})
+        assert "morning_time" in err.value.errors
+    assert clean_preferences({"morning_time": "06:15:59"}).morning_time == "06:15"
 
 
 # ---- per-user context --------------------------------------------------------------------------
@@ -385,6 +399,7 @@ def test_user_context_formats_time_and_temperatures_in_user_settings(tmp_path):
     )
     noon_utc = datetime(2026, 12, 13, 12, 5, tzinfo=UTC)
     assert ctx.format_time(noon_utc) == "21:05"  # Tokyo is UTC+9
+    assert ctx.format_datetime("2026-12-13T20:05:00+00:00") == "2026-12-14 05:05"
     assert ctx.local(noon_utc).utcoffset().total_seconds() == 9 * 3600
     assert ctx.format_time(ctx.morning) == "06:15"
     assert ctx.morning == time(6, 15, tzinfo=ctx.tz)
@@ -394,6 +409,7 @@ def test_user_context_formats_time_and_temperatures_in_user_settings(tmp_path):
 
     us = UserContext(owner="user:bob@example.com", preferences=Preferences())
     assert us.format_time(time(18, 30)) == "6:30 pm"
+    assert us.format_datetime("2026-12-13T20:05:00+00:00") == "2026-12-13 8:05 pm"
     assert us.temp(50) == "50°F"
     assert us.tz.key == "UTC"
 
@@ -424,6 +440,42 @@ def test_user_context_drives_weather_lookup_and_summary(tmp_path):
     assert wx.units == "metric"
     assert "10°C" in wx.line()
     assert "08:00 10°C" in wx.hours and "am" not in wx.hours
+
+    # City lookups from settings constrain the search to the user's saved country.
+    seen_params: list[dict] = []
+
+    def city_get(url, params=None):
+        seen_params.append(dict(params or {}))
+        return {
+            "results": [
+                {
+                    "name": "London",
+                    "admin1": "England",
+                    "country": "United Kingdom",
+                    "country_code": "GB",
+                    "latitude": 51.5,
+                    "longitude": -0.12,
+                },
+                {
+                    "name": "London",
+                    "admin1": "Ontario",
+                    "country": "Canada",
+                    "country_code": "CA",
+                    "latitude": 42.98,
+                    "longitude": -81.25,
+                },
+            ]
+        }
+
+    ca_ctx = UserContext(
+        owner=f"user:{ALICE}",
+        preferences=Preferences(location="London", country="CA"),
+    )
+    ca_place = ca_ctx.place(city_get)
+    assert seen_params == [
+        {"name": "London", "count": 10, "language": "en", "format": "json", "countryCode": "CA"}
+    ]
+    assert ca_place.name == "London, Ontario"
 
 
 def test_user_context_feeds_preference_aware_prompts(tmp_path):
