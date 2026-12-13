@@ -441,15 +441,27 @@ class UserTrips:
             raise TripNotFoundError(ref)
         return self._trip_from(row, units)
 
-    def trips(self, limit: int = MAX_TRIPS) -> list[SavedTrip]:
+    def trip_count(self) -> int:
+        if not self.store.db_path.is_file():
+            return 0
+        with self._db() as closet:
+            row = closet.conn.execute("SELECT COUNT(*) FROM web_trips").fetchone()
+        return int(row[0]) if row else 0
+
+    def trips(self, limit: int | None = MAX_TRIPS, offset: int = 0) -> list[SavedTrip]:
         if not self.store.db_path.is_file():
             return []
         units = self.context().units
+        sql = "SELECT * FROM web_trips ORDER BY start_day DESC, created DESC, rowid DESC"
+        params: tuple[int, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params = (limit, max(0, offset))
+        elif offset > 0:
+            sql += " LIMIT -1 OFFSET ?"
+            params = (offset,)
         with self._db() as closet:
-            rows = closet.conn.execute(
-                "SELECT * FROM web_trips ORDER BY start_day DESC, created DESC, rowid DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            rows = closet.conn.execute(sql, params).fetchall()
         return [self._trip_from(row, units) for row in rows]
 
     def delete(self, ref: str) -> None:

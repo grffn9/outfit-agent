@@ -34,6 +34,7 @@ from .web_trips import (
     FORECAST_DAYS,
     MAX_DESTINATION,
     MAX_PLANS,
+    MAX_TRIPS,
     SavedTrip,
     TripInputError,
     TripNotFoundError,
@@ -313,6 +314,28 @@ forecast; trips further out use typical weather from past years.</p>
             )
         return f'<ul class="item-list">{"".join(rows)}</ul>'
 
+    @staticmethod
+    def _page_num(request: Request) -> int:
+        raw = request.query_params.get("page", "")
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 1
+
+    @staticmethod
+    def _pagination(page: int, total_pages: int) -> str:
+        if total_pages <= 1:
+            return ""
+        parts = ['<nav class="pagination" aria-label="Trips pages">']
+        if page > 1:
+            prev_href = "/trips" if page == 2 else f"/trips?page={page - 1}"
+            parts.append(f'<a href="{prev_href}">Newer</a> ')
+        parts.append(f'<span class="muted">Page {page} of {total_pages}</span>')
+        if page < total_pages:
+            parts.append(f' <a href="/trips?page={page + 1}">Older</a>')
+        parts.append("</nav>")
+        return "".join(parts)
+
     async def _render_index(
         self,
         request: Request,
@@ -324,7 +347,11 @@ forecast; trips further out use typical weather from past years.</p>
         token = self._token(request)
         context = await run_in_threadpool(trips.context)
         values = values or {"style": context.style}
-        saved = await run_in_threadpool(trips.trips)
+        total = await run_in_threadpool(trips.trip_count)
+        total_pages = max(1, (total + MAX_TRIPS - 1) // MAX_TRIPS)
+        page = min(self._page_num(request), total_pages)
+        offset = (page - 1) * MAX_TRIPS
+        saved = await run_in_threadpool(trips.trips, MAX_TRIPS, offset)
         error_card = _error_card(error.message) if error and not error.field else ""
         body = f"""<h1>Trips</h1>
 {_notice(request)}{error_card}
@@ -332,6 +359,7 @@ forecast; trips further out use typical weather from past years.</p>
 <section class="card" aria-labelledby="saved-trips">
 <h2 id="saved-trips">Your trips</h2>
 {self._trip_rows(saved)}
+{self._pagination(page, total_pages)}
 </section>"""
         return self.pages.render(request, "Trips", body, token, status_code)
 

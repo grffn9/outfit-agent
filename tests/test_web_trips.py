@@ -541,3 +541,42 @@ def test_user_trips_without_the_web_app(data_dir, providers):
     assert again.plan.pack == saved.plan.pack and again.basis == "typical"
     bob = service.for_user(Identity(kind="user", email=BOB))
     assert bob.trips() == []
+
+
+def test_trips_list_paginates_past_fifty_saved_trips(tmp_path, data_dir, rsa_key):
+    _seed(data_dir)
+    test = _app(tmp_path, data_dir, rsa_key, None, FakeWeather())
+    alice = as_user(rsa_key)
+    user_trips = Trips(
+        WebStorage(data_dir, SecretBox(SECRET)),
+        _storage(data_dir).catalog,
+        weather_get=FakeWeather(),
+    ).for_user(Identity(kind="user", email=ALICE))
+    near_start = _today() + timedelta(days=1)
+    near = user_trips.plan(
+        {
+            "destination": "Nearer City",
+            "start": near_start.isoformat(),
+            "end": near_start.isoformat(),
+        }
+    )
+    later_start = _today() + timedelta(days=5)
+    for i in range(50):
+        user_trips.plan(
+            {
+                "destination": f"Later City {i}",
+                "start": later_start.isoformat(),
+                "end": later_start.isoformat(),
+            }
+        )
+    page1 = test.get("/trips", headers=alice)
+    assert page1.status_code == 200
+    assert "Page 1 of 2" in page1.text
+    assert 'href="/trips?page=2"' in page1.text
+    assert f"/trips/{near.ref}" not in page1.text
+
+    page2 = test.get("/trips?page=2", headers=alice)
+    assert page2.status_code == 200
+    assert "Page 2 of 2" in page2.text
+    assert 'href="/trips"' in page2.text
+    assert "Nearer City" in page2.text and f"/trips/{near.ref}" in page2.text
