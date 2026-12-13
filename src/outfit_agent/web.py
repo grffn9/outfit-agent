@@ -364,7 +364,7 @@ class Pages:
             total = len(keys)
             for idx, item in enumerate(keys):
                 spec = self.catalog.get(item.provider)
-                model_label = item.model or f"Default ({spec.default_model})"
+                model_label = item.model or spec.default_model or "Provider default"
                 badge = self._status_badge(item.last_status)
                 status_detail = (
                     f'<p class="muted">{_e(item.last_message)}</p>' if item.last_message else ""
@@ -414,9 +414,13 @@ class Pages:
 
         provider_notes = "".join(
             f"<li><strong>{_e(p.label)}</strong> (<code>{_e(p.placeholder)}</code>) — "
-            f"default <code>{_e(p.default_model)}</code>; "
-            f"models: {', '.join(f'<code>{_e(m)}</code>' for m in p.suggested_models)}. "
-            f'<a href="{_e(p.key_url)}" target="_blank" rel="noopener noreferrer">'
+            + (f"default <code>{_e(p.default_model)}</code>. " if p.default_model else "")
+            + (
+                f"Models: {', '.join(_e(m) for m in p.suggested_models)}. "
+                if p.suggested_models
+                else ""
+            )
+            + f'<a href="{_e(p.key_url)}" target="_blank" rel="noopener noreferrer">'
             f"Create key</a></li>"
             for p in self.catalog.providers
         )
@@ -603,6 +607,7 @@ browser.</p>
         identity = identity_of(request)
         token = self.tokens.issue(identity)
         spec = self.catalog.get(item.provider)
+        default_hint = f" ({_e(spec.default_model)})" if spec.default_model else ""
         pos_options = "".join(
             f'<option value="{n}"{" selected" if n == item.position else ""}>#{n}</option>'
             for n in range(1, max(1, len(keys)) + 1)
@@ -620,7 +625,7 @@ browser.</p>
 </select>
 <label for="model">Model (optional)</label>
 <input id="model" name="model" type="text" list="model-choices" value="{_e(item.model)}"
- placeholder="Leave blank for provider default ({_e(spec.default_model)})">
+ placeholder="Leave blank for provider default{default_hint}">
 {self._model_datalist(keys)}
 <label for="position">Priority order</label>
 <select id="position" name="position">

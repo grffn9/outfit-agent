@@ -2,8 +2,7 @@
 
 When the sibling `../model-backends` checkout and `node` are available, provider definitions
 and model examples are loaded directly from `../model-backends`. In environments without the
-sibling checkout (such as CI or isolated worktrees), an exact Python mirror of the same catalog
-is used so tests and offline runs behave identically.
+sibling checkout (such as CI or isolated worktrees), built-in provider metadata is used.
 
 HTTP key verification runs through Python's `urllib` with `http.TLS` (or an injected fake
 `http_get`) and never reads host LLM environment variables or invokes host CLI tools.
@@ -21,8 +20,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
 
 from . import http
 from .config import PACKAGE_ROOT, project_root
@@ -214,7 +217,6 @@ def _clean_node_env() -> dict[str, str]:
 
 
 _NODE_CATALOG_SCRIPT = r"""
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -239,6 +241,9 @@ const out = mod.PROVIDER_CATALOG
     pattern: p.pattern instanceof RegExp ? p.pattern.source : String(p.pattern),
     key_url: p.keyUrl,
     check_url: p.checkUrl,
+    models_url: p.modelsUrl,
+    default_model: p.defaultModel,
+    suggested_models: p.suggestedModels,
     auth: p.auth,
     refused: p.refused,
     placeholder: p.placeholder,
@@ -256,6 +261,25 @@ def _js_regex_to_python(source: str) -> re.Pattern[str]:
         return re.compile(r".+")
 
 
+def _example_models(target: Path, providers: list[dict]) -> dict[str, list[str]]:
+    """Read key-backed examples, including YAML merges, without expanding host variables."""
+    path = target / "examples" / "connections.yaml"
+    models: dict[str, list[str]] = {p["id"]: [] for p in providers}
+    if path.is_file():
+        by_env = {p["env"]: p["id"] for p in providers if p.get("env")}
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for backend in doc.get("backends", []):
+            provider = (
+                by_env.get(backend["apiKeyEnv"])
+                if backend.get("apiKeyEnv")
+                else backend.get("adapter")
+            )
+            model = backend.get("model")
+            if provider in models and isinstance(model, str) and model not in models[provider]:
+                models[provider].append(model)
+    return models
+
+
 def load_catalog(
     model_backends_dir: Path | None = None,
     *,
@@ -270,15 +294,19 @@ def load_catalog(
                 [node, "--input-type=module", "-e", _NODE_CATALOG_SCRIPT, str(target)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=5,
                 env=_clean_node_env(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 raw_items = json.loads(proc.stdout)
+                examples = _example_models(target, raw_items)
                 specs: list[ProviderSpec] = []
                 for entry in raw_items:
                     pid = str(entry["id"])
                     builtin = _BUILTIN_BY_ID.get(pid)
+                    choices = [*(entry.get("suggested_models") or []), *examples[pid]]
+                    default = entry.get("default_model") or next(iter(choices), "")
                     specs.append(
                         ProviderSpec(
                             id=pid,
@@ -287,19 +315,30 @@ def load_catalog(
                             pattern=_js_regex_to_python(str(entry.get("pattern") or "")),
                             key_url=str(entry.get("key_url") or ""),
                             check_url=str(entry.get("check_url") or ""),
-                            models_url=builtin.models_url if builtin else "",
+                            models_url=entry.get(
+                                "models_url", builtin.models_url if builtin else ""
+                            ),
                             auth=str(entry.get("auth") or "bearer"),
                             refused=tuple(int(x) for x in (entry.get("refused") or (401, 403))),
                             placeholder=str(entry.get("placeholder") or ""),
                             methods=tuple(str(m) for m in (entry.get("methods") or ("key",))),
                             note=str(entry.get("note") or ""),
-                            default_model=builtin.default_model if builtin else "",
-                            suggested_models=builtin.suggested_models if builtin else (),
+                            default_model=default,
+                            suggested_models=tuple(
+                                dict.fromkeys(filter(None, [default, *choices]))
+                            ),
                         )
                     )
                 if specs:
                     return ProviderCatalog(specs, source=str(target))
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+            yaml.YAMLError,
+        ) as e:
             log.debug("Falling back to built-in provider catalog (%s)", type(e).__name__)
     return ProviderCatalog(BUILTIN_PROVIDERS, source="builtin")
 
@@ -349,16 +388,18 @@ def default_http_get(
     url: str, headers: dict[str, str], timeout: int = CHECK_TIMEOUT
 ) -> tuple[int, bytes]:
     """Perform a single GET request via `urllib` with OS TLS trust, returning `(status, body)`."""
+    if urlsplit(url).scheme != "https":
+        raise http.FetchError("provider endpoint requires HTTPS")
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=http.TLS) as resp:
+        with http.NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             return int(resp.status), resp.read()
     except urllib.error.HTTPError as e:
         try:
             return int(e.code), b""
         finally:
             e.close()
-    except (ValueError, urllib.error.URLError, TimeoutError, OSError) as e:
+    except (ValueError, OSError, HTTPException) as e:
         raise http.FetchError(f"could not reach provider ({type(e).__name__})") from None
 
 
@@ -382,7 +423,7 @@ def parse_provider_models(provider_id: str, body: bytes) -> list[str]:
                     continue
                 mid = entry["name"].removeprefix("models/")
                 methods = entry.get("supportedGenerationMethods")
-                if isinstance(methods, list) and "generateContent" not in methods:
+                if not isinstance(methods, list) or "generateContent" not in methods:
                     continue
                 if mid and not _MEDIA_ONLY_RE.search(mid):
                     out.append(mid)
@@ -401,9 +442,10 @@ def parse_provider_models(provider_id: str, body: bytes) -> list[str]:
                         continue
                     arch = entry.get("architecture")
                     outputs = arch.get("output_modalities") if isinstance(arch, dict) else None
-                    if isinstance(outputs, list) and "text" not in outputs:
-                        continue
-                    if not (isinstance(caps, dict) and caps.get("completion_chat") is True):
+                    if isinstance(outputs, list):
+                        if "text" not in outputs:
+                            continue
+                    elif not (isinstance(caps, dict) and caps.get("completion_chat") is True):
                         if _MEDIA_ONLY_RE.search(mid) or _IMAGE_ONLY_RE.search(mid):
                             continue
                 out.append(mid)
@@ -448,7 +490,22 @@ def check_provider_key(
         return KeyCheckResult(status="unchecked", message=msg)
 
     if 200 <= status < 300:
-        discovered = tuple(parse_provider_models(provider.id, body))
+        models_body = b""
+        if provider.models_url == provider.check_url:
+            models_body = body
+        elif provider.models_url:
+            check = urlsplit(provider.check_url)
+            listing = urlsplit(provider.models_url)
+            if listing.scheme == check.scheme == "https" and listing.netloc == check.netloc:
+                try:
+                    list_status, response = getter(provider.models_url, headers, timeout)
+                    if 200 <= list_status < 300:
+                        models_body = response
+                except (http.FetchError, OSError):
+                    pass  # Listing models is optional after the credential has been verified.
+        discovered = tuple(
+            m for m in parse_provider_models(provider.id, models_body) if cleaned not in m
+        )
         return KeyCheckResult(
             status="accepted",
             message=f"{provider.label} accepted this key.",

@@ -7,7 +7,11 @@ import json
 import logging
 import re
 import shutil
+import urllib.request
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
+from urllib.response import addinfourl
 
 import pytest
 from starlette.testclient import TestClient
@@ -25,6 +29,7 @@ from outfit_agent.secrets_box import (
 )
 from outfit_agent.web_ai import (
     check_provider_key,
+    default_http_get,
     key_format_warning,
     load_catalog,
     parse_provider_models,
@@ -74,6 +79,7 @@ def _make_client(
     tmp_path: Path,
     rsa_key: Key,
     fake_http: FakeProviderHTTP | None = None,
+    catalog=None,
 ) -> tuple[TestClient, FakeProviderHTTP, Path]:
     data_dir = tmp_path / "web-data"
     env = good_env(APP_SECRET_KEY=SECRET, OUTFIT_WEB_DATA=str(data_dir))
@@ -82,7 +88,7 @@ def _make_client(
     keys = SigningKeys(settings.access.certs_url, fetch=certs)
     verifier = AccessVerifier(settings.access, keys)
     provider_http = fake_http or FakeProviderHTTP()
-    app = web.create_app(settings, verifier, http_get=provider_http)
+    app = web.create_app(settings, verifier, http_get=provider_http, catalog=catalog)
     return TestClient(app, base_url=ORIGIN), provider_http, data_dir
 
 
@@ -235,6 +241,7 @@ def test_catalog_loads_from_sibling_model_backends_when_present(tmp_path: Path):
             pattern: /^sk-[A-Za-z0-9_-]{10,100}$/,
             keyUrl: "https://platform.openai.com/api-keys",
             checkUrl: "https://api.openai.com/v1/models",
+            modelsUrl: "https://api.openai.com/v1/custom-models",
             auth: "bearer",
             refused: [401, 403],
             placeholder: "sk-…",
@@ -245,10 +252,35 @@ def test_catalog_loads_from_sibling_model_backends_when_present(tmp_path: Path):
         """,
         encoding="utf-8",
     )
+    examples = mb_dir / "examples"
+    examples.mkdir()
+    (examples / "connections.yaml").write_text(
+        """backends:
+  - &api
+    adapter: openai
+    apiKeyEnv: OPENAI_API_KEY
+    model: example-chat-default
+  - <<: *api
+    model: example-chat-alternate
+  - <<: *api
+    apiKeyEnv: DEEPSEEK_API_KEY
+    model: other-provider-only
+""",
+        encoding="utf-8",
+    )
     catalog = load_catalog(mb_dir)
     assert catalog.source == str(mb_dir)
     assert [p.id for p in catalog.providers] == ["openai"]
     assert catalog.get("openai").check_url == "https://api.openai.com/v1/models"
+    assert catalog.get("openai").models_url == "https://api.openai.com/v1/custom-models"
+    assert catalog.get("openai").default_model == "example-chat-default"
+    assert catalog.all_suggested_models() == ["example-chat-default", "example-chat-alternate"]
+    rsa_key = Key("k1")
+    client, _, _ = _make_client(tmp_path, rsa_key, catalog=catalog)
+    page = client.get("/keys", headers=as_user(rsa_key, ALICE))
+    for model in catalog.all_suggested_models():
+        assert f'<option value="{model}">' in page.text
+    assert "other-provider-only" not in page.text
 
 
 def test_check_provider_key_uses_only_user_key_and_never_host_env(monkeypatch):
@@ -261,10 +293,11 @@ def test_check_provider_key_uses_only_user_key_and_never_host_env(monkeypatch):
     res = check_provider_key("anthropic", user_ant, http_get=fake)
     assert res.status == "accepted"
     assert "mock-chat-1" in res.models
-    url, hdrs, _ = fake.calls[-1]
+    url, hdrs, _ = fake.calls[0]
     assert url == "https://api.anthropic.com/v1/models?limit=1"
     assert hdrs["x-api-key"] == user_ant
     assert hdrs["anthropic-version"] == "2023-06-01"
+    assert fake.calls[1] == ("https://api.anthropic.com/v1/models?limit=1000", hdrs, 10)
 
     fake.responses["https://generativelanguage.googleapis.com"] = (400, b"API_KEY_INVALID")
     user_gem = "AIzaUserOnlyGeminiKey12345678901234567890"
@@ -277,6 +310,42 @@ def test_check_provider_key_uses_only_user_key_and_never_host_env(monkeypatch):
     net_res = check_provider_key("openai", "sk-user-net-err-123456789012345", http_get=fake)
     assert net_res.status == "unchecked"
     assert "sk-user-net-err" not in net_res.message
+
+
+def test_openrouter_discovers_models_separately_from_key_metadata():
+    fake = FakeProviderHTTP()
+    fake.responses["https://openrouter.ai/api/v1/key"] = (200, b'{"data":{"limit":10}}')
+    key = "personal-router-key"
+    res = check_provider_key("openrouter", key, http_get=fake)
+    assert res.status == "accepted" and res.models == ("mock-chat-1",)
+    assert [call[0] for call in fake.calls] == [
+        "https://openrouter.ai/api/v1/key",
+        "https://openrouter.ai/api/v1/models",
+    ]
+    assert all(headers["Authorization"] == f"Bearer {key}" for _, headers, _ in fake.calls)
+    fake.responses["https://openrouter.ai/api/v1/models"] = (503, b"")
+    res = check_provider_key("openrouter", key, http_get=fake)
+    assert res.status == "accepted" and res.models == ()
+
+
+@pytest.mark.parametrize("header", ["x-api-key", "x-goog-api-key", "Authorization"])
+def test_provider_transport_stops_at_redirect(monkeypatch, header):
+    calls = []
+    url = "https://provider.example/check"
+
+    def redirect(handler, request):
+        calls.append(request.full_url)
+        assert request.full_url == url
+        assert request.get_header(header.capitalize()) == "personal-token"
+        headers = Message()
+        headers["Location"] = "https://different.example/check"
+        response = addinfourl(BytesIO(), headers, url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", redirect)
+    assert default_http_get(url, {header: "personal-token"}) == (302, b"")
+    assert calls == [url]
 
 
 def test_parse_provider_models_filters_non_chat():
