@@ -171,7 +171,9 @@ class DayWeather:
 # ---- places -------------------------------------------------------------------------------
 
 
-def geocode(query: str, country: str = "US", get: Getter = http.get_json) -> Place:
+def geocode(
+    query: str, country: str = "US", get: Getter = http.get_json, *, country_only: bool = False
+) -> Place:
     """A postal code ('10001', 'SW1A 1AA') or place ('Boston, MA', 'Paris, France') -> Place."""
     query = query.strip()
     if not query:
@@ -192,13 +194,13 @@ def geocode(query: str, country: str = "US", get: Getter = http.get_json) -> Pla
         ):
             pass  # fall back to the name search, which also knows many postal codes
         try:
-            return _name_lookup(query, country, get)
+            return _name_lookup(query, country, get, country_only=country_only)
         except WeatherError as e:
             try:
                 return _nominatim_lookup(query, country, get)
             except (http.FetchError, WeatherError, KeyError, ValueError, TypeError, AttributeError):
                 raise e from None  # keep the hint to try a town name
-    return _name_lookup(query, country, get)
+    return _name_lookup(query, country, get, country_only=country_only)
 
 
 def _is_postal(text: str, country: str) -> bool:
@@ -265,13 +267,15 @@ def _nominatim_lookup(code: str, country: str, get: Getter) -> Place:
     return Place(name=name, lat=float(hit["lat"]), lon=float(hit["lon"]))
 
 
-def _name_lookup(query: str, country: str, get: Getter) -> Place:
+def _name_lookup(query: str, country: str, get: Getter, *, country_only: bool = False) -> Place:
     name, _, qualifier = (s.strip() for s in query.partition(","))
     params: dict = {"name": name, "count": 10, "language": "en", "format": "json"}
     state = US_STATES.get(qualifier.upper())
     # Outside the US a two-letter qualifier may be a country (DE, CA), so it can't narrow the
     # search to the US; the loop below matches it against both states and countries.
-    if country == "US" and state:
+    if country_only and re.fullmatch(r"[A-Z]{2}", country):
+        params["countryCode"] = country
+    elif country == "US" and state:
         params["countryCode"] = "US"
     elif _is_postal(name, country):
         params["countryCode"] = country
@@ -279,6 +283,12 @@ def _name_lookup(query: str, country: str, get: Getter) -> Place:
         results = get(GEOCODE_URL, params).get("results") or []  # type: ignore[union-attr]
     except http.FetchError as e:
         raise WeatherError(f"could not look up '{query}': {e}") from e
+    if (
+        country_only
+        and re.fullmatch(r"[A-Z]{2}", country)
+        and any("country_code" in r for r in results)
+    ):
+        results = [r for r in results if str(r.get("country_code", "")).upper() == country]
     if not results:
         hint = "; try a town name instead" if _is_postal(name, country) else ""
         raise WeatherError(f"no place found for '{query}'{hint}")
