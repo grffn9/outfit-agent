@@ -329,14 +329,18 @@ with no key, or when every provider fails, the offline rules pick and the page s
 - `/today` shows the day's outfit. Once you have saved your settings, a pick is made at or after
   your morning time in your timezone, by a background job while the server runs or when you
   open the page, whichever comes first; a day that already has an outfit never gets a second
-  one. **Pick today's outfit** picks on demand, **Re-pick** swaps it for a different one, and
-  **Pick for a day** picks for up to 15 days ahead.
-- **Wore this** confirms the outfit, **Skip this day** keeps it from counting as worn, and
-  **Wore something else?** logs what you actually had on instead (up to 60 days back).
+  one. If the server stops in the middle of a morning pick, it tries again about 15 minutes
+  later. Morning picks are only made for emails still in `ALLOWED_EMAILS` (or the
+  `DEV_AUTH_EMAIL` user in development). **Pick today's outfit** picks on demand, **Re-pick**
+  swaps it for a different one, and **Pick for a day** picks for up to 15 days ahead.
+- **Wore this** confirms the outfit (from its day on), **Skip this day** keeps it from counting
+  as worn (also for a day with no outfit), and **Wore something else?** logs what you actually
+  had on instead (up to 60 days back). A day logged as worn is never replaced by a pick; change
+  it with **Wore something else?**.
 - `/with` picks from only the items you choose or type (like `outfit with`), and can save the
   result as the day's outfit.
-- `/history` lists your picks, worn outfits and skipped days. Each outfit has a random URL, so
-  another user's link answers 404.
+- `/history` lists your picks, worn outfits and skipped days, 50 to a page, with totals for your
+  whole history. Each outfit has a random URL, so another user's link answers 404.
 
 In `/closet` you can:
 
