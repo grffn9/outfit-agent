@@ -316,8 +316,27 @@ own search page couldn't be checked, the search link is a web search of just tha
 `outfit web` starts the browser version, meant to run behind
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
-city), country, units, clock format, timezone, morning time and style preferences, and `/keys`
-for personal AI provider keys; the closet, daily picks, trips and shopping still live in the CLI.
+city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
+personal AI provider keys, and `/closet` for each user's own clothes; daily picks, trips and
+shopping still live in the CLI.
+
+In `/closet` you can:
+
+- add an item by hand (name, category, warmth, formality, colors, waterproof, notes and the tag
+  details). This never needs an AI key.
+- add from a photo: upload up to 3 JPEG, PNG or WebP photos of the item and its tags. Your saved
+  keys are tried in your fallback order (Anthropic, OpenAI, Gemini and OpenRouter keys can read
+  photos; GitHub Copilot keys are skipped), and the answer goes through the same field checks as
+  `outfit add`. You see the proposal as an editable form and nothing is saved until you press
+  **Save to closet**; **Discard** deletes the upload. With no usable key, or when every provider
+  fails, you get the same form empty, with the photo still attached. HEIC photos are refused with
+  how to get a JPEG instead.
+- open an item to edit its details, add notes, and set its status to `available`, `laundry`,
+  `away` or `retired`, and mark everything in the laundry clean in one go.
+
+Each user's closet and photos live in their own folder under `OUTFIT_WEB_DATA` (default
+`data/web`), separate from the CLI's `data/`. Item pages and photos use random URLs and are only
+served to their owner after the Access check, so another user's link answers 404.
 
 ```bash
 uv run outfit web                      # APP_HOST/APP_PORT, default 127.0.0.1:8000
