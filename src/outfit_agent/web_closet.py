@@ -1,0 +1,390 @@
+"""A signed-in user's closet in `outfit web`: items, photos, uploads waiting for review, and
+photo intake with the user's own model keys.
+
+Items live in the same per-user `closet.db` the CLI schema defines (`db.Closet`), under the
+user's own folder from `web_store.UserStorage`. Two things keep one user's URLs from ever naming
+another user's data, even though both closets number items TOP-001, TOP-002, ...:
+
+- every item gets a random `ref` (16 hex characters) that its pages are addressed by, and
+- every saved photo gets a random file name (32 hex characters plus its type's extension).
+
+A lookup by ref or photo name only ever reads the requesting user's own database and folder,
+so another user's ref or photo is simply not found (404).
+
+Uploads are checked by their first bytes (JPEG, PNG or WebP; HEIC gets conversion help), kept
+in `photos/pending/` while the user reviews the proposal, and moved next to the saved photos
+only when the user saves the item. Every field goes through `items.clean_fields` before it is
+stored, whether a person typed it or a model proposed it.
+"""
+
+from __future__ import annotations
+
+import re
+import secrets
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .db import Closet
+from .intake import Proposal, propose
+from .items import STATUSES, TEXT_FIELDS, Item, ItemError, clean_fields
+from .llm import HEIC_HELP, LLMError
+from .serve import HEIC_BRANDS
+from .web_ai import ProviderCatalog, user_chain
+from .web_store import UserStorage
+
+WEB_CLOSET_SCHEMA = """
+CREATE TABLE IF NOT EXISTS web_item_refs (
+    item_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    ref TEXT NOT NULL UNIQUE
+);
+"""
+
+PHOTO_TYPES = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+MAX_PHOTOS = 3  # per upload: the item plus a tag or two
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+PENDING_SECONDS = 24 * 3600  # an upload nobody saved or discarded is removed after a day
+_REF = re.compile(r"[0-9a-f]{16}")
+_PHOTO_NAME = re.compile(r"[0-9a-f]{32}\.(?:jpg|png|webp)")
+EDITABLE = (*TEXT_FIELDS, "colors", "warmth", "formality", "waterproof")
+LIMITS = {"name": 120, "notes": 2000, "note": 500}
+DEFAULT_LIMIT = 200
+UPLOAD_HELP = "Use a JPEG, PNG or WebP photo"
+
+
+class ClosetNotFoundError(LookupError):
+    """No such item or photo in this user's closet."""
+
+
+class UploadError(ValueError):
+    """An upload the closet can't take; `message` tells the user what to do instead."""
+
+    def __init__(self, message: str, status: int = 415):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+@dataclass(frozen=True)
+class ClosetEntry:
+    item: Item
+    ref: str
+
+
+@dataclass
+class IntakeResult:
+    """What the photo intake produced: a checked proposal, or the reason there is none (no key
+    saved, or every saved provider failed) so the user fills the fields in by hand."""
+
+    proposal: Proposal | None
+    problem: str = ""
+    skipped: list[str] = field(default_factory=list)
+
+
+# ---- uploads -----------------------------------------------------------------------------------
+
+
+def sniff_photo(data: bytes) -> str | None:
+    """`.jpg`, `.png`, `.webp` or `.heic` from the file's first bytes, else None. Names and
+    declared types from phones and browsers aren't reliable, so they are not trusted."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[4:8] == b"ftyp" and data[8:12] in HEIC_BRANDS:
+        return ".heic"
+    return None
+
+
+def _looks_heic(filename: str, content_type: str) -> bool:
+    name = filename.lower()
+    kind = content_type.lower()
+    return name.endswith((".heic", ".heif")) or kind in ("image/heic", "image/heif")
+
+
+def check_upload(files: Sequence[tuple[str, str, bytes]]) -> list[tuple[str, bytes]]:
+    """[(suffix, bytes)] for uploaded `(filename, content_type, data)` parts, or an UploadError
+    whose message the user can act on. HEIC is refused with how to get a JPEG instead."""
+    chosen = [(name, kind, data) for name, kind, data in files if name or data]
+    if not chosen:
+        raise UploadError(f"Choose a photo to upload. {UPLOAD_HELP}.", status=422)
+    if len(chosen) > MAX_PHOTOS:
+        raise UploadError(f"Upload at most {MAX_PHOTOS} photos at a time.", status=413)
+    out = []
+    for name, kind, data in chosen:
+        label = name or "That file"
+        if len(data) > MAX_PHOTO_BYTES:
+            raise UploadError(
+                f"{label} is over {MAX_PHOTO_BYTES // 1024 // 1024} MB; use a smaller photo.",
+                status=413,
+            )
+        suffix = sniff_photo(data)
+        if suffix == ".heic" or (suffix is None and _looks_heic(name, kind)):
+            raise UploadError(
+                f"{label} is a HEIC photo, which can't be read here. Convert it to JPEG "
+                f"(or PNG or WebP) and upload that instead: {HEIC_HELP}."
+            )
+        if suffix is None:
+            raise UploadError(f"{label} isn't a photo this page can read. {UPLOAD_HELP}.")
+        out.append((suffix, data))
+    return out
+
+
+# ---- the closet ----------------------------------------------------------------------------------
+
+
+def _new_ref() -> str:
+    return secrets.token_hex(8)
+
+
+def _new_photo_name(suffix: str) -> str:
+    return f"{secrets.token_hex(16)}{suffix}"
+
+
+def _check_lengths(raw: Mapping[str, object]) -> None:
+    for key, value in raw.items():
+        limit = LIMITS.get(key, DEFAULT_LIMIT)
+        if isinstance(value, str) and len(value) > limit:
+            raise ItemError(f"{key} must be {limit} characters or fewer")
+
+
+def form_fields(raw: Mapping[str, object]) -> dict:
+    """Only the item fields a form may set, with lengths checked; `clean_fields` does the rest."""
+    out = {key: raw[key] for key in (*EDITABLE, "category") if key in raw}
+    _check_lengths(out)
+    return out
+
+
+class UserCloset:
+    """One verified user's closet, photos and pending uploads (see the module docstring)."""
+
+    def __init__(self, store: UserStorage):
+        self.store = store
+
+    @property
+    def owner(self) -> str:
+        return self.store.owner
+
+    @property
+    def photos_dir(self) -> Path:
+        return self.store.photos_dir
+
+    @property
+    def pending_dir(self) -> Path:
+        return self.store.photos_dir / "pending"
+
+    @contextmanager
+    def _closet(self) -> Iterator[Closet]:
+        self.store.ensure_dirs()
+        closet = Closet(self.store.db_path)
+        try:
+            closet.conn.executescript(WEB_CLOSET_SCHEMA)
+            yield closet
+        finally:
+            closet.close()
+
+    def _refs(self, closet: Closet, item_ids: Sequence[str]) -> dict[str, str]:
+        """item id -> ref, giving a ref to any item that has none yet (e.g. one the CLI added)."""
+        conn = closet.conn
+        rows = conn.execute(
+            "SELECT item_id, ref FROM web_item_refs WHERE owner = ?", (self.owner,)
+        ).fetchall()
+        refs = {row["item_id"]: row["ref"] for row in rows}
+        missing = [item_id for item_id in item_ids if item_id not in refs]
+        for item_id in missing:
+            refs[item_id] = _new_ref()
+            conn.execute(
+                "INSERT INTO web_item_refs (item_id, owner, ref) VALUES (?, ?, ?)",
+                (item_id, self.owner, refs[item_id]),
+            )
+        if missing:
+            conn.commit()
+        return refs
+
+    def _item_id(self, closet: Closet, ref: str) -> str:
+        if not _REF.fullmatch(ref or ""):
+            raise ClosetNotFoundError(ref)
+        row = closet.conn.execute(
+            "SELECT item_id FROM web_item_refs WHERE ref = ? AND owner = ?", (ref, self.owner)
+        ).fetchone()
+        if row is None:
+            raise ClosetNotFoundError(ref)
+        return row["item_id"]
+
+    def entries(self, status: str | None = None) -> list[ClosetEntry]:
+        """Every item (or only those with `status`), in ID order."""
+        if not self.store.db_path.is_file():
+            return []
+        with self._closet() as closet:
+            items = closet.items((status,) if status else None)
+            refs = self._refs(closet, [it.id for it in items])
+            return [ClosetEntry(it, refs[it.id]) for it in items]
+
+    def counts(self) -> dict[str, int]:
+        counts = dict.fromkeys(STATUSES, 0)
+        for entry in self.entries():
+            counts[entry.item.status] = counts.get(entry.item.status, 0) + 1
+        return counts
+
+    def entry(self, ref: str) -> ClosetEntry:
+        if not self.store.db_path.is_file():
+            raise ClosetNotFoundError(ref)
+        with self._closet() as closet:
+            item_id = self._item_id(closet, ref)
+            try:
+                return ClosetEntry(closet.get(item_id), ref)
+            except ItemError:
+                raise ClosetNotFoundError(ref) from None
+
+    def add(self, raw: Mapping[str, object], pending: Sequence[str] = ()) -> ClosetEntry:
+        """Check the fields, then save the item with any reviewed uploads as its photos. Bad
+        fields or a failed save leave no item and no moved photo behind."""
+        fields = clean_fields(form_fields(raw))
+        uploads = [self.pending_file(name) for name in dict.fromkeys(pending)]
+        moved: list[Path] = []
+        try:
+            for upload in uploads:
+                target = self.photos_dir / _new_photo_name(upload.suffix)
+                upload.replace(target)
+                moved.append(target)
+            with self._closet() as closet:
+                item = closet.add(fields, [p.name for p in moved])
+                ref = self._refs(closet, [item.id])[item.id]
+        except Exception:
+            for upload, target in zip(uploads, moved, strict=False):
+                target.replace(upload)  # back to pending, so the user can try again
+            raise
+        return ClosetEntry(item, ref)
+
+    def update(self, ref: str, raw: Mapping[str, object]) -> ClosetEntry:
+        fields = form_fields(raw)
+        fields.pop("category", None)  # changing it would change the item's ID
+        with self._closet() as closet:
+            item_id = self._item_id(closet, ref)
+            return ClosetEntry(closet.update(item_id, fields), ref)
+
+    def add_note(self, ref: str, note: str) -> ClosetEntry:
+        note = " ".join(str(note or "").split())
+        if not note:
+            raise ItemError("write a note first")
+        _check_lengths({"note": note})
+        with self._closet() as closet:
+            item_id = self._item_id(closet, ref)
+            current = closet.get(item_id).notes
+            if len(current) + len(note) + 2 > LIMITS["notes"]:
+                raise ItemError(f"notes are full ({LIMITS['notes']} characters); edit them first")
+            return ClosetEntry(closet.add_note(item_id, note), ref)
+
+    def set_status(self, ref: str, status: str) -> ClosetEntry:
+        with self._closet() as closet:
+            item_id = self._item_id(closet, ref)
+            return ClosetEntry(closet.update(item_id, {"status": status}), ref)
+
+    def reset_laundry(self) -> int:
+        """Mark every item in the laundry as available again; returns how many."""
+        if not self.store.db_path.is_file():
+            return 0
+        with self._closet() as closet:
+            ids = [it.id for it in closet.items(("laundry",))]
+            return closet.set_status(ids, "available")
+
+    # ---- photos ------------------------------------------------------------------------------
+
+    def photo_file(self, name: str) -> Path:
+        """A saved photo of one of this user's items."""
+        if not _PHOTO_NAME.fullmatch(name or "") or not self.store.db_path.is_file():
+            raise ClosetNotFoundError(name)
+        with self._closet() as closet:
+            owned = any(name in it.photos for it in closet.items(None))
+        path = self.photos_dir / name
+        if not owned or not path.is_file():
+            raise ClosetNotFoundError(name)
+        return path
+
+    def stash(self, photos: Sequence[tuple[str, bytes]]) -> list[str]:
+        """Keep checked uploads while the user reviews them; returns their pending names."""
+        self.prune_pending()
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        names = []
+        for suffix, data in photos:
+            name = _new_photo_name(suffix)
+            temporary = self.pending_dir / f".{name}.tmp"
+            temporary.write_bytes(data)
+            temporary.replace(self.pending_dir / name)
+            names.append(name)
+        return names
+
+    def pending_file(self, name: str) -> Path:
+        path = self.pending_dir / name
+        if not _PHOTO_NAME.fullmatch(name or "") or not path.is_file():
+            raise ClosetNotFoundError(name)
+        return path
+
+    def discard(self, names: Sequence[str]) -> int:
+        removed = 0
+        for name in names:
+            try:
+                self.pending_file(name).unlink()
+                removed += 1
+            except (ClosetNotFoundError, OSError):
+                continue
+        return removed
+
+    def prune_pending(self, max_age: float = PENDING_SECONDS) -> None:
+        if not self.pending_dir.is_dir():
+            return
+        cutoff = time.time() - max_age
+        for path in self.pending_dir.iterdir():
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                continue
+
+    # ---- intake ------------------------------------------------------------------------------
+
+    def intake(
+        self,
+        pending: Sequence[str],
+        text: str,
+        catalog: ProviderCatalog,
+        post=None,
+    ) -> IntakeResult:
+        """Ask the user's own providers, in their order, what the uploaded item is. The answer
+        is checked with `clean_fields` (inside `intake.propose`) before it is shown."""
+        chain, skipped = user_chain(self.store.credentials(), catalog, post=post)
+        if chain is None:
+            return IntakeResult(
+                None,
+                "No AI provider key that can read photos is saved, so fill in the details "
+                "yourself (or add a key under AI keys).",
+                skipped,
+            )
+        images = [self.pending_file(name) for name in pending]
+        existing = [entry.item for entry in self.entries() if entry.item.status != "retired"]
+        try:
+            proposal = propose(images, text, existing, chain)
+        except (LLMError, ItemError):
+            return IntakeResult(
+                None,
+                "Your AI provider couldn't describe this photo right now, so fill in the "
+                "details yourself.",
+                skipped,
+            )
+        return IntakeResult(proposal, "", skipped)
+
+    def match_ref(self, item_id: str | None) -> str | None:
+        """The ref of an existing item a proposal says it matches, if it is in this closet."""
+        if not item_id or not self.store.db_path.is_file():
+            return None
+        with self._closet() as closet:
+            try:
+                closet.get(item_id)
+            except ItemError:
+                return None
+            return self._refs(closet, [item_id.strip().upper()]).get(item_id.strip().upper())
