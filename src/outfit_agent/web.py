@@ -313,6 +313,8 @@ class Pages:
             __name__,
             "outfit_agent.web_ai",
             "outfit_agent.web_store",
+            "outfit_agent.web_closet",
+            "outfit_agent.web_closet_pages",
             "outfit_agent.access",
             "outfit_agent.csrf",
         ):

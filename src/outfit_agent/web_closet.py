@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .db import Closet
 from .intake import Proposal, propose
-from .items import STATUSES, TEXT_FIELDS, Item, ItemError, clean_fields
+from .items import TEXT_FIELDS, Item, ItemError, clean_fields
 from .llm import HEIC_HELP, LLMError
 from .serve import HEIC_BRANDS
 from .web_ai import ProviderCatalog, user_chain
@@ -196,15 +196,15 @@ class UserCloset:
         ).fetchall()
         refs = {row["item_id"]: row["ref"] for row in rows}
         missing = [item_id for item_id in item_ids if item_id not in refs]
-        for item_id in missing:
-            refs[item_id] = _new_ref()
+        if not missing:
+            return refs
+        for item_id in missing:  # OR IGNORE: a concurrent request may have just given one
             conn.execute(
-                "INSERT INTO web_item_refs (item_id, owner, ref) VALUES (?, ?, ?)",
-                (item_id, self.owner, refs[item_id]),
+                "INSERT OR IGNORE INTO web_item_refs (item_id, owner, ref) VALUES (?, ?, ?)",
+                (item_id, self.owner, _new_ref()),
             )
-        if missing:
-            conn.commit()
-        return refs
+        conn.commit()
+        return self._refs(closet, item_ids)
 
     def _item_id(self, closet: Closet, ref: str) -> str:
         if not _REF.fullmatch(ref or ""):
@@ -224,12 +224,6 @@ class UserCloset:
             items = closet.items((status,) if status else None)
             refs = self._refs(closet, [it.id for it in items])
             return [ClosetEntry(it, refs[it.id]) for it in items]
-
-    def counts(self) -> dict[str, int]:
-        counts = dict.fromkeys(STATUSES, 0)
-        for entry in self.entries():
-            counts[entry.item.status] = counts.get(entry.item.status, 0) + 1
-        return counts
 
     def entry(self, ref: str) -> ClosetEntry:
         if not self.store.db_path.is_file():
