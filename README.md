@@ -318,8 +318,8 @@ own search page couldn't be checked, the search link is a web search of just tha
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
 city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
 personal AI provider keys, `/closet` for each user's own clothes, `/calendars` for each user's
-own calendars, and daily outfits at `/today`, `/with` and `/history`; trips and shopping still
-live in the CLI.
+own calendars, daily outfits at `/today`, `/with` and `/history`, and shopping at `/shop`; trips
+still live in the CLI.
 
 Daily outfits use the same picker as `outfit today`: your available items, the weather at your
 saved location in your units, your style, fit, warmth, color and notes preferences, and what you
@@ -362,6 +362,26 @@ In `/closet` you can:
   how to get a JPEG instead.
 - open an item to edit its details, add notes, and set its status to `available`, `laundry`,
   `away` or `retired`, and mark everything in the laundry clean in one go.
+
+In `/shop` (also `/shopping`) each user shops with their own closet, preferences and keys, using
+the same code as `outfit shop`:
+
+- **Shop in person**: give a budget and the stores you're going to (and, if you like, what you
+  want and the style you're going for). You get a plan for what your closet is missing at those
+  stores, checked like the CLI's (only the stores you named, only closet IDs, within the budget),
+  with the offline rules taking over when no key answers. A pick whose pairings make one outfit
+  with it is shown as **Wear it with**.
+- **Found something?** In the session, describe a find with its price, add a JPEG, PNG or WebP
+  photo of it or its tag, or both. You get a buy, maybe or skip verdict, checked against your
+  closet, that weighs what you have left; anything over that is a skip. **I bought it** takes the
+  price off the budget, and **Not bought after all** puts it back.
+- **Shop online**: give a budget and what you want. Picks come from the stores for your saved
+  country, through your keys' web search (Anthropic, OpenAI and Gemini keys can search). Every
+  product link is checked before it is shown: a link off the store's own site is dropped, a dead
+  page (404, 410 or a "not found" page) is replaced with a search on the store's site, and a live
+  page on the store's site is kept. Untick **Find specific products** to get store searches only.
+- Sessions, verdicts and find photos are kept per user, at random URLs, so another user's link
+  answers 404. **Delete this shopping session** removes it and its photos.
 
 In `/calendars` each user adds their own calendars, and every pick (on demand, re-pick, from
 items with you, and the morning pick) reads that day's events from all of them, recurring ones
