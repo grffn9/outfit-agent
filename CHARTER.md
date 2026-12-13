@@ -33,3 +33,7 @@ Add a private, multi-user web app to `outfit-agent`. Invited users can manage th
 - An in-person shopper can enter a budget and stores, get a closet-gap plan and submit a text or photo find for a buy/skip verdict. An online shopper can enter a budget and wanted items and get style-matched products with checked links.
 - A traveler can enter destination, dates, plans and carry-on preference and get a packing list, transit outfit, daily outfits and gaps using forecast weather or historical weather beyond 16 days.
 - A self-hoster can build locally, verify container health and retain data after recreation. Setup docs show the tunnel target `http://app:<APP_PORT>` and Access configuration with `app.example.com` and `<team>` placeholders. Offline web acceptance tests pass alongside existing `pytest`, `ruff check` and `ruff format --check` CI on Windows, macOS and Linux.
+
+## Decisions
+
+- **How should #55 Add per-user web trip packing with forecast and climate weather go on? Its build handed the goal back to be refined, and it isn't built again until you answer.** Apply the regex instead of u
