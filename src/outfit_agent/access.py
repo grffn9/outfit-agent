@@ -22,8 +22,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-import anyio
 import jwt
+from starlette.concurrency import run_in_threadpool
 
 from . import http
 
@@ -367,4 +367,4 @@ class AccessGuard:
             return self.dev_identity
         assert self.verifier is not None
         token = header_value(scope, JWT_HEADER.encode())
-        return await anyio.to_thread.run_sync(self.verifier.verify, token)
+        return await run_in_threadpool(self.verifier.verify, token)
