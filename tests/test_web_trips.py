@@ -544,7 +544,7 @@ def test_user_trips_without_the_web_app(data_dir, providers):
 
 
 def test_trips_list_paginates_past_fifty_saved_trips(tmp_path, data_dir, rsa_key):
-    _seed(data_dir)
+    _seed(data_dir, key=False)
     test = _app(tmp_path, data_dir, rsa_key, None, FakeWeather())
     alice = as_user(rsa_key)
     user_trips = Trips(
