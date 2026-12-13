@@ -121,7 +121,8 @@ def same_origin(scope: Scope) -> bool:
 class CSRFGuard:
     """ASGI middleware refusing state-changing requests that fail the origin or token check.
 
-    The body is read here (up to MAX_BODY) to find a form token, then handed on unchanged."""
+    The body is always read here, up to `max_body` (413 beyond it), to find a form token when
+    there is no header token, then handed on unchanged."""
 
     def __init__(self, app: ASGIApp, tokens: CSRFTokens, max_body: int = MAX_BODY):
         self.app = app
@@ -140,14 +141,15 @@ class CSRFGuard:
             await self._refuse(scope, send, "cross_origin")
             return
 
+        # The body is capped however the token arrives, so a valid header token can't be used
+        # to stream an unbounded body past this guard.
+        body = await self._read_body(receive)
+        if body is None:
+            await self._refuse(scope, send, "body_too_large", status=413)
+            return
+        replay = _replayer(body, receive)
         token = header_value(scope, HEADER.encode())
-        replay = receive
         if not token:
-            body = await self._read_body(receive)
-            if body is None:
-                await self._refuse(scope, send, "body_too_large", status=413)
-                return
-            replay = _replayer(body, receive)
             token = await _form_token(scope, body)
         if not self.tokens.valid(token, identity):
             await self._refuse(scope, send, "bad_token" if token else "missing_token")

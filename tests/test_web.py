@@ -607,6 +607,21 @@ def test_oversized_post_is_refused(key, certs):
     })  # fmt: skip
     assert res.status_code == 413
 
+    # A valid header token doesn't lift the cap: the body is still read only up to max_body.
+    guard.max_body = 10_000
+    token = csrf_token(test, as_user(key))
+    with_header = test.post("/signout", content=b"x" * 20_000, headers={
+        **as_user(key),
+        "Origin": ORIGIN,
+        "X-CSRF-Token": token,
+        "Content-Type": "application/octet-stream",
+    })  # fmt: skip
+    assert with_header.status_code == 413
+    small = test.post("/signout", content=b"x" * 100, headers={
+        **as_user(key), "Origin": ORIGIN, "X-CSRF-Token": token,
+    }, follow_redirects=False)  # fmt: skip
+    assert small.status_code == 303
+
 
 def test_csrf_tokens_expire_and_are_bound_to_the_identity():
     clock = Clock()
