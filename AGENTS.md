@@ -35,7 +35,8 @@ Google); offline rules take over when none answers.
   verdicts, `links.py` product link checks, `weather.py` Open-Meteo and ZIP lookup,
   `events.py` ICS feeds, `llm.py` CLI and API backends, `render.py` text output, `notify.py` ntfy,
   `schedule.py` printed scheduler commands, `serve.py` phone intake page, `config.py` `.env`
-  settings.
+  settings, `web.py` `outfit web` startup checks and pages, `access.py` the Cloudflare Access
+  gate in front of every web route, `csrf.py` web form tokens and same-origin checks.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and
   shopping sessions.
 
