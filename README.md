@@ -315,8 +315,9 @@ own search page couldn't be checked, the search link is a web search of just tha
 
 `outfit web` starts the browser version, meant to run behind
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
-has a signed-in home page that shows your verified email and a sign-out link; the closet, daily
-picks, trips and shopping still live in the CLI.
+has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
+city), country, units, clock format, timezone, morning time and style preferences, and `/keys`
+for personal AI provider keys; the closet, daily picks, trips and shopping still live in the CLI.
 
 ```bash
 uv run outfit web                      # APP_HOST/APP_PORT, default 127.0.0.1:8000
