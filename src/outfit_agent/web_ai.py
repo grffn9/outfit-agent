@@ -19,7 +19,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ import yaml
 
 from . import http
 from .config import PACKAGE_ROOT, project_root
+from .llm import API_TIMEOUT, ApiBackend, Chain, LLMError, encode_images
 from .secrets_box import redact_text
 
 log = logging.getLogger("outfit_agent.web_ai")
@@ -538,3 +539,89 @@ def check_provider_key(
         status="unchecked",
         message=f"{provider.label} returned HTTP {status}; key could not be verified right now.",
     )
+
+
+# ---- model calls with a user's own keys --------------------------------------------------------
+
+# Saved provider id -> `llm.ApiBackend` name, for providers whose APIs `llm.py` already speaks.
+CHAIN_BACKENDS = {"anthropic": "anthropic", "openai": "openai", "gemini": "google"}
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+@dataclass(frozen=True)
+class UserCredential:
+    """One of a signed-in user's decrypted provider keys, in their fallback order."""
+
+    provider: str
+    model: str
+    api_key: str = field(repr=False)
+
+
+@dataclass
+class OpenRouterBackend:
+    """OpenRouter's OpenAI-compatible chat API, called with the user's own key. Like
+    `llm.ApiBackend`, errors never include the key or the reply body."""
+
+    model: str
+    key: str = field(default="", repr=False)
+    post: Callable[..., bytes] | None = field(default=None, repr=False)
+    timeout: int = API_TIMEOUT
+    name: str = "openrouter"
+
+    def run(self, prompt: str, images: list[Path] | None = None, **_: object) -> str:
+        content: list[dict] = [{"type": "text", "text": prompt}]
+        content += [
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+            for mime, data in encode_images(images or [])
+        ]
+        body = {"model": self.model, "messages": [{"role": "user", "content": content}]}
+        try:
+            raw = (self.post or http.request)(
+                OPENROUTER_CHAT_URL,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+                method="POST",
+                retries=1,
+                timeout=self.timeout,
+            )
+            reply = json.loads(raw)
+            text = "".join(
+                str(choice["message"]["content"] or "") for choice in reply["choices"][:1]
+            ).strip()
+        except http.FetchError as e:
+            raise LLMError(str(e)) from None
+        except OSError as e:
+            raise LLMError(f"request failed ({type(e).__name__})") from None
+        except (ValueError, KeyError, TypeError, IndexError):
+            raise LLMError("sent a reply that couldn't be read") from None
+        if not text:
+            raise LLMError("returned nothing")
+        return text
+
+
+def user_chain(
+    credentials: Sequence[UserCredential],
+    catalog: ProviderCatalog | None = None,
+    post: Callable[..., bytes] | None = None,
+) -> tuple[Chain | None, list[str]]:
+    """A model chain over the user's saved keys in their order, and the labels of saved
+    providers that can't be called here (they are skipped, not borrowed from anyone else).
+    Never reads host keys or CLIs: with no usable key the answer is `(None, skipped)`."""
+    cat = catalog or load_catalog()
+    backends: list = []
+    skipped: list[str] = []
+    for cred in credentials:
+        try:
+            spec = cat.get(cred.provider)
+        except ValueError:
+            continue
+        model = cred.model or spec.default_model
+        if spec.id in CHAIN_BACKENDS:
+            backends.append(
+                ApiBackend(CHAIN_BACKENDS[spec.id], model or None, cred.api_key, post=post)
+            )
+        elif spec.id == "openrouter" and model:
+            backends.append(OpenRouterBackend(model, cred.api_key, post=post))
+        else:
+            skipped.append(spec.label)
+    return (Chain(backends) if backends else None), skipped

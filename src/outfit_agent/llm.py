@@ -318,7 +318,7 @@ def _claude_web_flags(domains: tuple[str, ...]) -> list[str]:
     ]
 
 
-def _encode_images(paths: list[Path]) -> list[tuple[str, str]]:
+def encode_images(paths: list[Path]) -> list[tuple[str, str]]:
     """(media type, base64 data) for each image."""
     encoded = []
     for path in paths:
@@ -476,7 +476,7 @@ class ApiBackend:
             raise LLMError(f"{API_KEY_VARS[self.name]} is not set")
         build, read = _API_CALLS[self.name]
         model = self.model or API_MODELS[self.name]
-        url, headers, body = build(model, prompt, _encode_images(images or []), self.key)
+        url, headers, body = build(model, prompt, encode_images(images or []), self.key)
         if web:
             body["tools"] = _API_WEB[self.name](model, tuple(domains))
         texts = []
