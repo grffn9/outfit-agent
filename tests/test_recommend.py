@@ -157,3 +157,43 @@ def test_repick_keeps_a_repeat_when_nothing_else_fits(stocked):
     chain = FakeChain({"items": ids}, name="gemini")
     sug = suggest(ctx_for(TUE, 60), have, [], chain, restricted=True, avoid=ids)
     assert sug.source == "gemini" and len(chain.prompts) == 1
+
+
+def test_repick_keeps_a_valid_answer_when_the_rules_find_no_outfit(stocked):
+    cardigan = next(it for it in stocked.items() if it.category == "layer")
+    ctx = ctx_for(TUE, 72)  # mild: the rules leave the only layer out and pick nothing
+    assert rules_outfit(ctx, [cardigan], []).items == []
+    chain = FakeChain({"items": [cardigan.id], "summary": "Just the cardigan"}, name="gemini")
+    sug = suggest(ctx, [cardigan], [], chain, avoid=[cardigan.id])
+    assert sug.source == "gemini" and sug.items == [cardigan.id] and len(chain.prompts) == 1
+
+
+def test_vary_sends_back_a_recent_repeat_when_another_outfit_fits(stocked):
+    ctx, items = ctx_for(TUE, 60), stocked.items()
+    yesterday = rules_outfit(ctx, items, []).items
+    history = [Outfit(day="2026-11-23", items=yesterday)]
+    same = {"items": yesterday, "summary": "Yesterday again"}
+
+    cli = suggest(ctx, items, history, FakeChain(same, name="gemini"))
+    assert cli.source == "gemini" and cli.items == yesterday  # the CLI's behavior is unchanged
+
+    chain = FakeChain(same, same, name="gemini")
+    sug = suggest(ctx, items, history, chain, vary=True)
+    assert len(chain.prompts) == 2 and "worn 1 day(s) ago" in chain.prompts[1]
+    assert sug.source == "rules" and set(sug.items) != set(yesterday)
+    top = next(i for i in yesterday if i.startswith("TOP"))
+    assert top not in sug.items
+
+    other = rules_outfit(ctx, items, history).items
+    chain = FakeChain(same, {"items": other, "summary": "Something new"}, name="gemini")
+    sug = suggest(ctx, items, history, chain, vary=True)
+    assert sug.source == "gemini" and sug.items == other
+
+
+def test_vary_keeps_a_repeat_when_nothing_else_fits(stocked):
+    have = [stocked.get(i) for i in ("TOP-002", "BTM-003", "SHO-001")]
+    ids = [it.id for it in have]
+    history = [Outfit(day="2026-11-23", items=ids)]
+    chain = FakeChain({"items": ids}, name="gemini")
+    sug = suggest(ctx_for(TUE, 60), have, history, chain, restricted=True, vary=True)
+    assert sug.source == "gemini" and len(chain.prompts) == 1

@@ -365,6 +365,35 @@ def check_answer(answer: object, allowed: dict[str, Item], complete: bool) -> Su
     )
 
 
+def repeat_reason(
+    items: list[str],
+    allowed: dict[str, Item],
+    day: date,
+    history: list[Outfit],
+    replaced: set[str] | frozenset[str] = frozenset(),
+    vary: bool = False,
+) -> str:
+    """Why `items` repeats what it shouldn't, or '' if it doesn't: the outfit a re-pick
+    replaces, or (with `vary`) a top or dress worn in the last 3 days or a whole outfit from the
+    last 2 weeks, the variety rules the prompt states."""
+    if not items:
+        return ""
+    if replaced and set(items) == set(replaced):
+        return "it repeated the outfit the user asked to change"
+    if not vary:
+        return ""
+    worn = last_worn(history)
+    for item_id in items:
+        item = allowed.get(item_id)
+        ago = _days_ago(day, worn.get(item_id))
+        if item and item.category in ("top", "dress") and ago is not None and ago <= 3:
+            return f"it repeats {item_id}, worn {ago} day(s) ago"
+    for o in history:
+        if (day - date.fromisoformat(o.day)).days <= 14 and set(o.items) == set(items):
+            return f"it repeats the whole outfit from {o.day}"
+    return ""
+
+
 def suggest(
     ctx: Context,
     items: list[Item],
@@ -372,9 +401,12 @@ def suggest(
     chain: Chain | None,
     restricted: bool = False,
     avoid: list[str] | None = None,
+    vary: bool = False,
 ) -> Suggestion:
     """The LLM's pick (one retry if its answer breaks the rules), else the rules' pick.
-    `avoid` is the outfit a re-pick replaces: both steer away from it when they can."""
+    `avoid` is the outfit a re-pick replaces: both steer away from it when they can. With
+    `vary`, a model answer that repeats a recent top, dress or whole outfit is sent back (then
+    replaced by the rules' pick) when the rules find a nonempty outfit that doesn't repeat."""
     if not items:
         raise SuggestionError("no items to choose from; add some with `outfit add`")
     allowed = {it.id: it for it in items}
@@ -387,12 +419,17 @@ def suggest(
             try:
                 answer = chain.ask_json(prompt)
                 suggestion = check_answer(answer, allowed, complete=True)
-                if replaced and set(suggestion.items) == replaced:
-                    # A re-pick that hands back the same outfit only counts when nothing else
-                    # fits; if the rules can offer a different one, ask again, then use it.
+                repeat = repeat_reason(
+                    suggestion.items, allowed, ctx.day, history, replaced, vary
+                )
+                if repeat:
+                    # A repeat only counts when nothing else fits: if the rules can offer an
+                    # outfit (not an empty one) that doesn't repeat, ask again, then use it.
                     fallback = fallback or rules_outfit(ctx, items, history, avoid=replaced)
-                    if set(fallback.items) != replaced:
-                        raise SuggestionError("it repeated the outfit the user asked to change")
+                    if fallback.items and not repeat_reason(
+                        fallback.items, allowed, ctx.day, history, replaced, vary
+                    ):
+                        raise SuggestionError(repeat)
                 suggestion.source = chain.last_backend
                 suggestion.warnings = warnings  # e.g. a first answer that was sent back
                 return suggestion
