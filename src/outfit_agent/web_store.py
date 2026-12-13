@@ -37,7 +37,7 @@ from .db import SCHEMA as CLOSET_SCHEMA
 from .recommend import MAX_STYLE
 from .recommend import Context as OutfitContext
 from .secrets_box import SecretBox, mask_secret
-from .web_ai import KeyCheckResult, ProviderCatalog, load_catalog
+from .web_ai import KeyCheckResult, ProviderCatalog, UserCredential, load_catalog
 
 WEB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS provider_keys (
@@ -602,6 +602,29 @@ class UserStorage:
                 raise KeyNotFoundError(f"no key {key_id}")
             plaintext = self.crypto.decrypt(row["encrypted_key"], context=self._aad())
             return KeyForTest(key_id, row["provider"], row["encrypted_key"], plaintext)
+        finally:
+            conn.close()
+
+    def credentials(self) -> list[UserCredential]:
+        """This user's decrypted provider keys in their fallback order, for model calls made on
+        their behalf. Never shown or logged; callers wrap use in `SecretRedactingFilter`."""
+        if not self.db_path.is_file():
+            return []
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT provider, model, encrypted_key FROM provider_keys WHERE owner = ? "
+                "ORDER BY position ASC, created ASC",
+                (self.owner,),
+            ).fetchall()
+            return [
+                UserCredential(
+                    provider=row["provider"],
+                    model=row["model"],
+                    api_key=self.crypto.decrypt(row["encrypted_key"], context=self._aad()),
+                )
+                for row in rows
+            ]
         finally:
             conn.close()
 

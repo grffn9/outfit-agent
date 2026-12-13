@@ -15,7 +15,7 @@ import html
 import logging
 import secrets
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import available_timezones
@@ -249,6 +249,23 @@ legend { font-size: 1.15rem; font-weight: 700; padding: 0; }
 .provider-list { padding-left: 1.2rem; margin: .5rem 0 0; }
 .provider-list li { margin: .4rem 0; }
 code { font-size: .92em; overflow-wrap: anywhere; }
+h3 { font-size: 1rem; margin: 1rem 0 .25rem; }
+label.check { display: flex; gap: .5rem; align-items: center; font-weight: 600; }
+label.check input { width: auto; min-height: 0; }
+.filters { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: 0 0 .75rem; }
+.filters a[aria-current] { font-weight: 700; color: var(--fg); }
+.item-list { list-style: none; padding: 0; margin: 0; }
+.item-row { display: flex; gap: .75rem; align-items: flex-start; padding: .6rem 0;
+  border-top: 1px solid var(--line); }
+.item-row a { font-weight: 600; }
+.thumb { width: 64px; height: 64px; object-fit: cover; border-radius: .4rem; flex: none;
+  border: 1px solid var(--line); background: var(--bg); }
+.previews { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 .5rem; }
+.preview { width: 160px; height: 160px; object-fit: cover; border-radius: .5rem;
+  border: 1px solid var(--line); }
+.status-laundry { color: var(--warn); border-color: var(--warn); }
+.status-away, .status-retired { color: var(--muted); }
+.status-available { color: var(--ok); border-color: var(--ok); }
 @media (max-width: 30rem) {
   h1 { font-size: 1.35rem; }
   button, .btn { width: 100%; }
@@ -296,6 +313,8 @@ class Pages:
             __name__,
             "outfit_agent.web_ai",
             "outfit_agent.web_store",
+            "outfit_agent.web_closet",
+            "outfit_agent.web_closet_pages",
             "outfit_agent.access",
             "outfit_agent.csrf",
         ):
@@ -330,6 +349,7 @@ class Pages:
                 "and you are signed in from <code>DEV_AUTH_EMAIL</code>.</p>"
             )
         nav_links = (
+            '<a href="/closet">Closet</a>\n<a href="/closet/add">Add item</a>\n'
             '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
             if identity.is_user
             else ""
@@ -535,6 +555,13 @@ class Pages:
 <p>You're signed in through Cloudflare Access as
 <strong class="email">{_e(identity.email)}</strong>.</p>
 </section>
+<section class="card" aria-labelledby="closet">
+<h2 id="closet">Your closet</h2>
+<p>Add clothes by hand or from a photo, edit them, add notes, and track what's in the laundry
+or away.</p>
+<p class="actions"><a class="btn" href="/closet">Open your closet</a>
+<a class="btn secondary" href="/closet/add">Add an item</a></p>
+</section>
 <section class="card" aria-labelledby="prefs">
 <h2 id="prefs">Your settings</h2>
 {self._context_summary(context)}
@@ -547,8 +574,8 @@ class Pages:
 </section>
 <section class="card" aria-labelledby="next">
 <h2 id="next">What's here</h2>
-<p>Your closet, daily picks, trip packing and shopping will appear on these pages; until then
-every feature works from the <code>outfit</code> command line.</p>
+<p>Daily picks, trip packing and shopping will appear on these pages; until then they work
+from the <code>outfit</code> command line.</p>
 </section>
 <section class="card" aria-labelledby="leave">
 <h2 id="leave">Sign out</h2>
@@ -1139,8 +1166,12 @@ def create_app(
     *,
     http_get: HttpGetFn | None = None,
     catalog: ProviderCatalog | None = None,
+    llm_post: Callable[..., bytes] | None = None,
 ) -> ASGIApp:
-    """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys."""
+    """The ASGI app: AccessGuard -> CSRFGuard -> routes. Tests pass a verifier with fake keys,
+    a fake `http_get` for key checks and a fake `llm_post` for model calls."""
+    from .web_closet_pages import ClosetPages  # imports this module, so not at the top
+
     resolved_catalog = catalog or load_catalog()
     storage = WebStorage(
         settings.data_dir,
@@ -1155,6 +1186,7 @@ def create_app(
         resolved_catalog,
         http_get=http_get,
     )
+    closet = ClosetPages(pages, llm_post=llm_post)
     routes = Starlette(
         routes=[
             Route("/", pages.home, methods=["GET"]),
@@ -1172,6 +1204,7 @@ def create_app(
             Route("/static/app.css", pages.stylesheet, methods=["GET"]),
             Route("/signout", pages.signout, methods=["POST"]),
             Route(LOGOUT_PATH, pages.access_logout, methods=["GET"]),
+            *closet.routes(),
         ]
     )
     guarded = CSRFGuard(routes, tokens)

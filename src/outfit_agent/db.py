@@ -99,7 +99,9 @@ class Closet:
         ]
         return f"{prefix}-{max(numbers, default=0) + 1:03d}"
 
-    def add(self, fields: dict, photos: list[str] | None = None) -> Item:
+    def add(self, fields: dict, photos: list[str] | None = None, commit: bool = True) -> Item:
+        """Insert a new item. With commit=False the caller owns the transaction (and should
+        have begun it with `BEGIN IMMEDIATE` so the ID can't be taken by another writer)."""
         data = clean_fields(fields)
         item = Item(id=self.next_id(data["category"]), **data)
         item.photos = list(photos or [])
@@ -110,7 +112,8 @@ class Closet:
             f"VALUES ({', '.join('?' * len(ITEM_COLUMNS))}, ?, ?)",
             (*values, now, now),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return item
 
     def update(self, item_id: str, fields: dict) -> Item:
