@@ -56,6 +56,18 @@ class KeyValidationError(ValueError):
     """Raised when key form input is invalid."""
 
 
+class KeyChangedError(RuntimeError):
+    """The key or provider changed while its verification request was in flight."""
+
+
+@dataclass(frozen=True)
+class KeyForTest:
+    id: str
+    provider: str
+    encrypted_key: str = field(repr=False)
+    plaintext: str = field(repr=False)
+
+
 @dataclass(frozen=True)
 class StoredKey:
     """Safe view of a user's stored provider key; never carries the plaintext secret."""
@@ -213,8 +225,8 @@ class UserStorage:
         finally:
             conn.close()
 
-    def decrypt_key(self, key_id: str) -> tuple[StoredKey, str]:
-        """Return `(StoredKey, plaintext_api_key)` only for the verified owner."""
+    def decrypt_key(self, key_id: str) -> KeyForTest:
+        """Read the provider and the exact encrypted credential being verified together."""
         if not key_id or not self.db_path.is_file():
             raise KeyNotFoundError(f"no key {key_id}")
         conn = self._connect()
@@ -226,7 +238,7 @@ class UserStorage:
             if row is None:
                 raise KeyNotFoundError(f"no key {key_id}")
             plaintext = self.crypto.decrypt(row["encrypted_key"], context=self._aad())
-            return self._row_to_stored(row), plaintext
+            return KeyForTest(key_id, row["provider"], row["encrypted_key"], plaintext)
         finally:
             conn.close()
 
@@ -243,6 +255,7 @@ class UserStorage:
 
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT COALESCE(MAX(position), 0) AS max_pos FROM provider_keys WHERE owner = ?",
                 (self.owner,),
@@ -263,12 +276,12 @@ class UserStorage:
                     now,
                 ),
             )
-            conn.commit()
             saved = conn.execute(
                 "SELECT * FROM provider_keys WHERE id = ? AND owner = ?",
                 (key_id, self.owner),
             ).fetchone()
             assert saved is not None
+            conn.commit()
             return self._row_to_stored(saved)
         finally:
             conn.close()
@@ -284,6 +297,7 @@ class UserStorage:
     ) -> StoredKey:
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM provider_keys WHERE id = ? AND owner = ?",
                 (key_id, self.owner),
@@ -337,12 +351,12 @@ class UserStorage:
             )
             if position is not None:
                 self._apply_position(conn, key_id, position)
-            conn.commit()
             updated = conn.execute(
                 "SELECT * FROM provider_keys WHERE id = ? AND owner = ?",
                 (key_id, self.owner),
             ).fetchone()
             assert updated is not None
+            conn.commit()
             return self._row_to_stored(updated)
         finally:
             conn.close()
@@ -356,6 +370,7 @@ class UserStorage:
     ) -> list[StoredKey]:
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT id FROM provider_keys WHERE owner = ? ORDER BY position ASC, created ASC",
                 (self.owner,),
@@ -388,8 +403,9 @@ class UserStorage:
                         "WHERE id = ? AND owner = ?",
                         (pos, now, item_id, self.owner),
                     )
-                conn.commit()
-            return self._fetch_all(conn)
+            ordered = self._fetch_all(conn)
+            conn.commit()
+            return ordered
         finally:
             conn.close()
 
@@ -409,32 +425,35 @@ class UserStorage:
         finally:
             conn.close()
 
-    def record_test_result(self, key_id: str, result: KeyCheckResult) -> StoredKey:
+    def record_test_result(self, credential: KeyForTest, result: KeyCheckResult) -> None:
         conn = self._connect()
         try:
             now = _now()
             cur = conn.execute(
                 "UPDATE provider_keys SET last_status = ?, last_message = ?, "
-                "discovered_models = ?, checked_at = ?, updated = ? WHERE id = ? AND owner = ?",
+                "discovered_models = ?, checked_at = ?, updated = ? WHERE id = ? AND owner = ? "
+                "AND provider = ? AND encrypted_key = ?",
                 (
                     result.status,
                     result.message,
                     json.dumps(list(result.models)),
                     now,
                     now,
-                    key_id,
+                    credential.id,
                     self.owner,
+                    credential.provider,
+                    credential.encrypted_key,
                 ),
             )
             if cur.rowcount == 0:
-                raise KeyNotFoundError(f"no key {key_id}")
+                exists = conn.execute(
+                    "SELECT 1 FROM provider_keys WHERE id = ? AND owner = ?",
+                    (credential.id, self.owner),
+                ).fetchone()
+                if exists is None:
+                    raise KeyNotFoundError(f"no key {credential.id}")
+                raise KeyChangedError
             conn.commit()
-            row = conn.execute(
-                "SELECT * FROM provider_keys WHERE id = ? AND owner = ?",
-                (key_id, self.owner),
-            ).fetchone()
-            assert row is not None
-            return self._row_to_stored(row)
         finally:
             conn.close()
 

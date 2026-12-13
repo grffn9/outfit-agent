@@ -8,9 +8,11 @@ import logging
 import re
 import shutil
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
+from threading import Barrier, Event
 from urllib.response import addinfourl
 
 import pytest
@@ -596,6 +598,7 @@ def test_full_key_lifecycle_masking_log_redaction_and_cross_user_isolation(
 
         bob_tok = csrf_token(client, bob_hdrs)
         assert client.get(f"/keys/{ant_id}", headers=bob_hdrs).status_code == 404
+        assert client.get(f"/keys?notice=tested&key={ant_id}", headers=bob_hdrs).status_code == 404
         for method, path, data in (
             ("POST", f"/keys/{ant_id}", {"provider": "openai", "model": "x"}),
             ("POST", f"/keys/{ant_id}/test", {}),
@@ -645,3 +648,61 @@ def test_user_storage_key_validation_errors(tmp_path: Path):
         alice.add_key("openai", "line1\nline2")
     with pytest.raises(KeyValidationError):
         alice.add_key("openai", "sk-valid-key-123", model="x" * 201)
+
+
+def test_concurrent_adds_assign_distinct_priorities(tmp_path):
+    store = WebStorage(tmp_path, SecretBox(SECRET)).for_user(Identity(kind="user", email=ALICE))
+    workers = 8
+    ready = Barrier(workers)
+
+    def add(index):
+        ready.wait(timeout=10)
+        return store.add_key("openai", f"credential-{index}").position
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        positions = list(pool.map(add, range(workers)))
+    assert sorted(positions) == [key.position for key in store.list_keys()] == list(range(1, 9))
+
+
+@pytest.mark.parametrize("change", ["replace", "provider", "delete"])
+def test_in_flight_check_discards_result_after_key_change(tmp_path, change):
+    started, finish = Event(), Event()
+
+    def slow_provider(url, headers, timeout):
+        assert headers["Authorization"] == "Bearer original"
+        started.set()
+        assert finish.wait(timeout=10)
+        return 200, b'{"data":[{"id":"stale-model"}]}'
+
+    rsa = Key("k1")
+    client, _, _ = _make_client(tmp_path, rsa, slow_provider)
+    headers = {**as_user(rsa, ALICE), "Origin": ORIGIN}
+    form = {"csrf_token": csrf_token(client, headers)}
+    saved = client.post(
+        "/keys", headers=headers, data={**form, "provider": "openai", "api_key": "original"}
+    )
+    (key_id,) = _extract_key_ids(saved.text)
+    path = f"/keys/{key_id}"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        checking = pool.submit(client.post, f"{path}/test", headers=headers, data=form)
+        try:
+            assert started.wait(timeout=10)
+            if change == "delete":
+                changed = client.post(f"{path}/delete", headers=headers, data=form)
+            else:
+                fields = (
+                    {"provider": "openrouter"}
+                    if change == "provider"
+                    else {"api_key": "replacement"}
+                )
+                changed = client.post(path, headers=headers, data={**form, **fields})
+            assert changed.status_code == 200
+        finally:
+            finish.set()
+        assert checking.result().status_code == (404 if change == "delete" else 409)
+
+    page = client.get("/keys", headers=headers)
+    assert page.status_code == 200
+    assert "Verified" not in page.text and "stale-model" not in page.text
+    assert (key_id in page.text) == (change != "delete")

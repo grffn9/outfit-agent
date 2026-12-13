@@ -46,7 +46,14 @@ from .web_ai import (
     key_format_warning,
     load_catalog,
 )
-from .web_store import KeyNotFoundError, KeyValidationError, StoredKey, UserStorage, WebStorage
+from .web_store import (
+    KeyChangedError,
+    KeyNotFoundError,
+    KeyValidationError,
+    StoredKey,
+    UserStorage,
+    WebStorage,
+)
 
 log = logging.getLogger("outfit_agent.web")
 
@@ -511,11 +518,17 @@ browser.</p>
             return forbidden()
         store = self._user_storage(identity)
         keys = await run_in_threadpool(store.list_keys)
-        notice_html = self._notice_banner(request, keys)
+        notice = request.query_params.get("notice", "").strip()
+        key_id = request.query_params.get("key")
+        item = None
+        if key_id is not None or notice == "tested":
+            item = next((key for key in keys if key.id == key_id), None)
+            if item is None:
+                return not_found()
+        notice_html = self._notice_banner(notice, item)
         return self._render_keys_page(request, keys, notice_html=notice_html)
 
-    def _notice_banner(self, request: Request, keys: list[StoredKey]) -> str:
-        notice = (request.query_params.get("notice") or "").strip()
+    def _notice_banner(self, notice: str, match: StoredKey | None) -> str:
         if notice == "added":
             return '<p class="card ok" role="status">Provider key saved (encrypted at rest).</p>'
         if notice == "added_warn":
@@ -530,11 +543,7 @@ browser.</p>
             return '<p class="card ok" role="status">Provider fallback order updated.</p>'
         if notice == "removed":
             return '<p class="card ok" role="status">Provider key removed.</p>'
-        if notice == "tested":
-            key_id = (request.query_params.get("key") or "").strip()
-            match = next((k for k in keys if k.id == key_id), None)
-            if match is None:
-                return ""
+        if notice == "tested" and match:
             spec = self.catalog.get(match.provider)
             css_cls = (
                 "ok"
@@ -710,19 +719,26 @@ browser.</p>
         key_id = request.path_params.get("key_id", "")
         store = self._user_storage(identity)
         try:
-            item, plaintext = await run_in_threadpool(store.decrypt_key, key_id)
+            credential = await run_in_threadpool(store.decrypt_key, key_id)
+            with self.redactor.protect(credential.plaintext):
+                result = await run_in_threadpool(
+                    check_provider_key,
+                    credential.provider,
+                    credential.plaintext,
+                    catalog=self.catalog,
+                    http_get=self.http_get,
+                )
+                await run_in_threadpool(store.record_test_result, credential, result)
         except KeyNotFoundError:
             return not_found()
-
-        with self.redactor.protect(plaintext):
-            result = await run_in_threadpool(
-                check_provider_key,
-                item.provider,
-                plaintext,
-                catalog=self.catalog,
-                http_get=self.http_get,
+        except KeyChangedError:
+            return self.render(
+                request,
+                "Provider key changed",
+                '<p>The key changed during verification. <a href="/keys">Return to AI keys</a> '
+                "to test the current key.</p>",
+                status_code=409,
             )
-        await run_in_threadpool(store.record_test_result, key_id, result)
         return RedirectResponse(
             f"/keys?notice=tested&key={key_id}",
             status_code=303,
