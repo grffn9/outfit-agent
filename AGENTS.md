@@ -43,7 +43,8 @@ Google); offline rules take over when none answers.
   uploaded `.ics` files, read-only Google/Microsoft OAuth) and a day's events for picks,
   `web_calendar_pages.py` the calendar pages and OAuth callbacks, `web_shop.py` per-user web
   shopping sessions, find verdicts, find photos and checked online links, `web_shop_pages.py` the
-  shopping pages, `access.py` the Cloudflare Access gate in front of every web route,
+  shopping pages, `web_trips.py` per-user web trip packing (forecast or past years' weather) and
+  saved trips, `web_trip_pages.py` the trip pages, `access.py` the Cloudflare Access gate in front of every web route,
   `csrf.py` web form tokens and same-origin checks.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and
   shopping sessions.

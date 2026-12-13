@@ -318,8 +318,8 @@ own search page couldn't be checked, the search link is a web search of just tha
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
 city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
 personal AI provider keys, `/closet` for each user's own clothes, `/calendars` for each user's
-own calendars, daily outfits at `/today`, `/with` and `/history`, and shopping at `/shop`; trips
-still live in the CLI.
+own calendars, daily outfits at `/today`, `/with` and `/history`, shopping at `/shop` and trip
+packing at `/trips`.
 
 Daily outfits use the same picker as `outfit today`: your available items, the weather at your
 saved location in your units, your style, fit, warmth, color and notes preferences, and what you
@@ -382,6 +382,21 @@ the same code as `outfit shop`:
   page on the store's site is kept. Untick **Find specific products** to get store searches only.
 - Sessions, verdicts and find photos are kept per user, at random URLs, so another user's link
   answers 404. **Delete this shopping session** removes it and its photos.
+
+In `/trips` (also `/pack`) each user plans trips with their own closet, preferences and keys,
+using the same code as `outfit pack`:
+
+- give where you're going, the first and last day (up to 31 days, starting within a year), your
+  plans and, if you like, a style, and tick **Carry-on only** to pack light;
+- the weather is the destination's forecast for days within Open-Meteo's 16-day horizon, and the
+  median of the same dates over the last 5 years (from the Open-Meteo archive) for days beyond it,
+  so a trip more than 16 days out is planned on typical weather, and the page says which it used;
+- you get what to pack, what to wear on the way, an outfit for each day with its weather, and
+  what your closet is missing for your plans. The model's answer is checked like the CLI's (only
+  closet IDs, only trip days, everything worn is packed or worn on the way), with the offline
+  rules taking over when no key answers;
+- trips are kept per user at random URLs, so another user's trip link answers 404. Open a saved
+  trip from the list to see it again, or **Delete this trip**.
 
 In `/calendars` each user adds their own calendars, and every pick (on demand, re-pick, from
 items with you, and the morning pick) reads that day's events from all of them, recurring ones
