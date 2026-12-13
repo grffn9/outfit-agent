@@ -317,8 +317,26 @@ own search page couldn't be checked, the search link is a web search of just tha
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
 city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
-personal AI provider keys, and `/closet` for each user's own clothes; daily picks, trips and
-shopping still live in the CLI.
+personal AI provider keys, `/closet` for each user's own clothes, and daily outfits at
+`/today`, `/with` and `/history`; trips and shopping still live in the CLI.
+
+Daily outfits use the same picker as `outfit today`: your available items, the weather at your
+saved location in your units, your style, fit, warmth, color and notes preferences, and what you
+wore recently (a top or dress worn in the last few days is avoided when another fits). Your own
+saved keys are tried in your fallback order, every answer is checked against your closet, and
+with no key, or when every provider fails, the offline rules pick and the page says so.
+
+- `/today` shows the day's outfit. Once you have saved your settings, a pick is made at or after
+  your morning time in your timezone, by a background job while the server runs or when you
+  open the page, whichever comes first; a day that already has an outfit never gets a second
+  one. **Pick today's outfit** picks on demand, **Re-pick** swaps it for a different one, and
+  **Pick for a day** picks for up to 15 days ahead.
+- **Wore this** confirms the outfit, **Skip this day** keeps it from counting as worn, and
+  **Wore something else?** logs what you actually had on instead (up to 60 days back).
+- `/with` picks from only the items you choose or type (like `outfit with`), and can save the
+  result as the day's outfit.
+- `/history` lists your picks, worn outfits and skipped days. Each outfit has a random URL, so
+  another user's link answers 404.
 
 In `/closet` you can:
 
