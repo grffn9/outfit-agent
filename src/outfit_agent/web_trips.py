@@ -71,6 +71,10 @@ NO_KEY_NOTE = (
     "No personal AI key is saved, so the offline rules packed this. Add one under AI keys for "
     "packing that reads your plans."
 )
+KEY_ERROR_NOTE = (
+    "Your saved AI keys couldn't be read with this server's APP_SECRET_KEY, so the offline rules "
+    "packed this. Re-save them under AI keys to use AI packing."
+)
 FAILED_NOTE = "Your AI keys didn't give a usable answer, so the offline rules packed this."
 NO_WEATHER_NOTE = (
     "The weather for these dates was unavailable, so this plan doesn't account for it."
@@ -274,12 +278,12 @@ class UserTrips:
         with self._db() as closet:
             return {it.id: it for it in closet.items(None)}
 
-    def _credentials(self) -> list[UserCredential]:
+    def _credentials(self) -> tuple[list[UserCredential], bool]:
         try:
-            return self.store.credentials()
+            return self.store.credentials(), False
         except Exception as e:  # a key saved under another APP_SECRET_KEY can't be read
             log.warning("Saved AI keys could not be decrypted (%s); using offline rules", e)
-            return []
+            return [], True
 
     def _guard(self, keys: list[UserCredential]) -> AbstractContextManager:
         if self.redactor is None or not keys:
@@ -350,13 +354,18 @@ class UserTrips:
             profile=context.profile_text(),
             style=style,
         )
-        keys = self._credentials()
+        keys, key_error = self._credentials()
         chain, skipped = user_chain(keys, self.catalog, post=self.llm_post)
         with self._guard(keys):
             plan = plan_trip(trip, items, history, chain)
         notes: list[str] = []
         if plan.source == "rules":
-            notes.append(NO_KEY_NOTE if chain is None else FAILED_NOTE)
+            if key_error:
+                notes.append(KEY_ERROR_NOTE)
+            elif chain is None:
+                notes.append(NO_KEY_NOTE)
+            else:
+                notes.append(FAILED_NOTE)
         if skipped:
             notes.append(f"Skipped saved providers that can't be used here: {', '.join(skipped)}.")
         if weather_note:

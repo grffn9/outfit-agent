@@ -24,6 +24,7 @@ from outfit_agent.web_closet import UserCloset
 from outfit_agent.web_store import WebStorage
 from outfit_agent.web_trips import (
     FAILED_NOTE,
+    KEY_ERROR_NOTE,
     NO_KEY_NOTE,
     NO_WEATHER_NOTE,
     Trips,
@@ -151,8 +152,8 @@ def wx() -> FakeWeather:
     return FakeWeather()
 
 
-def _app(tmp_path, data_dir, rsa_key, llm_post, weather_get) -> TestClient:
-    env = good_env(APP_SECRET_KEY=SECRET, OUTFIT_WEB_DATA=str(data_dir))
+def _app(tmp_path, data_dir, rsa_key, llm_post, weather_get, *, secret: str = SECRET) -> TestClient:
+    env = good_env(APP_SECRET_KEY=secret, OUTFIT_WEB_DATA=str(data_dir))
     settings = web.load_settings(env, root=tmp_path)
     keys = SigningKeys(settings.access.certs_url, fetch=FakeCerts(rsa_key))
     app = web.create_app(
@@ -457,6 +458,29 @@ def test_without_a_key_trips_use_the_offline_rules(client, rsa_key, data_dir, pr
     assert providers.calls == []
     assert html.escape(NO_KEY_NOTE) in page and "Packed by the offline rules" in page
     assert "forecast" in wx.services()
+
+
+def test_undecryptable_key_reports_key_error_instead_of_missing_key(
+    tmp_path, rsa_key, data_dir, providers, wx
+):
+    _seed(data_dir, key=True)
+    # Re-open the app with a different APP_SECRET_KEY so the saved key cannot be decrypted.
+    alice = as_user(rsa_key)
+    start, end = _today() + timedelta(days=1), _today() + timedelta(days=3)
+    with _app(
+        tmp_path,
+        data_dir,
+        rsa_key,
+        providers,
+        wx,
+        secret="a-different-secret-key-at-least-32-characters",
+    ) as other_client:
+        res = _plan(other_client, alice, start, end)
+        page = other_client.get(_trip_url(res), headers=alice).text
+    assert providers.calls == []
+    assert html.escape(KEY_ERROR_NOTE) in page
+    assert html.escape(NO_KEY_NOTE) not in page
+    assert "Packed by the offline rules" in page
 
 
 def test_without_weather_the_trip_is_still_planned_with_a_note(
