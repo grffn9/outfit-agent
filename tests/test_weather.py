@@ -329,13 +329,13 @@ def test_trip_uses_forecast_then_past_years():
     def get(url, params=None):
         calls.append((url, params["start_date"], params["end_date"]))
         if "archive" in url:
-            n = (
-                date.fromisoformat(params["end_date"]) - date.fromisoformat(params["start_date"])
-            ).days + 1
-            year = int(params["start_date"][:4])
+            archive_start = date.fromisoformat(params["start_date"])
+            archive_end = date.fromisoformat(params["end_date"])
+            n = (archive_end - archive_start).days + 1
+            year = archive_start.year
             return {
                 "daily": {
-                    "time": [f"d{i}" for i in range(n)],
+                    "time": [(archive_start + timedelta(days=i)).isoformat() for i in range(n)],
                     "temperature_2m_max": [30 + (2025 - year)] * n,
                     "temperature_2m_min": [20] * n,
                     "apparent_temperature_max": [25] * n,
@@ -373,6 +373,36 @@ def test_trip_uses_forecast_then_past_years():
     assert calls[0][1:] == ("2026-12-06", "2026-12-07")
     assert ("https://archive-api.open-meteo.com/v1/archive", "2025-12-08", "2025-12-09") in calls
     assert "based on past years" in days[3].line()
+
+
+def test_archive_weather_matches_each_trip_date_across_leap_day():
+    start, end, today = date(2028, 2, 28), date(2028, 3, 1), date(2027, 3, 2)
+    highs = {(2, 28): 40.0, (2, 29): 45.0, (3, 1): 50.0, (3, 2): 60.0}
+    archive_windows = []
+
+    def get(url, params):
+        assert url == weather.ARCHIVE_URL
+        first = date.fromisoformat(params["start_date"])
+        last = date.fromisoformat(params["end_date"])
+        archive_windows.append((first, last))
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        return {
+            "daily": {
+                "time": [day.isoformat() for day in days],
+                "temperature_2m_max": [highs[day.month, day.day] for day in days],
+                "precipitation_sum": [0.2 if day.day == 29 else 0.0 for day in days],
+            }
+        }
+
+    days = weather.trip_weather(
+        weather.Place("Burlington, VT", 44.5, -73.2), start, end, today, get=get
+    )
+    assert archive_windows[0] == (date(2027, 2, 28), date(2027, 3, 1))
+    assert [(day.day, day.temp_high, day.precip_chance) for day in days] == [
+        ("2028-02-28", 40.0, 0),
+        ("2028-02-29", 40.0, 20),
+        ("2028-03-01", 50.0, 0),
+    ]
 
 
 def test_distant_trip_uses_most_recent_observed_archive_years():
