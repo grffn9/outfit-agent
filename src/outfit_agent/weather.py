@@ -442,7 +442,7 @@ def trip_weather(
     if start <= horizon:
         days += _forecast_days(place, max(start, today), min(end, horizon), get)
     if end > horizon:
-        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get)
+        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get, today=today)
     for d in days:
         d.units = units
     return days
@@ -503,11 +503,22 @@ def _years_back(day: date, years: int) -> date:
         return day.replace(year=day.year - years, day=28)
 
 
-def _typical_days(place: Place, start: date, end: date, get: Getter) -> list[DayWeather]:
-    """Median of the same dates over the last CLIMATE_YEARS years."""
+def _first_observed_back(start: date, length: int, today: date) -> int:
+    """Smallest year offset >= 1 whose entire [s, s + length - 1] window is before `today`."""
+    back = max(1, start.year - today.year)
+    while _years_back(start, back) + timedelta(days=length - 1) >= today:
+        back += 1
+    return back
+
+
+def _typical_days(
+    place: Place, start: date, end: date, get: Getter, today: date | None = None
+) -> list[DayWeather]:
+    """Median of the same dates over the last CLIMATE_YEARS observed years."""
     length = (end - start).days + 1
+    first_back = 1 if today is None else _first_observed_back(start, length, today)
     samples: list[list[dict]] = [[] for _ in range(length)]
-    for back in range(1, CLIMATE_YEARS + 1):
+    for back in range(first_back, first_back + CLIMATE_YEARS):
         s = _years_back(start, back)
         params = {
             "latitude": place.lat,

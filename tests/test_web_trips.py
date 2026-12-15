@@ -112,6 +112,8 @@ class FakeWeather:
         days = _days(start, end)
         n = len(days)
         archive = url == weather.ARCHIVE_URL
+        if archive and end >= _today():
+            raise FetchError("HTTP 400 from open-meteo archive: future dates have no observations")
         daily = {
             "time": days,
             "temperature_2m_max": [36.0 if archive else 58.0] * n,
@@ -322,8 +324,33 @@ def test_trip_over_a_year_away_uses_archive_weather(client, rsa_key, data_dir, p
     services = wx.services()
     assert "forecast" not in services
     assert services.count("archive") == weather.CLIMATE_YEARS
+    for url_called, params in wx.calls:
+        if url_called == weather.ARCHIVE_URL:
+            assert date.fromisoformat(params["end_date"]) < _today()
     page = client.get(url, headers=alice).text
     assert "typical for these dates, from past years" in page
+    assert html.escape(NO_WEATHER_NOTE) not in page
+
+
+def test_trip_six_years_away_uses_observed_archive_weather(
+    client, rsa_key, data_dir, providers, wx
+):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    start = _today() + timedelta(days=365 * 6 + 10)
+    end = start + timedelta(days=2)
+    providers.answer = pack_answer(start, end, missing=[])
+    url = _trip_url(_plan(client, alice, start, end, plans="eclipse trip"))
+
+    services = wx.services()
+    assert "forecast" not in services
+    assert services.count("archive") == weather.CLIMATE_YEARS
+    for url_called, params in wx.calls:
+        if url_called == weather.ARCHIVE_URL:
+            assert date.fromisoformat(params["end_date"]) < _today()
+    page = client.get(url, headers=alice).text
+    assert "typical for these dates, from past years" in page
+    assert html.escape(NO_WEATHER_NOTE) not in page
 
 
 def test_feb_29_trip_uses_feb_28_in_non_leap_archive_years(
@@ -331,7 +358,8 @@ def test_feb_29_trip_uses_feb_28_in_non_leap_archive_years(
 ):
     _seed(data_dir)
     alice = as_user(rsa_key)
-    cutoff = _today() + timedelta(days=weather.FORECAST_HORIZON + 1)
+    today = _today()
+    cutoff = today + timedelta(days=weather.FORECAST_HORIZON + 1)
     leap_year = next(
         y
         for y in range(cutoff.year, cutoff.year + 9)
@@ -341,12 +369,13 @@ def test_feb_29_trip_uses_feb_28_in_non_leap_archive_years(
     providers.answer = pack_answer(start, end, missing=[])
     _trip_url(_plan(client, alice, start, end))
 
+    latest_year = today.year if date(today.year, 3, 1) < today else today.year - 1
     archive_starts = {
         params["start_date"] for url, params in wx.calls if url == weather.ARCHIVE_URL
     }
     assert archive_starts == {
         date(yr, 2, 29).isoformat() if calendar.isleap(yr) else date(yr, 2, 28).isoformat()
-        for yr in range(leap_year - weather.CLIMATE_YEARS, leap_year)
+        for yr in range(latest_year - weather.CLIMATE_YEARS + 1, latest_year + 1)
     }
 
 

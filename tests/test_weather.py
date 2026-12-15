@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -373,3 +373,52 @@ def test_trip_uses_forecast_then_past_years():
     assert calls[0][1:] == ("2026-12-06", "2026-12-07")
     assert ("https://archive-api.open-meteo.com/v1/archive", "2025-12-08", "2025-12-09") in calls
     assert "based on past years" in days[3].line()
+
+
+def test_distant_trip_uses_most_recent_observed_archive_years():
+    today = date(2026, 12, 15)
+    calls = []
+
+    def get(url, params=None):
+        assert url == weather.ARCHIVE_URL
+        s = date.fromisoformat(params["start_date"])
+        e = date.fromisoformat(params["end_date"])
+        assert e < today
+        calls.append((s.isoformat(), e.isoformat()))
+        n = (e - s).days + 1
+        return {
+            "daily": {
+                "time": [(s + timedelta(days=i)).isoformat() for i in range(n)],
+                "temperature_2m_max": [78.0] * n,
+                "temperature_2m_min": [62.0] * n,
+                "apparent_temperature_max": [80.0] * n,
+                "apparent_temperature_min": [62.0] * n,
+                "precipitation_sum": [0.0] * n,
+                "snowfall_sum": [0.0] * n,
+                "wind_speed_10m_max": [8.0] * n,
+                "weather_code": [0] * n,
+            }
+        }
+
+    # Six years ahead in July: 2026-07 is already observed; Dec 2026 is not yet observed.
+    july = weather.trip_weather(
+        weather.Place("Burlington, VT", 44.5, -73.2),
+        date(2032, 7, 1),
+        date(2032, 7, 3),
+        today,
+        get=get,
+    )
+    assert [d.day for d in july] == ["2032-07-01", "2032-07-02", "2032-07-03"]
+    assert all(d.typical for d in july)
+    assert calls == [(f"{yr}-07-01", f"{yr}-07-03") for yr in range(2026, 2021, -1)]
+
+    calls.clear()
+    new_year = weather.trip_weather(
+        weather.Place("Burlington, VT", 44.5, -73.2),
+        date(2032, 12, 30),
+        date(2033, 1, 2),
+        today,
+        get=get,
+    )
+    assert len(new_year) == 4 and all(d.typical for d in new_year)
+    assert calls == [(f"{yr}-12-30", f"{yr + 1}-01-02") for yr in range(2025, 2020, -1)]
