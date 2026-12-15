@@ -63,7 +63,6 @@ PACK_STATUSES = ("available", "laundry")  # what can come along, as the CLI coun
 MAX_DESTINATION = 100
 MAX_PLANS = 500
 MAX_DAYS = 31  # as in `outfit pack`
-MAX_AHEAD = 366  # days from today a trip may start
 MAX_TRIPS = 50  # shown on the trips page, newest first
 FORECAST_DAYS = weather.FORECAST_HORIZON + 1  # today and the days after it Open-Meteo forecasts
 _REF = re.compile(r"[0-9a-f]{16}")
@@ -122,8 +121,6 @@ def parse_trip_day(value: object, name: str, label: str) -> date:
 def check_dates(start: date, end: date, today: date) -> None:
     if start < today:
         raise TripInputError("The trip has to start today or later.", "start")
-    if start > today + timedelta(days=MAX_AHEAD):
-        raise TripInputError("Trips can be planned up to a year ahead.", "start")
     if end < start:
         raise TripInputError("The trip has to end on or after the day it starts.", "end")
     if (end - start).days + 1 > MAX_DAYS:

@@ -386,7 +386,7 @@ the same code as `outfit shop`:
 In `/trips` (also `/pack`) each user plans trips with their own closet, preferences and keys,
 using the same code as `outfit pack`:
 
-- give where you're going, the first and last day (up to 31 days, starting within a year), your
+- give where you're going, the first and last day (up to 31 days), your
   plans and, if you like, a style, and tick **Carry-on only** to pack light;
 - the weather is the destination's forecast for days within Open-Meteo's 16-day horizon, and the
   median of the same dates over the last 5 years (from the Open-Meteo archive) for days beyond it,

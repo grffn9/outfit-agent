@@ -5,6 +5,7 @@ nothing touches the network or the user's `data/`."""
 
 from __future__ import annotations
 
+import calendar
 import html
 import json
 import logging
@@ -294,8 +295,14 @@ def test_far_trip_uses_past_years_weather_from_the_archive(
     assert "forecast" not in services  # beyond 16 days: never the forecast
     assert services.count("archive") == weather.CLIMATE_YEARS
     for _, params in (c for c in wx.calls if c[0] == weather.ARCHIVE_URL):
-        assert params["start_date"][5:] == start.isoformat()[5:]  # the same dates, past years
-        assert int(params["start_date"][:4]) < start.year
+        yr = int(params["start_date"][:4])
+        assert yr < start.year
+        expected = (
+            date(yr, 2, 28)
+            if (start.month, start.day) == (2, 29) and not calendar.isleap(yr)
+            else start.replace(year=yr)
+        )
+        assert params["start_date"] == expected.isoformat()  # the same dates, past years
     prompt = _prompt(providers.calls[0])
     assert "based on past years" in prompt
 
@@ -303,6 +310,44 @@ def test_far_trip_uses_past_years_weather_from_the_archive(
     assert "typical for these dates, from past years" in page
     assert "based on past years" in page
     assert "Your closet covers this trip." in page
+
+
+def test_trip_over_a_year_away_uses_archive_weather(client, rsa_key, data_dir, providers, wx):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    start = _today() + timedelta(days=367)
+    providers.answer = pack_answer(start, start, missing=[])
+    url = _trip_url(_plan(client, alice, start, start, plans="anniversary dinner"))
+
+    services = wx.services()
+    assert "forecast" not in services
+    assert services.count("archive") == weather.CLIMATE_YEARS
+    page = client.get(url, headers=alice).text
+    assert "typical for these dates, from past years" in page
+
+
+def test_feb_29_trip_uses_feb_28_in_non_leap_archive_years(
+    client, rsa_key, data_dir, providers, wx
+):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    cutoff = _today() + timedelta(days=weather.FORECAST_HORIZON + 1)
+    leap_year = next(
+        y
+        for y in range(cutoff.year, cutoff.year + 9)
+        if calendar.isleap(y) and date(y, 2, 29) >= cutoff
+    )
+    start, end = date(leap_year, 2, 29), date(leap_year, 3, 1)
+    providers.answer = pack_answer(start, end, missing=[])
+    _trip_url(_plan(client, alice, start, end))
+
+    archive_starts = {
+        params["start_date"] for url, params in wx.calls if url == weather.ARCHIVE_URL
+    }
+    assert archive_starts == {
+        date(yr, 2, 29).isoformat() if calendar.isleap(yr) else date(yr, 2, 28).isoformat()
+        for yr in range(leap_year - weather.CLIMATE_YEARS, leap_year)
+    }
 
 
 def test_trip_across_the_horizon_mixes_forecast_and_past_years(
