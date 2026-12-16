@@ -311,6 +311,162 @@ area each have their own store list and currency (`$`, `£`, `€`). Typical pri
 roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
 own search page couldn't be checked, the search link is a web search of just that store's site.
 
+### In a browser (early)
+
+`outfit web` starts the browser version, meant to run behind
+[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
+has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
+city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
+personal AI provider keys, `/closet` for each user's own clothes, `/calendars` for each user's
+own calendars, daily outfits at `/today`, `/with` and `/history`, shopping at `/shop` and trip
+packing at `/trips`.
+
+Daily outfits use the same picker as `outfit today`: your available items, the weather at your
+saved location in your units, your style, fit, warmth, color and notes preferences, and what you
+wore recently: a model answer that repeats a top or dress from the last few days, or a whole
+recent outfit, is sent back when the offline rules find another outfit that fits. Your own
+saved keys are tried in your fallback order, every answer is checked against your closet, and
+with no key, or when every provider fails, the offline rules pick and the page says so.
+
+- `/today` shows the day's outfit. Once you have saved your settings, a pick is made at or after
+  your morning time in your timezone, by a background job while the server runs or when you
+  open the page, whichever comes first; a day that already has an outfit never gets a second
+  one. If the server stops in the middle of a morning pick, it tries again about 15 minutes
+  later; if nothing in your closet suits the morning, it tries again an hour later or as soon
+  as your available items change. Morning picks are only made for emails still in
+  `ALLOWED_EMAILS` (or the `DEV_AUTH_EMAIL` user in development). **Pick today's outfit** picks
+  on demand, **Re-pick** swaps it for a different one (keeping the occasion you gave unless you
+  change it), and **Pick for a day** picks for up to 15 days ahead.
+- **Wore this** confirms the outfit (from its day on) and **Undo worn** takes that back,
+  **Skip this day** keeps it from counting as worn (also for a day with no outfit), and
+  **Wore something else?** logs what you actually had on instead (up to 60 days back). A day
+  logged as worn is never replaced by a pick; change it with **Wore something else?**.
+- A pick is only saved if the day and the items it chose are unchanged when it finishes: if you
+  skip the day, log it or move a chosen item to the laundry while your provider is answering,
+  nothing is overwritten and the page asks you to pick again.
+- `/with` picks from only the items you choose or type (like `outfit with`), and can save the
+  result as the day's outfit.
+- `/history` lists your picks, worn outfits and skipped days, 50 to a page, with totals for your
+  whole history. Each outfit has a random URL, so another user's link answers 404.
+
+In `/closet` you can:
+
+- add an item by hand (name, category, warmth, formality, colors, waterproof, notes and the tag
+  details). This never needs an AI key.
+- add from a photo: upload up to 3 JPEG, PNG or WebP photos of the item and its tags. Your saved
+  keys are tried in your fallback order (Anthropic, OpenAI, Gemini and OpenRouter keys can read
+  photos; GitHub Copilot keys are skipped), and the answer goes through the same field checks as
+  `outfit add`. You see the proposal as an editable form and nothing is saved until you press
+  **Save to closet**; **Discard** deletes the upload. With no usable key, or when every provider
+  fails, you get the same form empty, with the photo still attached. HEIC photos are refused with
+  how to get a JPEG instead.
+- open an item to edit its details, add notes, and set its status to `available`, `laundry`,
+  `away` or `retired`, and mark everything in the laundry clean in one go.
+
+In `/shop` (also `/shopping`) each user shops with their own closet, preferences and keys, using
+the same code as `outfit shop`:
+
+- **Shop in person**: give a budget and the stores you're going to (and, if you like, what you
+  want and the style you're going for). You get a plan for what your closet is missing at those
+  stores, checked like the CLI's (only the stores you named, only closet IDs, within the budget),
+  with the offline rules taking over when no key answers. A pick whose pairings make one outfit
+  with it is shown as **Wear it with**.
+- **Found something?** In the session, describe a find with its price, add a JPEG, PNG or WebP
+  photo of it or its tag, or both. You get a buy, maybe or skip verdict, checked against your
+  closet, that weighs what you have left; anything over that is a skip. **I bought it** takes the
+  price off the budget, and **Not bought after all** puts it back.
+- **Shop online**: give a budget and what you want. Picks come from the stores for your saved
+  country, through your keys' web search (Anthropic, OpenAI and Gemini keys can search). Every
+  product link is checked before it is shown: a link off the store's own site is dropped, a dead
+  page (404, 410 or a "not found" page) is replaced with a search on the store's site, and a live
+  page on the store's site is kept. Untick **Find specific products** to get store searches only.
+- Sessions, verdicts and find photos are kept per user, at random URLs, so another user's link
+  answers 404. **Delete this shopping session** removes it and its photos.
+
+In `/trips` (also `/pack`) each user plans trips with their own closet, preferences and keys,
+using the same code as `outfit pack`:
+
+- give where you're going, the first and last day (up to 31 days), your
+  plans and, if you like, a style, and tick **Carry-on only** to pack light;
+- the weather is the destination's forecast for days within Open-Meteo's 16-day horizon, and the
+  median of the same dates over the last 5 years (from the Open-Meteo archive) for days beyond it,
+  so a trip more than 16 days out is planned on typical weather, and the page says which it used;
+- you get what to pack, what to wear on the way, an outfit for each day with its weather, and
+  what your closet is missing for your plans. The model's answer is checked like the CLI's (only
+  closet IDs, only trip days, everything worn is packed or worn on the way), with the offline
+  rules taking over when no key answers;
+- trips are kept per user at random URLs, so another user's trip link answers 404. Open a saved
+  trip from the list to see it again, or **Delete this trip**.
+
+In `/calendars` each user adds their own calendars, and every pick (on demand, re-pick, from
+items with you, and the morning pick) reads that day's events from all of them, recurring ones
+included. The outfit page lists the events it was picked for under **On your calendar**.
+
+- **Connect Google Calendar** and **Connect Microsoft Outlook** send you to the provider's own
+  sign-in page and ask only for read-only access: the `https://www.googleapis.com/auth/calendar.readonly`
+  scope from Google, and `Calendars.Read` (plus `offline_access`, for a refresh token) from
+  Microsoft. The flow uses PKCE and a one-time `state` that is stored for your account only and
+  expires after 10 minutes, so a callback that was forged, reused, started by someone else or
+  cancelled saves nothing. Access tokens are refreshed when they expire, and **Disconnect**
+  deletes the saved tokens (Google's are also revoked), so nothing more is imported.
+- **Add a private ICS link** takes the secret address your calendar publishes (`https://` or
+  `webcal://`). **Upload a calendar file** takes an exported `.ics` file of up to 1 MB. Both are
+  read with `icalendar` and `recurring-ical-events`; **Remove** stops imports.
+- Links, uploaded files and OAuth tokens are encrypted at rest with `APP_SECRET_KEY`, bound to
+  their owner. Pages show a link as its host followed by `••••••••` and tokens masked, and logs
+  name at most the host.
+- Event titles and places are written by whoever sent the invite, so they are cut to one short
+  line each, shown escaped, and given to the model as untrusted data with no tools; the answer is
+  still checked against your closet before it is saved.
+
+To turn on the Connect buttons, register an OAuth app with each provider and set its client ID
+and secret in `.env`:
+
+- **Google**: in Google Cloud console, enable the Google Calendar API, configure the consent
+  screen with the `calendar.readonly` scope, and create an OAuth client of type "Web
+  application" with the redirect URI `https://app.example.com/oauth/google/callback`. Set
+  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+- **Microsoft**: in Microsoft Entra admin center, register an app for "Accounts in any
+  organizational directory and personal Microsoft accounts", add the Web redirect URI
+  `https://app.example.com/oauth/microsoft/callback`, add the delegated Microsoft Graph
+  permission `Calendars.Read`, and create a client secret. Set `MICROSOFT_CLIENT_ID` and
+  `MICROSOFT_CLIENT_SECRET` (and `MICROSOFT_TENANT` to limit sign-ins to one tenant).
+- Set `APP_BASE_URL=https://app.example.com` so the redirect URIs use your public address. The
+  callbacks sit behind Cloudflare Access like every other route.
+
+Each user's closet and photos live in their own folder under `OUTFIT_WEB_DATA` (default
+`data/web`), separate from the CLI's `data/`. Item pages and photos use random URLs and are only
+served to their owner after the Access check, so another user's link answers 404.
+
+```bash
+uv run outfit web                      # APP_HOST/APP_PORT, default 127.0.0.1:8000
+uv run outfit web --host 0.0.0.0 --port 8080
+```
+
+It refuses to start unless `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `ALLOWED_EMAILS` and
+`APP_SECRET_KEY` are set (see `.env.example`). Every request, including the stylesheet and
+`/health`, must carry a valid `Cf-Access-Jwt-Assertion` from your Access team for an allowed email
+(or, for a service token, an allowed `common_name` in `ALLOWED_SERVICE_TOKENS`); anything else gets
+a plain 403. Forms carry a CSRF token and must be posted from the same site. To try it locally
+without Access, set `APP_ENV=development` and `DEV_AUTH_EMAIL=you@example.com`: every request is
+then signed in as that address, with a warning at startup. Never do that on a reachable server.
+
+#### Self-hosting
+
+[docs/self-hosting.md](docs/self-hosting.md) walks through running `outfit web` for real:
+
+- building the image locally with Docker Compose, creating `.env` from `.env.example`, and
+  checking that `docker compose ps` shows the `app` service `(healthy)`;
+- a Cloudflare Tunnel whose public hostname `app.example.com` points at `http://app:<APP_PORT>`,
+  and a Cloudflare Access application with `CF_ACCESS_TEAM_DOMAIN=https://<team>.cloudflareaccess.com`,
+  `CF_ACCESS_AUD`, `ALLOWED_EMAILS` and `TUNNEL_TOKEN`;
+- allowlisted email one-time PIN sign-in, and optional TOTP MFA at an MFA-capable Access identity
+  provider (enrollment, recovery codes, disablement, the MFA challenge on later sign-ins, and
+  keeping MFA-enrolled users out of PIN-only access);
+- the read-only Google (`calendar.readonly`) and Microsoft Outlook (`Calendars.Read`) OAuth apps;
+- keeping user data on the named volume across container recreation, and backing it up and
+  restoring it together with `APP_SECRET_KEY`.
+
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
@@ -347,6 +503,9 @@ in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs 
 `outfit serve`), `OUTFIT_SERVE_CERT` and `OUTFIT_SERVE_KEY` (HTTPS for `outfit serve`) and
 `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
 `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
+`outfit web` reads `APP_ENV`, `APP_HOST`, `APP_PORT`, `APP_SECRET_KEY`, `CF_ACCESS_TEAM_DOMAIN`,
+`CF_ACCESS_AUD`, `ALLOWED_EMAILS`, `ALLOWED_SERVICE_TOKENS` and `DEV_AUTH_EMAIL` (see
+[In a browser](#in-a-browser-early)).
 
 ### Outside the US
 

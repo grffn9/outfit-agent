@@ -1,9 +1,11 @@
-"""`outfit` command line: daily pick, closet intake and edits, what-I-have, trips, shopping."""
+"""`outfit` command line: daily pick, closet intake and edits, what-I-have, trips, shopping,
+and `outfit web` for the browser app."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -11,7 +13,7 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import events, notify, render, schedule, serve, weather
+from . import events, notify, render, schedule, serve, weather, web
 from .config import PACKAGE_ROOT, Config, ConfigError, load_config
 from .db import Closet, Outfit
 from .http import FetchError
@@ -608,6 +610,23 @@ def cmd_schedule(args, cfg: Config, closet: Closet | None) -> None:
         raise CLIError(str(e)) from e
 
 
+def cmd_web(args, cfg: Config, closet: Closet | None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    try:
+        settings = web.load_settings(os.environ, root=cfg.root)
+    except web.WebConfigError as e:
+        raise CLIError(f"web app not started: {e}") from e
+    host = (args.host or os.environ.get("APP_HOST") or web.DEFAULT_HOST).strip()
+    port_text = str(args.port or os.environ.get("APP_PORT") or web.DEFAULT_PORT).strip()
+    if not port_text.isdigit() or not 0 < int(port_text) < 65536:
+        raise CLIError(f"APP_PORT should be a port number, got '{port_text}'")
+    web.run(settings, host, int(port_text))
+
+
 # ---- parser ------------------------------------------------------------------------------
 
 
@@ -679,6 +698,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", help="private address to listen on (default: this computer's)")
     sp.add_argument("--port", type=int, default=8787, help="port (default 8787)")
     sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("web", help="the browser app, behind Cloudflare Access")
+    sp.add_argument(
+        "--host", help=f"address to listen on (default: APP_HOST, else {web.DEFAULT_HOST})"
+    )
+    sp.add_argument("--port", type=int, help=f"port (default: APP_PORT, else {web.DEFAULT_PORT})")
+    sp.set_defaults(func=cmd_web, needs_db=False)
 
     sp = sub.add_parser("items", help="list the closet")
     sp.add_argument("--category", choices=list(CATEGORIES))

@@ -28,6 +28,18 @@ class FetchError(RuntimeError):
     pass
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Return the redirect response to the caller without issuing a second request."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+NO_REDIRECT_OPENER = urllib.request.build_opener(
+    NoRedirect, urllib.request.HTTPSHandler(context=TLS)
+)
+
+
 def request(
     url: str,
     data: bytes | None = None,

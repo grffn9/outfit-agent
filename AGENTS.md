@@ -22,6 +22,8 @@ Google); offline rules take over when none answers.
 - Acceptance tests: `uv run pytest acceptance/` (end-to-end charter checks; do not edit
   `acceptance/` or `.switchboard/app.json`)
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
+- Container: `docker compose build` (needs the sibling `../model-backends`, or set
+  `MODEL_BACKENDS_DIR`), `docker compose config --quiet`, `docker compose up -d` (reads `.env`)
 - Typecheck: no standalone typechecker is configured; keep static checks clean via
   `uv run ruff check .`.
 - CI: `.github/workflows/ci.yml` runs the tests on Windows, macOS and Linux and the lint and
@@ -35,7 +37,20 @@ Google); offline rules take over when none answers.
   verdicts, `links.py` product link checks, `weather.py` Open-Meteo and ZIP lookup,
   `events.py` ICS feeds, `llm.py` CLI and API backends, `render.py` text output, `notify.py` ntfy,
   `schedule.py` printed scheduler commands, `serve.py` phone intake page, `config.py` `.env`
-  settings.
+  settings, `web.py` `outfit web` startup checks and pages, `web_store.py` per-user web storage, keys and
+  preferences, `web_ai.py` provider catalog, key checks and the per-user model chain,
+  `web_closet.py` per-user web closet, photos and photo intake, `web_closet_pages.py` the closet
+  pages and photo routes, `web_outfits.py` per-user web picks, re-picks, subset picks, the morning
+  auto-pick, worn/skip logging and history, `web_outfit_pages.py` the outfit pages, `web_calendars.py` per-user calendar sources (ICS links,
+  uploaded `.ics` files, read-only Google/Microsoft OAuth) and a day's events for picks,
+  `web_calendar_pages.py` the calendar pages and OAuth callbacks, `web_shop.py` per-user web
+  shopping sessions, find verdicts, find photos and checked online links, `web_shop_pages.py` the
+  shopping pages, `web_trips.py` per-user web trip packing (forecast or past years' weather) and
+  saved trips, `web_trip_pages.py` the trip pages, `access.py` the Cloudflare Access gate in front of every web route,
+  `csrf.py` web form tokens and same-origin checks, `healthcheck.py` the container health probe
+  (any HTTP answer is healthy).
+- `Dockerfile`, `.dockerignore`, `compose.yaml`: the runtime-only web image, the app and the
+  `cloudflared` tunnel sidecar on a private bridge with the `outfit-data` volume.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and
   shopping sessions.
 
@@ -104,3 +119,5 @@ Google); offline rules take over when none answers.
 ## Learned conventions
 
 <!-- When an agent gets something wrong in this repo, add a one-line rule here so no agent repeats it. -->
+
+- Test web key redaction by emitting a credential from a request worker and checking what reaches the log handler.

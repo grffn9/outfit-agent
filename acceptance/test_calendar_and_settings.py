@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 import urllib.parse
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from .browser import BrowserSession, HttpResponse
 from .conftest import RunningWebApp, disk_contains_plaintext, stable_timezone
@@ -161,7 +162,8 @@ def test_private_ics_url_encryption_upload_and_untrusted_calendar_prompt_safety(
     mock_internet: MockInternetServer,
     alice: BrowserSession,
 ) -> None:
-    save_preferences(alice, location="10001", timezone=stable_timezone())
+    user_tz = stable_timezone()
+    save_preferences(alice, location="10001", timezone=user_tz)
     seed_basic_wardrobe(alice)
     add_provider_key(alice, provider="openai", api_key="sk-cal-safety-key")
 
@@ -226,7 +228,8 @@ def test_private_ics_url_encryption_upload_and_untrusted_calendar_prompt_safety(
     cal_page = _open_calendar_page(alice)
     upload_form = cal_page.find_form(has_file=True)
     assert upload_form is not None, "Expected an `.ics` file upload form on the calendars page"
-    today_compact = date.today().strftime("%Y%m%d")
+    # Floating times are read in the user's timezone, so "today" is the user's local day.
+    today_compact = datetime.now(ZoneInfo(user_tz)).date().strftime("%Y%m%d")
     uploaded_ics = (
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//UploadTest//EN\r\n"
         "BEGIN:VEVENT\r\nUID:uploaded-dinner@test\r\n"
