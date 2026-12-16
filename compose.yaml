@@ -1,0 +1,80 @@
+# `outfit web` behind a Cloudflare Tunnel. Nothing is published on the host: the only way in is
+# the tunnel, whose public hostname points at http://app:<APP_PORT> and sits behind Access.
+#
+#   cp .env.example .env    # fill in APP_SECRET_KEY, CF_ACCESS_*, ALLOWED_EMAILS, TUNNEL_TOKEN
+#   docker compose up -d --build
+#
+# Values come from `.env` (Compose reads it for the ${...} below). Only the variables listed
+# here reach the containers, so CLI-only settings such as model API keys stay out.
+
+name: outfit-agent
+
+services:
+  app:
+    build:
+      context: .
+      additional_contexts:
+        # The sibling checkout the web AI provider catalog comes from.
+        model-backends: ${MODEL_BACKENDS_DIR:-../model-backends}
+    image: outfit-agent-web:local
+    environment:
+      APP_ENV: production
+      APP_HOST: 0.0.0.0
+      APP_PORT: ${APP_PORT:-8000}
+      OUTFIT_WEB_DATA: /data/web
+      APP_SECRET_KEY: ${APP_SECRET_KEY:-}
+      CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
+      ALLOWED_SERVICE_TOKENS: ${ALLOWED_SERVICE_TOKENS:-}
+      APP_BASE_URL: ${APP_BASE_URL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      MICROSOFT_TENANT: ${MICROSOFT_TENANT:-common}
+    volumes:
+      # Per-user SQLite records, photos and files (OUTFIT_WEB_DATA=/data/web).
+      - outfit-data:/data
+    networks:
+      - private
+    # Healthy once the server answers HTTP at all (Access answers the probe with a 403).
+    healthcheck:
+      test: ["CMD", "python", "-m", "outfit_agent.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    command: tunnel --no-autoupdate run
+    environment:
+      # The tunnel's token from Zero Trust > Networks > Tunnels; cloudflared reads it from here.
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - private
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+networks:
+  private:
+    driver: bridge
+
+volumes:
+  outfit-data:
