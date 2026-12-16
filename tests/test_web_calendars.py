@@ -780,6 +780,44 @@ def test_injected_item_ids_from_calendar_text_are_rejected(
     assert entry is not None and "TOP-999" not in entry.outfit.items
 
 
+def test_uploaded_local_time_events_show_on_today_after_a_repick(
+    client, rsa_key, data_dir, net, providers
+):
+    zone = "Pacific/Kiritimati"  # UTC+14, so its day is often not the server's UTC day
+    _seed(data_dir, timezone=zone)
+    _storage(data_dir).add_key("openai", ALICE_KEY)
+    alice = as_user(rsa_key)
+    local_day = datetime.now(ZoneInfo(zone)).date()
+    day = local_day.strftime("%Y%m%d")
+    other = (local_day - timedelta(days=1)).strftime("%Y%m%d")
+    text = _ics(  # floating DTSTART/DTEND: wall-clock times in the user's own timezone
+        _vevent("g@t", "Uploaded Gala Dinner", f"{day}T190000", f"{day}T210000"),
+        _vevent("y@t", "Yesterday Brunch", f"{other}T110000", f"{other}T120000"),
+    )
+    res = client.post(
+        "/calendars/upload",
+        data={"csrf_token": _token(client, alice), "label": ""},
+        files={"calendar_file": ("events.ics", text.encode(), "text/calendar")},
+        headers={**alice, "Origin": ORIGIN},
+    )
+    assert res.status_code == 303
+    assert not _disk_has(data_dir, "Uploaded Gala Dinner")
+
+    first = _post(client, alice, "/today/pick", {"date": local_day.isoformat()})
+    assert first.status_code == 303
+    again = _post(client, alice, "/today/pick", {"date": local_day.isoformat(), "again": "1"})
+    assert again.status_code == 303 and "notice=repicked" in again.headers["location"]
+    for url in (again.headers["location"], "/today"):  # "/today" is the user's local day
+        page = client.get(url, headers=alice).text
+        assert "On your calendar" in page
+        assert "7:00 pm-9:00 pm Uploaded Gala Dinner" in page
+        assert "Yesterday Brunch" not in page
+    assert len(providers.calls) >= 2  # the pick and the re-pick both asked the model
+    for call in providers.calls:
+        assert "tools" not in call["body"]
+        assert "Uploaded Gala Dinner" in json.dumps(call["body"])
+
+
 def test_a_broken_calendar_never_stops_a_pick(client, rsa_key, data_dir, net):
     _seed(data_dir)
     alice = as_user(rsa_key)
