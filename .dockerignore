@@ -1,0 +1,31 @@
+# The image only needs pyproject.toml, uv.lock, README.md and src/ (see Dockerfile).
+# Never send secrets or your closet to the build.
+.env
+.env.*
+**/.env
+**/.env.*
+data/
+*.pem
+*.key
+*.crt
+
+.git
+.github
+.venv
+**/__pycache__
+**/*.py[oc]
+.pytest_cache
+.ruff_cache
+build/
+dist/
+*.egg-info
+
+tests/
+acceptance/
+.switchboard/
+.claude/
+.vscode/
+.idea/
+compose.yaml
+Dockerfile
+.dockerignore
