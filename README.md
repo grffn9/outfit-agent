@@ -451,6 +451,22 @@ a plain 403. Forms carry a CSRF token and must be posted from the same site. To 
 without Access, set `APP_ENV=development` and `DEV_AUTH_EMAIL=you@example.com`: every request is
 then signed in as that address, with a warning at startup. Never do that on a reachable server.
 
+#### Self-hosting
+
+[docs/self-hosting.md](docs/self-hosting.md) walks through running `outfit web` for real:
+
+- building the image locally with Docker Compose, creating `.env` from `.env.example`, and
+  checking that `docker compose ps` shows the `app` service `(healthy)`;
+- a Cloudflare Tunnel whose public hostname `app.example.com` points at `http://app:<APP_PORT>`,
+  and a Cloudflare Access application with `CF_ACCESS_TEAM_DOMAIN=https://<team>.cloudflareaccess.com`,
+  `CF_ACCESS_AUD`, `ALLOWED_EMAILS` and `TUNNEL_TOKEN`;
+- allowlisted email one-time PIN sign-in, and optional TOTP MFA at an MFA-capable Access identity
+  provider (enrollment, recovery codes, disablement, the MFA challenge on later sign-ins, and
+  keeping MFA-enrolled users out of PIN-only access);
+- the read-only Google (`calendar.readonly`) and Microsoft Outlook (`Calendars.Read`) OAuth apps;
+- keeping user data on the named volume across container recreation, and backing it up and
+  restoring it together with `APP_SECRET_KEY`.
+
 ### Options
 
 - `--date 2026-11-24` / `--date tomorrow` on `today`, `with`, `wore` and `skip`
