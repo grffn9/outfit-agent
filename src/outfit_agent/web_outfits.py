@@ -411,7 +411,14 @@ class UserOutfits:
     # ---- reading outfits -------------------------------------------------------------------------
 
     def _rows(
-        self, closet: Closet, where: str, params: tuple, limit: int, offset: int = 0
+        self,
+        closet: Closet,
+        where: str,
+        params: tuple,
+        limit: int,
+        offset: int = 0,
+        *,
+        commit: bool = True,
     ) -> list[OutfitEntry]:
         query = (
             "SELECT o.*, w.ref AS web_ref, w.origin AS web_origin, w.note AS web_note, "
@@ -429,7 +436,8 @@ class UserOutfits:
                 "VALUES (?, ?, ?, ?)",
                 [(outfit_id, self.owner, _new_ref(), _utc_now()) for outfit_id in missing],
             )
-            closet.conn.commit()
+            if commit:
+                closet.conn.commit()
             rows = closet.conn.execute(query, (self.owner, *params, limit, offset)).fetchall()
         return [
             OutfitEntry(
@@ -714,11 +722,11 @@ class UserOutfits:
                         status="skipped",
                     )
                     outfit_id = self._insert(conn, skipped, "skip").outfit.id
+                rows = self._rows(closet, "AND o.id = ?", (outfit_id,), 1, commit=False)
                 conn.commit()
             except BaseException:
                 _rollback_on_error(conn)
                 raise
-            rows = self._rows(closet, "AND o.id = ?", (outfit_id,), 1)
         if not rows:
             raise OutfitError(CHANGED_MESSAGE, status=409)
         return rows[0]

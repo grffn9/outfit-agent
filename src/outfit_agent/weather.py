@@ -442,7 +442,7 @@ def trip_weather(
     if start <= horizon:
         days += _forecast_days(place, max(start, today), min(end, horizon), get)
     if end > horizon:
-        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get)
+        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get, today=today)
     for d in days:
         d.units = units
     return days
@@ -503,19 +503,29 @@ def _years_back(day: date, years: int) -> date:
         return day.replace(year=day.year - years, day=28)
 
 
-def _typical_days(place: Place, start: date, end: date, get: Getter) -> list[DayWeather]:
-    """Median of the same dates over the last CLIMATE_YEARS years."""
-    length = (end - start).days + 1
-    samples: list[list[dict]] = [[] for _ in range(length)]
-    for back in range(1, CLIMATE_YEARS + 1):
-        s = _years_back(start, back)
+def _first_observed_back(start: date, end: date, today: date) -> int:
+    """Smallest year offset >= 1 whose shifted trip dates are all before today."""
+    back = max(1, start.year - today.year)
+    while _years_back(end, back) >= today:
+        back += 1
+    return back
+
+
+def _typical_days(
+    place: Place, start: date, end: date, get: Getter, today: date | None = None
+) -> list[DayWeather]:
+    """Median of the same dates over the last CLIMATE_YEARS observed years."""
+    trip_days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    first_back = 1 if today is None else _first_observed_back(start, end, today)
+    samples: dict[date, list[dict]] = {day: [] for day in trip_days}
+    for back in range(first_back, first_back + CLIMATE_YEARS):
         params = {
             "latitude": place.lat,
             "longitude": place.lon,
             "daily": ARCHIVE_DAILY,
             "timezone": "auto",
-            "start_date": s.isoformat(),
-            "end_date": (s + timedelta(days=length - 1)).isoformat(),
+            "start_date": _years_back(start, back).isoformat(),
+            "end_date": _years_back(end, back).isoformat(),
             **UNITS,
         }
         try:
@@ -523,12 +533,15 @@ def _typical_days(place: Place, start: date, end: date, get: Getter) -> list[Day
         except http.FetchError:
             continue
         d = raw.get("daily") or {}  # type: ignore[union-attr]
-        for i in range(min(length, len(d.get("time") or []))):
-            samples[i].append({k: (vals[i] if i < len(vals) else None) for k, vals in d.items()})
-    if not any(samples):
+        row_by_date = {day: i for i, day in enumerate(d.get("time") or [])}
+        for day, rows in samples.items():
+            i = row_by_date.get(_years_back(day, back).isoformat())
+            if i is not None:
+                rows.append({k: (vals[i] if i < len(vals) else None) for k, vals in d.items()})
+    if not any(samples.values()):
         raise WeatherError("no past-years weather available for those dates")
     out = []
-    for i, rows in enumerate(samples):
+    for day, rows in samples.items():
         if not any(r.get("temperature_2m_max") is not None for r in rows):
             continue
 
@@ -539,7 +552,7 @@ def _typical_days(place: Place, start: date, end: date, get: Getter) -> list[Day
         codes = [r.get("weather_code") for r in rows]
         out.append(
             DayWeather(
-                day=(start + timedelta(days=i)).isoformat(),
+                day=day.isoformat(),
                 temp_low=med("temperature_2m_min"),
                 temp_high=med("temperature_2m_max"),
                 feels_low=med("apparent_temperature_min"),
