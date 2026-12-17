@@ -82,6 +82,17 @@ The image is built on your machine from pinned base images; nothing is pulled fr
 except those bases and the pinned `cloudflared` image. Compose publishes no host ports, so you
 won't see the app on `localhost`. That is on purpose: reach it through the tunnel.
 
+### The published image
+
+Every merge to `main` also builds this image and publishes `ghcr.io/grffn9/outfit-agent:main`,
+plus `:sha-<commit>` for that commit (`.github/workflows/image.yml`; pull requests build it
+without publishing). It takes the provider catalog from the `model-backends` commit set in
+`MODEL_BACKENDS_REF` there, so move that forward when outfit-agent needs a newer catalog. The VPS
+runs the published image from [grffn9/vps-infra](https://github.com/grffn9/vps-infra), whose
+deploy timer pulls `:main` every few minutes. Its service there mirrors the `app` service in
+`compose.yaml`: when you change one, change the other. To roll back, pin vps-infra to an earlier
+`:sha-` tag.
+
 ### Verify container health
 
 ```bash
