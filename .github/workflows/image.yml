@@ -1,0 +1,62 @@
+# Builds the `outfit web` Docker image on every PR, and on main also publishes it to GitHub's
+# registry:
+#   ghcr.io/grffn9/outfit-agent:main          what the VPS runs; its deploy timer pulls it
+#   ghcr.io/grffn9/outfit-agent:sha-<commit>  fixed, for pinning in grffn9/vps-infra to roll back
+# The package stays private; the VPS pulls it with a read:packages token.
+name: Image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Only main publishes, so a branch run by hand can't replace what the VPS runs.
+  PUBLISH: ${{ github.ref == 'refs/heads/main' }}
+  # The model-backends commit the image's provider catalog comes from (v0.6.0). The Dockerfile
+  # reads it as the `model-backends` build context, which locally is the sibling checkout.
+  MODEL_BACKENDS_REF: 2e835e08ce96582c70d0a8d5bec517c27d31d0e9
+
+jobs:
+  image:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Outside the workspace, so it isn't part of the main build context.
+      - name: Fetch model-backends
+        run: |
+          git init -q "$RUNNER_TEMP/model-backends"
+          git -C "$RUNNER_TEMP/model-backends" fetch -q --depth 1 https://github.com/grffn9/model-backends.git "$MODEL_BACKENDS_REF"
+          git -C "$RUNNER_TEMP/model-backends" checkout -q FETCH_HEAD
+      - uses: docker/setup-buildx-action@v4
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-contexts: model-backends=${{ runner.temp }}/model-backends
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: |
+            ghcr.io/${{ github.repository }}:main
+            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          # Links the package to this repo, so it shares the repo's access.
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
