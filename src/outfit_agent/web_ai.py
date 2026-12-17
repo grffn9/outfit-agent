@@ -36,6 +36,8 @@ log = logging.getLogger("outfit_agent.web_ai")
 
 ANTHROPIC_VERSION = "2023-06-01"
 MODEL_BACKENDS_USER_AGENT = "model-backends"
+# Node's cold start on a busy Windows machine (or CI runner) can pass 5 seconds.
+CATALOG_TIMEOUT = 30
 CHECK_TIMEOUT = 10
 
 _MEDIA_ONLY_RE = re.compile(
@@ -305,7 +307,7 @@ def load_catalog(
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
-                timeout=5,
+                timeout=CATALOG_TIMEOUT,
                 env=_clean_node_env(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
