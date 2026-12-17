@@ -28,6 +28,10 @@ Google); offline rules take over when none answers.
   `uv run ruff check .`.
 - CI: `.github/workflows/ci.yml` runs the tests on Windows, macOS and Linux and the lint and
   format checks on every PR and push to `main`. Keep it free of secrets and network calls.
+- Image: `.github/workflows/image.yml` builds the container image on every PR and, from `main`
+  only, publishes `ghcr.io/grffn9/outfit-agent:main` and `:sha-<commit>`, which the VPS runs
+  through `grffn9/vps-infra` (see `docs/self-hosting.md`). It pins `model-backends` with
+  `MODEL_BACKENDS_REF`.
 
 ## Layout
 
