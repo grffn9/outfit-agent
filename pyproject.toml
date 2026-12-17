@@ -3,6 +3,8 @@ name = "outfit-agent"
 version = "0.1.0"
 description = "Daily outfit picks from your own closet, the weather and your calendar; photo/tag intake and trip packing."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "icalendar>=7.3.2,<8",
@@ -14,6 +16,10 @@ dependencies = [
     "truststore>=0.10,<1",
     "uvicorn>=0.56.0,<1",
 ]
+
+[project.urls]
+Repository = "https://github.com/grffn9/outfit-agent"
+Issues = "https://github.com/grffn9/outfit-agent/issues"
 
 [project.scripts]
 outfit = "outfit_agent.cli:main"

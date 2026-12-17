@@ -1,5 +1,9 @@
 # outfit-agent
 
+[![CI](https://github.com/grffn9/outfit-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/grffn9/outfit-agent/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)
+
 Picks what to wear each morning from **your own closet**, using today's weather for your ZIP
 code, what's on your calendar (classes vs. a free Saturday, and where you're going), and what
 you wore recently so it doesn't repeat itself.
@@ -17,17 +21,19 @@ It also:
 Each item gets a short ID like `TOP-003` or `SHO-001`, plus notes such as "runs a bit large"
 that every pick takes into account.
 
-It's a small Python CLI with a local SQLite database. LLM calls go through CLIs you're already
-logged in to (GitHub Copilot first, then Gemini through Antigravity `agy`, Claude last) or
-directly to a model API with your own key. If none answers, offline rules still pick a sensible
-outfit, so the morning run never comes back empty.
+It's a Python CLI with a local SQLite database, plus an early multi-user web app
+([In a browser](#in-a-browser-early)) for running it for a few invited people. LLM calls go
+through CLIs you're already logged in to (GitHub Copilot first, then Gemini through Antigravity
+`agy`, Claude last) or directly to a model API with your own key. If none answers, offline rules
+still pick a sensible outfit, so the morning run never comes back empty. Every model answer is
+checked against your actual closet before it's saved, so a pick can't name clothes you don't own.
 
 ## Install
 
 Needs [uv](https://docs.astral.sh/uv/) and Python 3.12+.
 
 ```bash
-git clone <this repo> outfit-agent && cd outfit-agent
+git clone https://github.com/grffn9/outfit-agent.git && cd outfit-agent
 uv sync
 cp .env.example .env    # then fill in OUTFIT_ZIP and OUTFIT_CALENDARS
 uv run outfit check     # tests the ZIP, each calendar feed and which LLM backends are ready
@@ -313,7 +319,10 @@ own search page couldn't be checked, the search link is a web search of just tha
 
 ### In a browser (early)
 
-`outfit web` starts the browser version, meant to run behind
+`outfit web` starts the browser version. It reads its list of AI providers and models from a
+[model-backends](https://github.com/grffn9/model-backends) checkout next to this one when there
+is one (and `node` is installed), and falls back on a built-in list otherwise. It's meant to run
+behind
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). So far it
 has a signed-in home page, a `/settings` page where each user saves their own location (ZIP or
 city), country, units, clock format, timezone, morning time and style preferences, `/keys` for
@@ -532,10 +541,23 @@ for the UK, Canada and the Netherlands, so `SW1A 1AA` gives the weather for the 
 no source knows a code, use a town name such as `Dublin, Ireland` instead, which works from any
 country.
 
+## How it was built
+
+Most of this code was written by AI coding agents (Claude Code, and agents dispatched by
+[model-switchboard](https://github.com/grffn9/model-switchboard)) working from GitHub issues.
+Each issue states the change and its acceptance criteria, and each change landed as a pull
+request that CI tested on Windows, macOS and Linux. The rules every agent follows are in
+[AGENTS.md](AGENTS.md).
+
+The web app started from [CHARTER.md](CHARTER.md), a one-page spec of what to build and what not
+to. The end-to-end checks in `acceptance/` were written from it before any web code, and every
+web feature had to pass them.
+
 ## Develop
 
 ```bash
 uv run pytest
+uv run pytest acceptance/   # end-to-end checks from CHARTER.md
 uv run ruff check . && uv run ruff format --check .
 ```
 
@@ -547,3 +569,7 @@ Weather data by [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0, free for no
 use); postal code lookup by [Zippopotam.us](https://zippopotam.us) and
 [Nominatim](https://nominatim.org) (data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
 contributors, ODbL); place search by GeoNames.
+
+## License
+
+[MIT](LICENSE). Weather and place data come from the services credited above, under their own terms.
