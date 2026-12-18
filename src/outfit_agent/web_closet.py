@@ -32,7 +32,7 @@ from .intake import Proposal, propose
 from .items import TEXT_FIELDS, Item, ItemError, clean_fields
 from .llm import HEIC_HELP, LLMError
 from .serve import HEIC_BRANDS
-from .web_ai import ProviderCatalog, user_chain
+from .web_ai import ProviderCatalog, UserCredential, user_chain
 from .web_store import UserStorage
 
 WEB_CLOSET_SCHEMA = """
@@ -408,16 +408,22 @@ class UserCloset:
         self,
         pending: Sequence[str],
         text: str,
+        keys: Sequence[UserCredential],
         catalog: ProviderCatalog,
         post=None,
     ) -> IntakeResult:
-        """Ask the user's own providers, in their order, what the uploaded item is. The answer
-        is checked with `clean_fields` (inside `intake.propose`) before it is shown."""
-        chain, skipped = user_chain(self.store.credentials(), catalog, post=post)
+        """Ask the user's own providers, in their order, what the uploaded item is. `keys` are
+        their credentials, read once by the caller so the ones used are the ones it redacts. The
+        answer is checked with `clean_fields` (inside `intake.propose`) before it is shown."""
+        chain, skipped = user_chain(keys, catalog, post=post)
         if chain is None:
+            note = self.store.profile_note(
+                "fill in the details yourself", "to have your photos read for you"
+            )
             return IntakeResult(
                 None,
-                "No AI provider key that can read photos is saved, so fill in the details "
+                note
+                or "No AI provider key that can read photos is saved, so fill in the details "
                 "yourself (or add a key under AI keys).",
                 skipped,
             )
@@ -426,12 +432,11 @@ class UserCloset:
         try:
             proposal = propose(images, text, existing, chain)
         except (LLMError, ItemError):
-            return IntakeResult(
-                None,
+            note = (
                 "Your AI provider couldn't describe this photo right now, so fill in the "
-                "details yourself.",
-                skipped,
+                "details yourself."
             )
+            return IntakeResult(None, " ".join([note, *self.store.outage_notes()]), skipped)
         return IntakeResult(proposal, "", skipped)
 
     def match_ref(self, item_id: str | None) -> str | None:

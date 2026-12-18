@@ -21,6 +21,8 @@ renewed while its pick runs: it is marked done in the same transaction that save
 and a claim left behind by a process that stopped mid-pick expires after `MORNING_LEASE`, so the
 next pass can try again. When nothing in the closet suits the morning, the claim waits for a
 closet change or `MORNING_RETRY`, whichever comes first; only a day with an outfit is done.
+When the only keys a user could have are in an AI profile that can't be reached, the morning waits
+for it for up to `MORNING_PROFILE_WAIT` before the offline rules pick.
 
 The scheduler (`Outfits.loop`) only picks for accounts the app still lets in (the Access email
 allowlist, or the development identity). Each pass checks who is due without any network calls,
@@ -105,9 +107,10 @@ ADDED_COLUMNS = {
         "closet": "TEXT NOT NULL DEFAULT ''",
     },
 }
-# `web_morning_runs.done`: the pick is running (until `lease_until`), the day has an outfit, or
-# nothing suited (try again after `lease_until` or once the available items change).
-RUNNING, DONE, NOTHING_SUITED = 0, 1, 2
+# `web_morning_runs.done`: the pick is running (until `lease_until`), the day has an outfit,
+# nothing suited (try again after `lease_until` or once the available items change), or the pick
+# is waiting for the AI profile since `created` (any pass may try again).
+RUNNING, DONE, NOTHING_SUITED, WAITING = 0, 1, 2, 3
 
 ORIGINS = {
     "morning": "Morning pick",
@@ -128,6 +131,7 @@ MORNING_EVERY = 60.0  # seconds between scheduler passes
 MORNING_LEASE = timedelta(minutes=15)  # a claim left by a stopped process expires after this
 MORNING_RENEW = 60.0  # seconds between lease renewals while a morning pick runs
 MORNING_RETRY = timedelta(hours=1)  # when nothing suited, try again after this (or a change)
+MORNING_PROFILE_WAIT = timedelta(minutes=30)  # how long a pick waits for an unreachable AI profile
 SHUTDOWN_GRACE = 10.0  # seconds the app waits for running morning picks when it stops
 WEARABLE = tuple(s for s in STATUSES if s != "retired")
 MORNING_WORKERS = 4  # morning picks run at once (each waits on weather and a provider)
@@ -744,6 +748,12 @@ class UserOutfits:
             log.warning("Saved AI keys could not be decrypted (%s); using offline rules", e)
             return []
 
+    def _no_key_note(self) -> str:
+        note = self.store.profile_note(
+            "the offline rules picked this outfit", "to have your model pick"
+        )
+        return note or NO_KEY_NOTE
+
     def _place(self, context: UserContext) -> weather.Place:
         key = f"geo:{context.country}:{context.location.lower()}"
         with self._db() as closet:
@@ -817,7 +827,10 @@ class UserOutfits:
             )
         notes = []
         if sug.source == "rules":
-            notes.append(NO_KEY_NOTE if chain is None else FAILED_NOTE)
+            if chain is None:
+                notes.append(self._no_key_note())
+            else:
+                notes += [FAILED_NOTE, *self.store.outage_notes()]
             notes += [
                 f"{w[0].upper()}{w[1:]}." for w in sug.warnings if w.startswith("the offline rules")
             ]
@@ -994,6 +1007,17 @@ class UserOutfits:
                 return None
         return day
 
+    def waiting_for_profile(self, day: date) -> bool:
+        """Whether the day's morning pick is being held back until the AI profile answers."""
+        if self.store.profile is None or not self.store.db_path.is_file():
+            return False
+        with self._db() as closet:
+            row = closet.conn.execute(
+                "SELECT 1 FROM web_morning_runs WHERE owner = ? AND day = ? AND done = ?",
+                (self.owner, day.isoformat(), WAITING),
+            ).fetchone()
+        return row is not None
+
     def _claim_morning(self, day: date) -> str:
         """Take the day's morning claim; its token, or '' if the day has an outfit or another
         claim blocks it."""
@@ -1008,6 +1032,10 @@ class UserOutfits:
                 if has_outfit or self._blocked(conn, day):
                     conn.rollback()
                     return ""
+                waiting = conn.execute(
+                    "SELECT created FROM web_morning_runs WHERE owner = ? AND day = ? AND done = ?",
+                    (self.owner, day.isoformat(), WAITING),
+                ).fetchone()
                 conn.execute(
                     "INSERT OR REPLACE INTO web_morning_runs "
                     "(owner, day, created, token, lease_until, done, closet) "
@@ -1015,7 +1043,7 @@ class UserOutfits:
                     (
                         self.owner,
                         day.isoformat(),
-                        _utc_now(),
+                        waiting["created"] if waiting else _utc_now(),  # when the wait began
                         token,
                         _later(MORNING_LEASE),
                         RUNNING,
@@ -1061,7 +1089,8 @@ class UserOutfits:
 
     def _end_claim(self, day: date, token: str, *, outcome: str) -> None:
         """'done' (the day has an outfit), 'nothing' (nothing suited: retry after
-        `MORNING_RETRY` or a closet change) or 'retry' (let it go; the next pass tries)."""
+        `MORNING_RETRY` or a closet change), 'wait' (for the AI profile; the next pass tries) or
+        'retry' (let it go; the next pass tries)."""
         with self._db() as closet:
             conn = closet.conn
             key = (self.owner, day.isoformat(), token, RUNNING)
@@ -1077,6 +1106,12 @@ class UserOutfits:
                     "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
                     (NOTHING_SUITED, _later(MORNING_RETRY), self._closet_mark(conn), *key),
                 )
+            elif outcome == "wait":
+                conn.execute(
+                    "UPDATE web_morning_runs SET done = ?, lease_until = '' "
+                    "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
+                    (WAITING, *key),
+                )
             else:
                 conn.execute(
                     "DELETE FROM web_morning_runs "
@@ -1085,10 +1120,26 @@ class UserOutfits:
                 )
             conn.commit()
 
+    def _waits_for_profile(self, day: date, token: str) -> bool:
+        """Whether a claimed morning should wait: its user has no usable key only because their
+        AI profile can't be reached, and that hasn't lasted `MORNING_PROFILE_WAIT` yet."""
+        if self.store.profile is None:
+            return False
+        chain, _ = user_chain(self._credentials(), self.catalog, post=self.llm_post)
+        if chain is not None or not self.store.profile_down:
+            return False
+        with self._db() as closet:
+            row = closet.conn.execute(
+                "SELECT created FROM web_morning_runs WHERE owner = ? AND day = ? AND token = ?",
+                (self.owner, day.isoformat(), token),
+            ).fetchone()
+        return row is not None and row["created"] > _later(-MORNING_PROFILE_WAIT)
+
     def ensure_morning(self, now: datetime | None = None) -> OutfitEntry | None:
         """Make today's morning pick if it is due and the day has no outfit yet. Returns the
         new entry, or None when nothing was due, the day already had an outfit, nothing in the
-        closet suited it, or another request or the scheduler claimed the day first."""
+        closet suited it, the AI profile is worth waiting for, or another request or the
+        scheduler claimed the day first."""
         day = self.morning_due(now)
         if day is None:
             return None
@@ -1096,6 +1147,9 @@ class UserOutfits:
         if not token:
             return None
         try:
+            if self._waits_for_profile(day, token):
+                self._end_claim(day, token, outcome="wait")
+                return None
             with self._keeping_claim(day, token):
                 pick = self.pick(day, origin="morning", now=now, only_if_empty=True, claim=token)
         except OutfitError as e:

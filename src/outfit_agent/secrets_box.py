@@ -106,11 +106,10 @@ def redact_text(text: str, secrets_to_hide: Iterable[str]) -> str:
 class SecretRedactingFilter(logging.Filter):
     """Redact provider tokens and any credential in use by the current request."""
 
-    def __init__(self, app_secret: str = "") -> None:
+    def __init__(self, *app_secrets: str) -> None:
         super().__init__()
-        defaults = (app_secret,) if app_secret else ()
         self._active: ContextVar[tuple[str, ...]] = ContextVar(
-            "active_log_secrets", default=defaults
+            "active_log_secrets", default=tuple(s for s in app_secrets if s)
         )
 
     @contextmanager

@@ -360,12 +360,15 @@ class UserTrips:
             plan = plan_trip(trip, items, history, chain)
         notes: list[str] = []
         if plan.source == "rules":
-            if key_error:
+            if key_error and not self.store.profile_down:
                 notes.append(KEY_ERROR_NOTE)
             elif chain is None:
-                notes.append(NO_KEY_NOTE)
+                note = self.store.profile_note(
+                    "the offline rules packed this", "for packing that reads your plans"
+                )
+                notes.append(note or NO_KEY_NOTE)
             else:
-                notes.append(FAILED_NOTE)
+                notes += [FAILED_NOTE, *self.store.outage_notes()]
         if skipped:
             notes.append(f"Skipped saved providers that can't be used here: {', '.join(skipped)}.")
         if weather_note:

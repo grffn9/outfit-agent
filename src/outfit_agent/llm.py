@@ -176,6 +176,8 @@ def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tu
         encoding="utf-8",
         errors="replace",
         cwd=cwd,
+        # The web app's service token may be in the same .env; no CLI needs it.
+        env={k: v for k, v in os.environ.items() if k != "AI_PROFILE_TOKEN"},
         start_new_session=os.name != "nt",
     )
     try:

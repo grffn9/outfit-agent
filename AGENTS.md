@@ -43,6 +43,7 @@ Google); offline rules take over when none answers.
   `schedule.py` printed scheduler commands, `serve.py` phone intake page, `config.py` `.env`
   settings, `web.py` `outfit web` startup checks and pages, `web_store.py` per-user web storage, keys and
   preferences, `web_ai.py` provider catalog, key checks and the per-user model chain,
+  `web_profile.py` the optional client for a person's own keys in an AI profile service,
   `web_closet.py` per-user web closet, photos and photo intake, `web_closet_pages.py` the closet
   pages and photo routes, `web_outfits.py` per-user web picks, re-picks, subset picks, the morning
   auto-pick, worn/skip logging and history, `web_outfit_pages.py` the outfit pages, `web_calendars.py` per-user calendar sources (ICS links,

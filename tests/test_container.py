@@ -154,6 +154,12 @@ def test_compose_app_is_private_production_and_keeps_data_on_a_named_volume():
     assert "env_file" not in app
 
 
+def test_compose_passes_the_ai_profile_settings_and_leaves_them_off_by_default():
+    env = compose()["services"]["app"]["environment"]
+    for name in ("AI_PROFILE_URL", "AI_PROFILE_TOKEN", "AI_PROFILE_PAGE"):
+        assert env[name] == f"${{{name}:-}}", name
+
+
 def test_compose_publishes_no_ports_and_uses_a_private_bridge():
     doc = compose()
     assert doc["networks"]["private"]["driver"] == "bridge"
@@ -183,5 +189,11 @@ def test_env_example_has_a_placeholder_for_every_compose_variable():
 
 def test_env_example_placeholders_are_empty_for_container_secrets():
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
-    for name in ("TUNNEL_TOKEN", "APP_SECRET_KEY", "CF_ACCESS_AUD", "GOOGLE_CLIENT_SECRET"):
+    for name in (
+        "TUNNEL_TOKEN",
+        "APP_SECRET_KEY",
+        "CF_ACCESS_AUD",
+        "GOOGLE_CLIENT_SECRET",
+        "AI_PROFILE_TOKEN",
+    ):
         assert re.search(rf"^{name}=$", text, re.MULTILINE), name

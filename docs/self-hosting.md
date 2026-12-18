@@ -26,8 +26,9 @@ Contents:
 3. [Put Cloudflare Access in front](#3-put-cloudflare-access-in-front)
 4. [Sign-in: email PIN and optional TOTP MFA](#4-sign-in-email-pin-and-optional-totp-mfa)
 5. [Read-only calendar OAuth (optional)](#5-read-only-calendar-oauth-optional)
-6. [Keep data across container recreation](#6-keep-data-across-container-recreation)
-7. [Back up and restore](#7-back-up-and-restore)
+6. [AI profiles (optional)](#6-ai-profiles-optional)
+7. [Keep data across container recreation](#7-keep-data-across-container-recreation)
+8. [Back up and restore](#8-back-up-and-restore)
 
 ## 1. Build and run the containers
 
@@ -56,7 +57,7 @@ The container needs at least these values:
 
 | Variable | What to put there |
 | --- | --- |
-| `APP_SECRET_KEY` | 32+ random characters: `uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`. It encrypts saved API keys, ICS links and OAuth tokens, so keep a copy (see [backups](#7-back-up-and-restore)). |
+| `APP_SECRET_KEY` | 32+ random characters: `uv run python -c "import secrets; print(secrets.token_urlsafe(32))"`. It encrypts saved API keys, ICS links and OAuth tokens, so keep a copy (see [backups](#8-back-up-and-restore)). |
 | `APP_PORT` | The port the app listens on inside the private network, default `8000`. The tunnel target uses it. |
 | `APP_HOST` | `0.0.0.0`, or delete the line so the image default applies. With `127.0.0.1` the app only listens inside its own container and neither the tunnel nor the health check can reach it. |
 | `CF_ACCESS_TEAM_DOMAIN` | `https://<team>.cloudflareaccess.com` ([step 3](#3-put-cloudflare-access-in-front)) |
@@ -68,7 +69,8 @@ The container needs at least these values:
 `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `ALLOWED_EMAILS` or `APP_SECRET_KEY` is missing or
 blank. `DEV_AUTH_EMAIL` is ignored in production; don't set it on a server. The calendar
 variables (`GOOGLE_*`, `MICROSOFT_*`, `APP_BASE_URL`) are optional and covered in
-[step 5](#5-read-only-calendar-oauth-optional).
+[step 5](#5-read-only-calendar-oauth-optional), and `AI_PROFILE_*` in
+[step 6](#6-ai-profiles-optional).
 
 ### Build the image locally
 
@@ -317,7 +319,56 @@ Set both halves of a pair or neither: setting only one stops startup. Restart wi
 database on the named volume, and **Disconnect** on `/calendars` deletes them (Google's are also
 revoked).
 
-## 6. Keep data across container recreation
+## 6. AI profiles (optional)
+
+Skip this unless you run several apps for the same people. Each person can always save their own
+AI keys at `/keys`. If you also host a service that keeps those keys in one place, the app can ask
+it for the signed-in person's keys, so they enter them once. The keys are still each person's own;
+the app never uses a key of yours for someone else.
+
+```env
+AI_PROFILE_URL=http://profiles.example.com:8091
+AI_PROFILE_TOKEN=<the token your service gave this app>
+AI_PROFILE_PAGE=https://home.example.com/profile
+```
+
+Both `AI_PROFILE_URL` and `AI_PROFILE_TOKEN` must be set, or profiles stay off.
+`AI_PROFILE_PAGE` is optional: it adds a link on `/keys` to the page where people edit their
+profile. The `app` container must be able to reach the address. Plain `http` is fine on a private
+network; use `https` anywhere else, because the reply contains keys.
+
+The app sends one request, with an address Cloudflare Access verified:
+
+```text
+POST <AI_PROFILE_URL>/v1/ai
+Authorization: Bearer <AI_PROFILE_TOKEN>
+Content-Type: application/json
+
+{"email": "you@example.com"}
+```
+
+and expects a 200 with the person's keys in the order to try them. Provider names are the ones
+`/keys` lists: `anthropic`, `openai`, `gemini`, `openrouter`.
+
+```json
+{
+  "version": 1,
+  "connections": [{ "provider": "anthropic", "env": "ANTHROPIC_API_KEY", "key": "<key>" }],
+  "preferred": "anthropic"
+}
+```
+
+Someone with no keys gets a 200 with an empty list. What the app does with the answer:
+
+- Keys saved at `/keys` are tried first, in their order. The profile adds the providers that have
+  no key there, each with its default model.
+- Answers stay in memory for a minute and are never written to disk or a log.
+- Any other status, a bad reply or 3 seconds without an answer counts as an outage. The app then
+  uses its last copy if that is at most 10 minutes old, otherwise only the keys saved at `/keys`.
+  If those don't give an answer, the page says the profile couldn't be reached. A morning pick with no other key waits up to
+  30 minutes before the offline rules make it.
+
+## 7. Keep data across container recreation
 
 Everything users save (closets, photos, outfits and history, trips, shopping sessions,
 preferences, encrypted keys, calendar sources and tokens) lives under `OUTFIT_WEB_DATA` inside the
@@ -339,7 +390,7 @@ docker compose down && docker compose up -d
 git pull && docker compose build && docker compose up -d   # upgrade
 ```
 
-These delete it, so only run them after a [backup](#7-back-up-and-restore):
+These delete it, so only run them after a [backup](#8-back-up-and-restore):
 
 ```bash
 docker compose down -v            # -v removes named volumes
@@ -351,7 +402,7 @@ To check retention yourself, add an item with a photo, run
 `docker compose up -d --force-recreate`, wait for `(healthy)`, and open `/closet`: the item and
 its photo should still be there.
 
-## 7. Back up and restore
+## 8. Back up and restore
 
 A backup needs two things:
 

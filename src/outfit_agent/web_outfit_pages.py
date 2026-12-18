@@ -300,7 +300,9 @@ so the next picks know what you wore.</p>
 </section>"""
 
     @staticmethod
-    def _waiting_text(context: UserContext, day: date, today: date, closet_empty: bool) -> str:
+    def _waiting_text(
+        context: UserContext, day: date, today: date, closet_empty: bool, for_profile: bool
+    ) -> str:
         if closet_empty:
             return (
                 '<p>Nothing in your closet is available to wear yet. <a href="/closet/add">'
@@ -318,6 +320,11 @@ so the next picks know what you wore.</p>
             return (
                 f"<p>Your morning pick will be ready at {_e(morning)} "
                 f"({_e(context.timezone)}). You can pick one now instead.</p>"
+            )
+        if for_profile:
+            return (
+                "<p>Your AI profile can't be reached right now, so your morning pick is waiting "
+                "for it. You can pick one now instead.</p>"
             )
         return "<p>No outfit picked yet today.</p>"
 
@@ -380,10 +387,11 @@ so the next picks know what you wore.</p>
             pick_form = self._pick_form(token, day, label) if can_pick else ""
             can_skip = today - timedelta(days=LOG_BACK) <= day <= today + timedelta(days=PICK_AHEAD)
             skip_form = self._skip_day_form(token, day) if can_skip else ""
+            for_profile = await run_in_threadpool(user.waiting_for_profile, day)
             parts.append(
                 '<section class="card" aria-labelledby="pick">'
                 '<h2 id="pick">No outfit yet</h2>'
-                f"{self._waiting_text(context, day, today, not available)}"
+                f"{self._waiting_text(context, day, today, not available, for_profile)}"
                 f'<div class="actions">{pick_form}{log_link}{skip_form}</div></section>'
             )
         if any(it.status == "available" for it in items.values()):

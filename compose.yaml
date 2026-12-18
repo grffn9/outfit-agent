@@ -33,6 +33,9 @@ services:
       MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
       MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
       MICROSOFT_TENANT: ${MICROSOFT_TENANT:-common}
+      AI_PROFILE_URL: ${AI_PROFILE_URL:-}
+      AI_PROFILE_TOKEN: ${AI_PROFILE_TOKEN:-}
+      AI_PROFILE_PAGE: ${AI_PROFILE_PAGE:-}
     volumes:
       # Per-user SQLite records, photos and files (OUTFIT_WEB_DATA=/data/web).
       - outfit-data:/data

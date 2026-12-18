@@ -337,12 +337,20 @@ recent outfit, is sent back when the offline rules find another outfit that fits
 saved keys are tried in your fallback order, every answer is checked against your closet, and
 with no key, or when every provider fails, the offline rules pick and the page says so.
 
+If you host a service that keeps each person's own AI keys for several apps, set `AI_PROFILE_URL`
+and `AI_PROFILE_TOKEN` and the app also uses the signed-in person's keys from there. Keys saved at
+`/keys` are tried first and win for the same provider. `/keys` shows which providers come from the
+profile. When the service can't be reached, the app uses a copy up to 10 minutes old, then only the
+keys saved here; if those don't give an answer, the page says your profile couldn't be reached. See
+[AI profiles](docs/self-hosting.md#6-ai-profiles-optional).
+
 - `/today` shows the day's outfit. Once you have saved your settings, a pick is made at or after
   your morning time in your timezone, by a background job while the server runs or when you
   open the page, whichever comes first; a day that already has an outfit never gets a second
   one. If the server stops in the middle of a morning pick, it tries again about 15 minutes
   later; if nothing in your closet suits the morning, it tries again an hour later or as soon
-  as your available items change. Morning picks are only made for emails still in
+  as your available items change. If your only keys are in an AI profile that can't be reached, it
+  waits up to 30 minutes for it before the offline rules pick. Morning picks are only made for emails still in
   `ALLOWED_EMAILS` (or the `DEV_AUTH_EMAIL` user in development). **Pick today's outfit** picks
   on demand, **Re-pick** swaps it for a different one (keeping the occasion you gave unless you
   change it), and **Pick for a day** picks for up to 15 days ahead.
@@ -473,6 +481,7 @@ then signed in as that address, with a warning at startup. Never do that on a re
   provider (enrollment, recovery codes, disablement, the MFA challenge on later sign-ins, and
   keeping MFA-enrolled users out of PIN-only access);
 - the read-only Google (`calendar.readonly`) and Microsoft Outlook (`Calendars.Read`) OAuth apps;
+- optional AI profiles, so each person's own AI keys can come from a service you host;
 - keeping user data on the named volume across container recreation, and backing it up and
   restoring it together with `APP_SECRET_KEY`.
 
@@ -513,7 +522,8 @@ in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs 
 `OUTFIT_DATA` (default `data/`). To keep `.env` and `data/` somewhere other than this folder, set
 `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
 `outfit web` reads `APP_ENV`, `APP_HOST`, `APP_PORT`, `APP_SECRET_KEY`, `CF_ACCESS_TEAM_DOMAIN`,
-`CF_ACCESS_AUD`, `ALLOWED_EMAILS`, `ALLOWED_SERVICE_TOKENS` and `DEV_AUTH_EMAIL` (see
+`CF_ACCESS_AUD`, `ALLOWED_EMAILS`, `ALLOWED_SERVICE_TOKENS`, `DEV_AUTH_EMAIL` and the optional
+`AI_PROFILE_URL`, `AI_PROFILE_TOKEN` and `AI_PROFILE_PAGE` (see
 [In a browser](#in-a-browser-early)).
 
 ### Outside the US
