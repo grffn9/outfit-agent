@@ -515,7 +515,7 @@ anything is saved.</p>
         keys = await run_in_threadpool(closet.store.credentials)
         with self.pages.redactor.protect(*(k.api_key for k in keys)):
             result = await run_in_threadpool(
-                closet.intake, pending, description, self.pages.catalog, self.llm_post
+                closet.intake, pending, description, keys, self.pages.catalog, self.llm_post
             )
         proposal = result.proposal
         match_ref = None

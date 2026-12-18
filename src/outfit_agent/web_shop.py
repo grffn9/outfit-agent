@@ -382,6 +382,12 @@ class UserShopping:
             log.warning("Saved AI keys could not be decrypted (%s); using offline rules", e)
             return []
 
+    def _no_key_note(self) -> str:
+        note = self.store.profile_note(
+            "the offline rules made this", "for plans and verdicts that know your style"
+        )
+        return note or NO_KEY_NOTE
+
     def _chain(self, use: bool = True):
         """(chain or None, the keys to redact, skipped provider labels)."""
         if not use:
@@ -464,16 +470,16 @@ class UserShopping:
         if mode == "online" and chain is not None:
             if not any(b.name in WEB_BACKENDS for b in chain.backends):
                 chain = None
-                notes.append(NO_WEB_NOTE)
+                notes.append(self._no_key_note() if self.store.profile_down else NO_WEB_NOTE)
         with self._guard(keys):
             plan = plan_shopping(req, chain, self.link_check)
         if plan.source == "rules":
             if mode == "online" and not suggest:
                 notes.append(NO_SUGGEST_NOTE)
             elif chain is None and not notes:
-                notes.append(NO_KEY_NOTE)
+                notes.append(self._no_key_note())
             elif chain is not None:
-                notes.append(FAILED_NOTE)
+                notes += [FAILED_NOTE, *self.store.outage_notes()]
         if skipped:
             notes.append(f"Skipped saved providers that can't be used here: {', '.join(skipped)}.")
         # Keep what helps the user (dead links swapped for searches); model errors stay in logs.
@@ -652,7 +658,10 @@ class UserShopping:
             raise
         notes: list[str] = []
         if verdict.source == "rules":
-            notes.append(NO_KEY_NOTE if chain is None else FAILED_NOTE)
+            if chain is None:
+                notes.append(self._no_key_note())
+            else:
+                notes += [FAILED_NOTE, *self.store.outage_notes()]
         if skipped:
             notes.append(f"Skipped saved providers that can't be used here: {', '.join(skipped)}.")
         for warning in verdict.warnings:

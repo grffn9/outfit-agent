@@ -1,0 +1,598 @@
+"""Offline tests for AI keys from a person's AI profile: the client and its short-lived copies,
+how profile keys join the ones saved here, what pages say during an outage, and that keys and
+the service's token stay out of logs, pages, files and child processes. The profile service is a
+fake `post`; nothing touches the network."""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import re
+import sys
+import threading
+import urllib.request
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from io import BytesIO
+from urllib.response import addinfourl
+
+import pytest
+from starlette.testclient import TestClient
+
+from outfit_agent import web
+from outfit_agent.access import AccessVerifier, Identity, SigningKeys
+from outfit_agent.http import FetchError
+from outfit_agent.llm import run_command
+from outfit_agent.secrets_box import SecretBox, SecretError
+from outfit_agent.web_closet import UserCloset
+from outfit_agent.web_outfits import NO_KEY_NOTE, Outfits, UserOutfits
+from outfit_agent.web_profile import ProfileClient, ProfileUnreachableError, default_post
+from outfit_agent.web_store import UserStorage, WebStorage
+from tests.test_web import FakeCerts, Key, as_user, good_env
+from tests.test_web_closet import JPEG, FakeProviders
+from tests.test_web_outfits import GOOD_ANSWER, WARDROBE, FakeWeather
+
+ALICE = "alice@example.com"
+BOB = "bob@example.com"
+ORIGIN = "http://testserver"
+PAGE = "https://home.example.com/profile"
+URL = "http://profiles.example.com:8091"
+TOKEN = "profile-service-token-for-tests"
+SECRET = "web-profile-test-secret-key-at-least-32-chars"
+OPENAI_KEY = "sk-alice-openai-key-saved-in-the-app-123456"
+ANTHROPIC_KEY = "sk-ant-profile-anthropic-key-for-tests-1234"
+GEMINI_KEY = "AIza-profile-gemini-key-for-tests-123456789"
+
+
+def connection(provider: str, key: str) -> dict:
+    return {"provider": provider, "env": f"{provider.upper()}_API_KEY", "key": key}
+
+
+class FakeProfiles:
+    """Stands in for the profile service: each email's connections, or an outage."""
+
+    def __init__(self, **people: list[dict]):
+        self.people = {f"{name}@example.com": found for name, found in people.items()}
+        self.calls: list[tuple[str, dict, dict, int]] = []
+        self.down = False
+        self.reply: tuple[int, bytes] | None = None
+
+    def __call__(self, url: str, data: bytes, headers: dict, timeout: int) -> tuple[int, bytes]:
+        body = json.loads(data)
+        self.calls.append((url, body, headers, timeout))
+        if self.down:
+            raise FetchError("TimeoutError")
+        if self.reply is not None:
+            return self.reply
+        found = self.people.get(body["email"], [])
+        doc = {"version": 1, "connections": found, "preferred": None}
+        return 200, json.dumps(doc).encode()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def pairs(keys) -> list[tuple[str, str]]:
+    return [(k.provider, k.api_key) for k in keys]
+
+
+# ---- the client ----------------------------------------------------------------------------------
+
+
+def test_client_asks_for_one_person_and_keeps_secrets_out_of_the_url():
+    fake = FakeProfiles(alice=[connection("anthropic", ANTHROPIC_KEY)])
+    client = ProfileClient(f"{URL}/", TOKEN, post=fake)
+    (key,) = client.keys(" Alice@Example.com ")
+    assert (key.provider, key.model, key.api_key) == ("anthropic", "", ANTHROPIC_KEY)
+    ((url, body, headers, timeout),) = fake.calls
+    assert url == f"{URL}/v1/ai" and body == {"email": ALICE} and timeout == 3
+    assert headers["Authorization"] == f"Bearer {TOKEN}"
+    assert headers["Content-Type"] == "application/json"
+    assert TOKEN not in repr(client) and ANTHROPIC_KEY not in repr(key)
+
+
+def test_client_keeps_each_persons_copy_for_a_minute():
+    fake = FakeProfiles(alice=[connection("anthropic", ANTHROPIC_KEY)])
+    clock = Clock()
+    client = ProfileClient(URL, TOKEN, post=fake, clock=clock)
+    assert len(client.keys(ALICE)) == 1
+    assert client.keys(BOB) == []  # never someone else's copy
+    clock.now += 59
+    client.keys(ALICE)
+    assert len(fake.calls) == 2
+    clock.now += 2
+    fake.people[ALICE] = []
+    assert client.keys(ALICE) == []  # disconnected there, gone here
+
+
+def test_client_uses_a_recent_copy_during_an_outage_then_says_so():
+    fake = FakeProfiles(alice=[connection("anthropic", ANTHROPIC_KEY)])
+    clock = Clock()
+    client = ProfileClient(URL, TOKEN, post=fake, clock=clock)
+    client.keys(ALICE)
+    fake.down = True
+    clock.now += 599
+    assert pairs(client.keys(ALICE)) == [("anthropic", ANTHROPIC_KEY)]
+    with pytest.raises(ProfileUnreachableError):
+        client.keys(BOB)
+    clock.now += 2  # the copy's age counts from the last answer, not from its last use
+    with pytest.raises(ProfileUnreachableError):
+        client.keys(ALICE)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (401, b""),
+        (403, b'{"error": {"message": "off"}}'),
+        (302, b""),
+        (204, b""),
+        (503, b""),
+        (200, b"not json"),
+        (200, b"\xff\xfe"),
+        (200, b"[]"),
+        (200, b'{"connections": {}}'),
+        (200, b"[" * 100_000),
+    ],
+)
+def test_any_unusable_reply_counts_as_unreachable(reply, caplog):
+    fake = FakeProfiles()
+    fake.reply = reply
+    with pytest.raises(ProfileUnreachableError):
+        ProfileClient(URL, TOKEN, post=fake).keys(ALICE)
+    assert "AI profile" in caplog.text
+    assert TOKEN not in caplog.text and ALICE not in caplog.text
+
+
+def test_malformed_and_repeated_connections_are_ignored():
+    fake = FakeProfiles(
+        alice=[
+            "junk",
+            {"provider": "openai"},
+            connection("openai", ""),
+            connection("openai", "sk-line\r\nbreak"),
+            {"provider": 7, "key": "sk-number"},
+            connection("gemini", GEMINI_KEY),
+            connection("gemini", "AIza-a-second-one"),
+        ]
+    )
+    assert pairs(ProfileClient(URL, TOKEN, post=fake).keys(ALICE)) == [("gemini", GEMINI_KEY)]
+
+
+def test_transport_posts_over_plain_http_and_stops_at_a_redirect(monkeypatch):
+    calls = []
+
+    def redirect(handler, request):
+        calls.append((request.full_url, request.get_method(), request.data))
+        headers = Message()
+        headers["Location"] = "http://elsewhere.example.com/v1/ai"
+        response = addinfourl(BytesIO(), headers, request.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", redirect)
+    assert default_post(f"{URL}/v1/ai", b"{}", {"Authorization": f"Bearer {TOKEN}"}, 3) == (
+        302,
+        b"",
+    )
+    assert calls == [(f"{URL}/v1/ai", "POST", b"{}")]
+
+
+def test_transport_failure_names_only_the_kind_of_error(monkeypatch):
+    def refuse(handler, request):
+        raise ConnectionRefusedError(f"{request.full_url} {TOKEN}")
+
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", refuse)
+    with pytest.raises(FetchError) as e:
+        default_post(f"{URL}/v1/ai", b"{}", {}, 3)
+    assert TOKEN not in str(e.value) and "ConnectionRefusedError" in str(e.value)
+
+
+def test_transport_gives_up_on_a_reply_that_never_finishes(monkeypatch):
+    stuck = threading.Event()
+
+    class Trickle(BytesIO):
+        """Each read gets something before its own timeout, but the reply takes too long."""
+
+        def read(self, *args):
+            stuck.wait(5)
+            return super().read(*args)
+
+    def trickle(handler, request):
+        response = addinfourl(Trickle(b"{}"), Message(), request.full_url, 200)
+        response.msg = "OK"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", trickle)
+    try:
+        with pytest.raises(FetchError, match="TimeoutError"):
+            default_post(f"{URL}/v1/ai", b"{}", {}, 0.05)
+    finally:
+        stuck.set()
+
+
+# ---- together with the keys saved here -----------------------------------------------------------
+
+
+def _store(tmp_path, fake: FakeProfiles | None, secret: str = SECRET, **kw) -> UserStorage:
+    profile = ProfileClient(URL, TOKEN, post=fake, **kw) if fake else None
+    storage = WebStorage(tmp_path / "web-data", SecretBox(secret), profile=profile)
+    return storage.for_user(Identity(kind="user", email=ALICE))
+
+
+def test_saved_keys_come_first_and_the_profile_fills_in_the_rest(tmp_path):
+    fake = FakeProfiles(
+        alice=[
+            connection("anthropic", ANTHROPIC_KEY),
+            connection("openai", "sk-profile-openai-key-that-must-lose-12345"),
+            connection("mystery", "some-key"),
+            connection("gemini", GEMINI_KEY),
+        ]
+    )
+    store = _store(tmp_path, fake)
+    store.add_key("openrouter", "sk-or-saved-in-the-app-1234567890", "openai/gpt-x")
+    store.add_key("openai", OPENAI_KEY)
+    creds = store.credentials()
+    assert pairs(creds) == [
+        ("openrouter", "sk-or-saved-in-the-app-1234567890"),
+        ("openai", OPENAI_KEY),
+        ("anthropic", ANTHROPIC_KEY),
+        ("gemini", GEMINI_KEY),
+    ]
+    assert [c.model for c in creds] == ["openai/gpt-x", "", "", ""]  # "" is the default model
+    assert not store.profile_down
+
+
+def test_profile_keys_work_before_anything_is_saved_here(tmp_path):
+    store = _store(tmp_path, FakeProfiles(alice=[connection("gemini", GEMINI_KEY)]))
+    assert pairs(store.credentials()) == [("gemini", GEMINI_KEY)]
+    assert not store.db_path.exists()
+
+
+def test_an_outage_leaves_the_saved_keys_and_is_not_the_same_as_no_keys(tmp_path):
+    fake = FakeProfiles()
+    store = _store(tmp_path, fake)
+    assert store.credentials() == [] and not store.profile_down
+    fake = FakeProfiles()
+    fake.down = True
+    store = _store(tmp_path, fake)
+    assert store.credentials() == [] and store.profile_down
+    store.add_key("openai", OPENAI_KEY)
+    assert pairs(store.credentials()) == [("openai", OPENAI_KEY)] and store.profile_down
+
+
+def test_an_unreadable_saved_key_does_not_lose_the_profiles(tmp_path):
+    _store(tmp_path, None).add_key("anthropic", "sk-ant-saved-under-another-secret-1234")
+    other = "a-different-app-secret-key-of-32-chars-or-more"
+    fake = FakeProfiles(alice=[connection("anthropic", ANTHROPIC_KEY)])
+    assert pairs(_store(tmp_path, fake, other).credentials()) == [("anthropic", ANTHROPIC_KEY)]
+    # With nothing else to use, the caller still hears why, as it does without a profile.
+    for nothing in (None, FakeProfiles()):
+        with pytest.raises(SecretError):
+            _store(tmp_path, nothing, other).credentials()
+
+
+def test_profile_keys_are_never_written_to_disk(tmp_path):
+    store = _store(tmp_path, FakeProfiles(alice=[connection("gemini", GEMINI_KEY)]))
+    store.add_key("openai", OPENAI_KEY)
+    assert len(store.credentials()) == 2
+    for path in tmp_path.rglob("*"):
+        assert not path.is_file() or GEMINI_KEY.encode() not in path.read_bytes(), path
+
+
+# ---- settings ------------------------------------------------------------------------------------
+
+
+def test_profiles_are_on_only_with_both_settings():
+    off = web.load_settings(good_env())
+    assert (off.profile_url, off.profile_token, off.warnings) == ("", "", ())
+    on = web.load_settings(
+        good_env(AI_PROFILE_URL=f" {URL}/ ", AI_PROFILE_TOKEN=TOKEN, AI_PROFILE_PAGE=PAGE)
+    )
+    assert (on.profile_url, on.profile_token, on.profile_page) == (f"{URL}/", TOKEN, PAGE)
+    assert TOKEN not in repr(on)
+    for half in ({"AI_PROFILE_URL": URL}, {"AI_PROFILE_TOKEN": TOKEN}):
+        settings = web.load_settings(good_env(AI_PROFILE_PAGE=PAGE, **half))
+        assert (settings.profile_url, settings.profile_token) == ("", "")
+        (warning,) = settings.warnings
+        assert "AI_PROFILE_URL" in warning and TOKEN not in warning
+
+
+@pytest.mark.parametrize("bad", ["profiles:8091", "javascript:alert(1)", "http://", "http://[x"])
+@pytest.mark.parametrize("name", ["AI_PROFILE_URL", "AI_PROFILE_PAGE"])
+def test_profile_addresses_must_be_web_addresses(name, bad):
+    env = good_env(**{"AI_PROFILE_URL": URL, "AI_PROFILE_TOKEN": TOKEN, name: bad})
+    with pytest.raises(web.WebConfigError, match=name):
+        web.load_settings(env)
+
+
+def test_clis_started_by_the_app_never_see_the_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_PROFILE_TOKEN", TOKEN)
+    monkeypatch.setenv("PROFILE_TEST_OTHER", "kept")
+    show = "import os; print(os.environ.get('AI_PROFILE_TOKEN'), os.environ['PROFILE_TEST_OTHER'])"
+    _, out, _ = run_command([sys.executable, "-c", show], None, 60, str(tmp_path))
+    assert out.split() == ["None", "kept"]
+
+
+# ---- pages ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def rsa_key() -> Key:
+    return Key("profile-k1")
+
+
+@pytest.fixture
+def models() -> FakeProviders:
+    return FakeProviders(GOOD_ANSWER)
+
+
+@pytest.fixture
+def make_client(tmp_path, rsa_key, models):
+    def make(fake: FakeProfiles | None, llm_post=models, **env: str) -> TestClient:
+        if fake is not None:
+            env = {"AI_PROFILE_URL": URL, "AI_PROFILE_TOKEN": TOKEN, **env}
+        data_dir = str(tmp_path / "web-data")
+        settings = web.load_settings(
+            good_env(APP_SECRET_KEY=SECRET, OUTFIT_WEB_DATA=data_dir, **env), root=tmp_path
+        )
+        signing = SigningKeys(settings.access.certs_url, fetch=FakeCerts(rsa_key))
+        app = web.create_app(
+            settings,
+            AccessVerifier(settings.access, signing),
+            llm_post=llm_post,
+            weather_get=FakeWeather(),
+            profile_post=fake,
+        )
+        return TestClient(app, base_url=ORIGIN, follow_redirects=False)
+
+    return make
+
+
+def _text(page: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", page)).split())
+
+
+def _post(client: TestClient, rsa_key: Key, path: str, data: dict | None = None, **kw):
+    headers = as_user(rsa_key)
+    page = client.get("/history", headers=headers).text
+    token = re.search(r'<meta name="csrf-token" content="([^"]+)"', page).group(1)
+    return client.post(
+        path,
+        data={**(data or {}), "csrf_token": token},
+        headers={**headers, "Origin": ORIGIN},
+        **kw,
+    )
+
+
+def _seed(tmp_path) -> UserStorage:
+    store = _store(tmp_path, None)
+    for fields in WARDROBE:
+        UserCloset(store).add(fields)
+    store.save_preferences({"location": "02108", "timezone": "UTC"})
+    return store
+
+
+def test_keys_page_shows_what_comes_from_the_profile(make_client, rsa_key, tmp_path):
+    fake = FakeProfiles(
+        alice=[connection("anthropic", ANTHROPIC_KEY), connection("gemini", GEMINI_KEY)]
+    )
+    client = make_client(fake, AI_PROFILE_PAGE=PAGE)
+    page = client.get("/keys", headers=as_user(rsa_key)).text
+    section = page[page.index('id="profile-keys"') :].split("</section>")[0]
+    assert "Anthropic" in section and "Google Gemini" in section
+    assert "A key saved here wins" in section and f'href="{PAGE}"' in section
+    assert "is used instead" not in section
+
+    _store(tmp_path, None).add_key("gemini", "AIza-saved-in-the-app-1234567890123456")
+    page = client.get("/keys", headers=as_user(rsa_key)).text
+    assert "Google Gemini : your key saved here is used instead" in _text(page)
+    assert "Anthropic : your" not in _text(page)
+    bad = _post(client, rsa_key, "/keys", {"provider": "openai", "api_key": ""})
+    assert bad.status_code == 422 and 'id="profile-keys"' in bad.text
+    for secret in (ANTHROPIC_KEY, GEMINI_KEY, TOKEN):
+        assert secret not in page and secret not in bad.text
+
+
+def test_keys_page_tells_an_outage_from_an_empty_profile(make_client, rsa_key):
+    fake = FakeProfiles()
+    client = make_client(fake)
+    page = client.get("/keys", headers=as_user(rsa_key)).text
+    assert "Your AI profile has no keys this app can use." in _text(page)
+    assert "Open your AI profile" not in page  # no AI_PROFILE_PAGE, no link
+    fake.down = True
+    page = client.get("/keys", headers=as_user(rsa_key, BOB)).text
+    assert "Your AI profile can't be reached right now." in _text(page)
+
+
+def test_pages_are_unchanged_without_a_profile_service(make_client, rsa_key, tmp_path):
+    _seed(tmp_path)
+    client = make_client(None, AI_PROFILE_PAGE=PAGE)
+    assert "AI profile" not in client.get("/keys", headers=as_user(rsa_key)).text
+    assert _post(client, rsa_key, "/today/pick").status_code == 303
+    assert NO_KEY_NOTE in _text(client.get("/today", headers=as_user(rsa_key)).text)
+
+
+def test_a_pick_uses_the_profile_key_with_its_default_model(make_client, rsa_key, tmp_path, models):
+    store = _seed(tmp_path)
+    client = make_client(FakeProfiles(alice=[connection("anthropic", ANTHROPIC_KEY)]))
+    assert _post(client, rsa_key, "/today/pick").status_code == 303
+    (call,) = models.calls
+    assert ANTHROPIC_KEY in call["headers"].values()
+    assert call["body"]["model"] == store.catalog.get("anthropic").default_model
+
+
+SHOP = {"mode": "in-person", "budget": "200", "stores": "Uniqlo"}
+
+
+def _trip() -> dict[str, str]:
+    start = datetime.now(UTC).date() + timedelta(days=2)
+    return {"destination": "02108", "start": start.isoformat(), "end": start.isoformat()}
+
+
+def _submit(client: TestClient, rsa_key: Key, path: str):
+    """Use one AI feature and return the page that shows its result."""
+    if path == "/closet/photos":
+        res = _post(client, rsa_key, path, files=[("photo", ("a.jpg", JPEG, "image/jpeg"))])
+    else:
+        form = {"/shop/sessions": SHOP, "/trips": _trip()}.get(path, {})
+        res = _post(client, rsa_key, path, form)
+        assert res.status_code == 303, _text(res.text)
+        res = client.get(res.headers["location"], headers=as_user(rsa_key))
+    assert res.status_code == 200
+    return res
+
+
+@pytest.mark.parametrize("path", ["/today/pick", "/shop/sessions", "/trips", "/closet/photos"])
+@pytest.mark.parametrize("down", [True, False])
+def test_notes_tell_an_outage_from_having_no_key(make_client, rsa_key, tmp_path, path, down):
+    _seed(tmp_path)
+    fake = FakeProfiles()
+    fake.down = down
+    client = make_client(fake)
+    text = _text(_submit(client, rsa_key, path).text)
+    assert ("Your AI profile couldn't be reached, so" in text) is down
+    assert ("No AI key this app can use is saved here or in your AI profile" in text) is not down
+
+
+@pytest.mark.parametrize("path", ["/today/pick", "/shop/sessions", "/trips", "/closet/photos"])
+@pytest.mark.parametrize("down", [True, False])
+def test_notes_mention_an_outage_when_the_saved_key_fails(
+    make_client, rsa_key, tmp_path, path, down
+):
+    def out_of_credit(*args: object, **kw: object) -> bytes:
+        raise FetchError("HTTP 402")
+
+    _seed(tmp_path).add_key("openai", OPENAI_KEY)
+    fake = FakeProfiles()
+    fake.down = down
+    client = make_client(fake, llm_post=out_of_credit)
+    text = _text(_submit(client, rsa_key, path).text)
+    assert "AI provider" in text or "Your AI keys didn't give a usable answer" in text
+    assert ("Your AI profile couldn't be reached, so only the keys saved" in text) is down
+
+
+def test_a_find_mentions_an_outage_when_the_saved_key_fails(make_client, rsa_key, tmp_path):
+    def out_of_credit(*args: object, **kw: object) -> bytes:
+        raise FetchError("HTTP 402")
+
+    _seed(tmp_path).add_key("openai", OPENAI_KEY)
+    fake = FakeProfiles()
+    client = make_client(fake, llm_post=out_of_credit)
+    session = _post(client, rsa_key, "/shop/sessions", SHOP).headers["location"].split("?")[0]
+    fake.down = True
+    client = make_client(fake, llm_post=out_of_credit)  # no copy of the profile in memory
+    found = _post(client, rsa_key, f"{session}/finds", {"find": "Navy chinos", "price": "40"})
+    assert found.status_code == 303, _text(found.text)
+    page = client.get(found.headers["location"], headers=as_user(rsa_key)).text
+    assert "Your AI profile couldn't be reached, so only the keys saved" in _text(page)
+
+
+def test_a_photo_is_read_with_the_profile_key(make_client, rsa_key, tmp_path, models):
+    fake = FakeProfiles(alice=[connection("gemini", GEMINI_KEY)])
+    client = make_client(fake)
+    res = _post(client, rsa_key, "/closet/photos", files=[("photo", ("a.jpg", JPEG, "image/jpeg"))])
+    assert res.status_code == 200
+    assert models.calls and GEMINI_KEY in models.calls[0]["headers"].values()
+
+
+# ---- the morning pick ----------------------------------------------------------------------------
+
+
+def _outfits(tmp_path, fake: FakeProfiles, models, wx) -> UserOutfits:
+    """A fresh service each time, as after a restart: no copy of the profile in memory."""
+    profile = ProfileClient(URL, TOKEN, post=fake)
+    storage = WebStorage(tmp_path / "web-data", SecretBox(SECRET), profile=profile)
+    service = Outfits(storage, storage.catalog, weather_get=wx, llm_post=models)
+    return service.for_user(Identity(kind="user", email=ALICE))
+
+
+NOON = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+
+
+def test_a_morning_pick_waits_for_a_brief_outage(tmp_path, models):
+    _seed(tmp_path)
+    fake, wx = FakeProfiles(alice=[connection("anthropic", ANTHROPIC_KEY)]), FakeWeather()
+    fake.down = True
+    for _ in range(2):  # each scheduler pass asks again, without other requests
+        assert _outfits(tmp_path, fake, models, wx).ensure_morning(NOON) is None
+    outfits = _outfits(tmp_path, fake, models, wx)
+    assert outfits.for_day(NOON.date()) is None and wx.urls == []
+    assert outfits.morning_due(NOON) == NOON.date()
+    fake.down = False
+    entry = outfits.ensure_morning(NOON)
+    assert entry is not None and entry.origin == "morning" and entry.outfit.source != "rules"
+    assert len(models.calls) == 1
+
+
+def test_a_morning_pick_stops_waiting_during_a_long_outage(tmp_path, models):
+    _seed(tmp_path)
+    fake = FakeProfiles()
+    fake.down = True
+    outfits = _outfits(tmp_path, fake, models, FakeWeather())
+    began = []
+    for minutes in (0, 29, 31):
+        ago = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+        with outfits._db() as closet:
+            closet.conn.execute("UPDATE web_morning_runs SET created = ?", (ago,))
+            closet.conn.commit()
+        began.append(outfits.ensure_morning(NOON))
+    assert began[:2] == [None, None]
+    assert began[2] is not None and began[2].outfit.source == "rules"
+    assert "Your AI profile couldn't be reached" in began[2].note
+
+
+def test_a_morning_pick_does_not_wait_when_a_saved_key_will_do(tmp_path, models):
+    _seed(tmp_path).add_key("openai", OPENAI_KEY)
+    fake = FakeProfiles()
+    fake.down = True
+    entry = _outfits(tmp_path, fake, models, FakeWeather()).ensure_morning(NOON)
+    assert entry is not None and entry.outfit.source != "rules"
+
+
+def test_today_says_the_morning_pick_is_waiting(make_client, rsa_key, tmp_path):
+    _seed(tmp_path).save_preferences({"morning_time": "00:00"})
+    fake = FakeProfiles()
+    fake.down = True
+    page = _text(make_client(fake).get("/today", headers=as_user(rsa_key)).text)
+    assert "Your AI profile can't be reached right now, so your morning pick is waiting" in page
+    assert "Pick today's outfit" in page
+
+
+def test_today_does_not_blame_an_outage_when_nothing_suits(make_client, rsa_key, tmp_path):
+    store = _store(tmp_path, None)
+    parka = {"name": "Down parka", "category": "outerwear", "warmth": "5", "formality": "2"}
+    UserCloset(store).add({**parka, "colors": "black"})
+    store.save_preferences({"timezone": "UTC", "morning_time": "00:00"})
+    store.add_key("openai", OPENAI_KEY)
+    fake = FakeProfiles()
+    fake.down = True
+    client = make_client(fake)
+    page = _text(client.get("/today", headers=as_user(rsa_key)).text)
+    assert "No outfit picked yet today." in page and "morning pick is waiting" not in page
+    picked = _post(client, rsa_key, "/today/pick")
+    assert picked.status_code == 422 and "morning pick is waiting" not in _text(picked.text)
+
+
+# ---- logs ----------------------------------------------------------------------------------------
+
+
+def test_profile_keys_and_the_token_are_redacted_from_logs(make_client, rsa_key, tmp_path, caplog):
+    _seed(tmp_path)
+    key = "opaque-profile-key-without-a-known-prefix"
+    leaky = logging.getLogger("outfit_agent.web_profile")
+
+    def logging_post(url: str, data: bytes, headers: dict, **kw: object) -> bytes:
+        leaky.warning("calling with %s and %s", headers, TOKEN)
+        return FakeProviders(GOOD_ANSWER)(url, data, headers, **kw)
+
+    client = make_client(FakeProfiles(alice=[connection("openai", key)]), llm_post=logging_post)
+    assert _post(client, rsa_key, "/today/pick").status_code == 303
+    assert "calling with" in caplog.text and "[REDACTED]" in caplog.text
+    assert key not in caplog.text and TOKEN not in caplog.text

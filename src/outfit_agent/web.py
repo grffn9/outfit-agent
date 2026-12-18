@@ -52,6 +52,7 @@ from .web_ai import (
     load_catalog,
 )
 from .web_calendars import OAuthClient, Transport, oauth_clients_from_env
+from .web_profile import ProfileClient, ProfilePost
 from .web_store import (
     CLOCK_CHOICES,
     MAX_COLORS,
@@ -105,10 +106,21 @@ class WebSettings:
     ephemeral_secret: bool = False
     calendar_clients: tuple[OAuthClient, ...] = ()  # read-only Google / Microsoft calendars
     base_url: str = ""  # APP_BASE_URL: the public origin for OAuth redirect URIs
+    profile_url: str = ""  # AI_PROFILE_*: each person's own AI keys from a profile service
+    profile_token: str = field(default="", repr=False)
+    profile_page: str = ""  # where people edit their profile, for a link
 
     @property
     def logout_url(self) -> str:
         return self.access.logout_url if self.access and not self.dev_email else LOGOUT_PATH
+
+
+def _is_web_address(text: str) -> bool:
+    try:
+        parts = urlsplit(text)
+        return parts.scheme in ("https", "http") and bool(parts.hostname)
+    except ValueError:
+        return False
 
 
 def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettings:
@@ -184,6 +196,17 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
                 "APP_BASE_URL should be the app's public origin, e.g. https://app.example.com"
             )
 
+    profile = {n: get(n) for n in ("AI_PROFILE_URL", "AI_PROFILE_TOKEN", "AI_PROFILE_PAGE")}
+    if not (profile["AI_PROFILE_URL"] and profile["AI_PROFILE_TOKEN"]):
+        if profile["AI_PROFILE_URL"] or profile["AI_PROFILE_TOKEN"]:
+            warnings.append(
+                "AI profiles are off: they need both AI_PROFILE_URL and AI_PROFILE_TOKEN."
+            )
+        profile = dict.fromkeys(profile, "")
+    for name in ("AI_PROFILE_URL", "AI_PROFILE_PAGE"):
+        if profile[name] and not _is_web_address(profile[name]):
+            raise WebConfigError(f"{name} should be an http or https address")
+
     base_root = root or project_root()
     raw_data = get("OUTFIT_WEB_DATA")
     if raw_data:
@@ -202,6 +225,9 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
         ephemeral_secret=ephemeral_secret,
         calendar_clients=calendar_clients,
         base_url=base_url,
+        profile_url=profile["AI_PROFILE_URL"],
+        profile_token=profile["AI_PROFILE_TOKEN"],
+        profile_page=profile["AI_PROFILE_PAGE"],
     )
 
 
@@ -329,12 +355,13 @@ class Pages:
         self.storage = storage
         self.catalog = catalog
         self.http_get = http_get
-        self.redactor = SecretRedactingFilter(settings.secret_key)
+        self.redactor = SecretRedactingFilter(settings.secret_key, settings.profile_token)
         # Ancestor logger filters do not run on propagated records. Install at the emitters.
         for name in (
             "outfit_agent",
             __name__,
             "outfit_agent.web_ai",
+            "outfit_agent.web_profile",
             "outfit_agent.web_store",
             "outfit_agent.web_closet",
             "outfit_agent.web_closet_pages",
@@ -457,6 +484,7 @@ class Pages:
         request: Request,
         keys: list[StoredKey],
         *,
+        profile_html: str = "",
         notice_html: str = "",
         error_html: str = "",
         status_code: int = 200,
@@ -541,6 +569,7 @@ class Pages:
 <p class="muted">Keys are encrypted at rest and checked using only your own saved key.</p>
 {keys_block}
 </section>
+{profile_html}
 <section class="card" aria-labelledby="add-key">
 <h2 id="add-key">Add provider key</h2>
 <form method="post" action="/keys">
@@ -569,6 +598,41 @@ class Pages:
 </section>
 """
         return self.render(request, "AI keys", body, token=token, status_code=status_code)
+
+    async def _profile_section(self, store: UserStorage, keys: list[StoredKey]) -> str:
+        """Which providers the person's AI profile adds; "" when profiles are off."""
+        if store.profile is None:
+            return ""
+        found = await run_in_threadpool(store.profile_keys)
+        here = {key.provider for key in keys}
+        if store.profile_down:
+            body = (
+                "<p>Your AI profile can't be reached right now. Until it can, only the keys "
+                "saved here are used.</p>"
+            )
+        elif found:
+            rows = "".join(
+                f"<li><strong>{_e(self.catalog.get(cred.provider).label)}</strong>"
+                + (": your key saved here is used instead" if cred.provider in here else "")
+                + "</li>"
+                for cred in found
+            )
+            body = f'<ul class="provider-list">{rows}</ul>'
+        else:
+            body = "<p>Your AI profile has no keys this app can use.</p>"
+        link = (
+            f'<p><a class="btn secondary" href="{_e(self.settings.profile_page)}">'
+            "Open your AI profile</a></p>"
+            if self.settings.profile_page
+            else ""
+        )
+        return f"""<section class="card" aria-labelledby="profile-keys">
+<h2 id="profile-keys">From your AI profile</h2>
+{body}
+<p class="muted">A key saved here wins over your profile's key for the same provider. Keys saved
+here are tried first, then your profile's.</p>
+{link}
+</section>"""
 
     @staticmethod
     def _status_badge(status: str) -> str:
@@ -880,7 +944,10 @@ the server.</p>
             if item is None:
                 return not_found()
         notice_html = self._notice_banner(notice, item)
-        return self._render_keys_page(request, keys, notice_html=notice_html)
+        profile_html = await self._profile_section(store, keys)
+        return self._render_keys_page(
+            request, keys, profile_html=profile_html, notice_html=notice_html
+        )
 
     def _notice_banner(self, notice: str, match: StoredKey | None) -> str:
         if notice == "added":
@@ -936,6 +1003,7 @@ the server.</p>
             return self._render_keys_page(
                 request,
                 keys,
+                profile_html=await self._profile_section(store, keys),
                 error_html=err,
                 status_code=422,
                 selected_provider=provider,
@@ -1130,7 +1198,13 @@ the server.</p>
         except KeyValidationError as e:
             keys = await run_in_threadpool(store.list_keys)
             err = f'<p class="card err" role="alert">{_e(str(e))}</p>'
-            return self._render_keys_page(request, keys, error_html=err, status_code=422)
+            return self._render_keys_page(
+                request,
+                keys,
+                profile_html=await self._profile_section(store, keys),
+                error_html=err,
+                status_code=422,
+            )
 
         return RedirectResponse("/keys?notice=reordered", status_code=303, headers=SECURITY_HEADERS)
 
@@ -1235,6 +1309,7 @@ def create_app(
     weather_get: Callable[..., object] | None = None,
     calendar_fetch: Transport | None = None,
     link_check: Callable[[str, str, str], str] | None = None,
+    profile_post: ProfilePost | None = None,
     morning_every: float | None = None,
     shutdown_grace: float | None = None,
 ) -> ASGIApp:
@@ -1242,9 +1317,10 @@ def create_app(
     a fake `http_get` for key checks, a fake `llm_post` for model calls and a fake
     `weather_get` for Open-Meteo (daily picks and trips) and a fake `calendar_fetch` for
     calendar feeds, OAuth token endpoints and calendar APIs, and a fake `link_check` for
-    shopping product links. With `morning_every` (seconds), a background thread makes each
-    user's morning pick while the server runs (`run` turns it on); on shutdown the app waits up
-    to `shutdown_grace` seconds (default `web_outfits.SHUTDOWN_GRACE`) for them."""
+    shopping product links, and a fake `profile_post` for the AI profile service. With
+    `morning_every` (seconds), a background thread makes each user's morning pick while the
+    server runs (`run` turns it on); on shutdown the app waits up to `shutdown_grace` seconds
+    (default `web_outfits.SHUTDOWN_GRACE`) for them."""
     # These import this module, so not at the top.
     from .web_calendar_pages import CalendarPages
     from .web_calendars import Calendars
@@ -1263,6 +1339,11 @@ def create_app(
         settings.data_dir,
         SecretBox(settings.secret_key),
         catalog=resolved_catalog,
+        profile=(
+            ProfileClient(settings.profile_url, settings.profile_token, post=profile_post)
+            if settings.profile_url
+            else None
+        ),
     )
     tokens = CSRFTokens(settings.secret_key)
     pages = Pages(

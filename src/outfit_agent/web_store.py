@@ -36,8 +36,9 @@ from .config import Config
 from .db import SCHEMA as CLOSET_SCHEMA
 from .recommend import MAX_STYLE
 from .recommend import Context as OutfitContext
-from .secrets_box import SecretBox, mask_secret
+from .secrets_box import SecretBox, SecretError, mask_secret
 from .web_ai import KeyCheckResult, ProviderCatalog, UserCredential, load_catalog
+from .web_profile import ProfileClient, ProfileUnreachableError
 
 WEB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS provider_keys (
@@ -447,6 +448,9 @@ class UserStorage:
     root: Path
     crypto: SecretBox = field(repr=False)
     catalog: ProviderCatalog = field(default_factory=load_catalog, repr=False)
+    profile: ProfileClient | None = field(default=None, repr=False)
+    # Whether the last look at the person's AI profile failed, for the note on the page.
+    profile_down: bool = field(default=False, init=False)
 
     @property
     def owner(self) -> str:
@@ -606,10 +610,22 @@ class UserStorage:
             conn.close()
 
     def credentials(self) -> list[UserCredential]:
-        """This user's decrypted provider keys in their fallback order, for model calls made on
-        their behalf. Never shown or logged; callers wrap use in `SecretRedactingFilter`."""
+        """This user's decrypted provider keys in their fallback order, then their AI profile's
+        keys for providers with none here, for model calls made on their behalf. Never shown or
+        logged; callers wrap use in `SecretRedactingFilter`. A profile outage only sets
+        `profile_down`; it never raises."""
+        saved, unreadable = self._saved_credentials()
+        here = {cred.provider for cred in saved}
+        found = saved + [cred for cred in self.profile_keys() if cred.provider not in here]
+        if unreadable is not None and not found:
+            raise unreadable
+        return found
+
+    def _saved_credentials(self) -> tuple[list[UserCredential], SecretError | None]:
+        """The keys saved here and, when a profile could still stand in for it, the error from
+        one that can't be decrypted."""
         if not self.db_path.is_file():
-            return []
+            return [], None
         conn = self._connect()
         try:
             rows = conn.execute(
@@ -617,16 +633,52 @@ class UserStorage:
                 "ORDER BY position ASC, created ASC",
                 (self.owner,),
             ).fetchall()
-            return [
-                UserCredential(
-                    provider=row["provider"],
-                    model=row["model"],
-                    api_key=self.crypto.decrypt(row["encrypted_key"], context=self._aad()),
-                )
-                for row in rows
-            ]
         finally:
             conn.close()
+        saved: list[UserCredential] = []
+        unreadable = None
+        for row in rows:
+            try:
+                key = self.crypto.decrypt(row["encrypted_key"], context=self._aad())
+            except SecretError as e:
+                if self.profile is None:
+                    raise
+                unreadable = e
+                continue
+            saved.append(UserCredential(row["provider"], row["model"], key))
+        return saved, unreadable
+
+    def profile_keys(self) -> list[UserCredential]:
+        """The keys in this person's AI profile that this app knows how to name; empty when
+        profiles are off, and when the profile can't be reached (`profile_down`)."""
+        self.profile_down = False
+        if self.profile is None:
+            return []
+        try:
+            found = self.profile.keys(self.identity.email)
+        except ProfileUnreachableError:
+            self.profile_down = True
+            return []
+        known = {spec.id for spec in self.catalog.providers}
+        return [cred for cred in found if cred.provider in known]
+
+    def profile_note(self, so: str, gain: str) -> str:
+        """Why there was no key to use, for the note on a page; "" when profiles are off."""
+        if self.profile is None:
+            return ""
+        if self.profile_down:
+            return f"Your AI profile couldn't be reached, so {so}. Try again in a few minutes."
+        return (
+            f"No AI key this app can use is saved here or in your AI profile, so {so}. "
+            f"Add one in either place {gain}."
+        )
+
+    def outage_notes(self) -> list[str]:
+        """What to add when the keys saved here were tried and failed: the profile might have
+        had one that works."""
+        if not self.profile_down:
+            return []
+        return ["Your AI profile couldn't be reached, so only the keys saved here were tried."]
 
     def add_key(self, provider: str, api_key: str, model: str = "") -> StoredKey:
         try:
@@ -889,10 +941,12 @@ class WebStorage:
         base_dir: Path,
         crypto: SecretBox,
         catalog: ProviderCatalog | None = None,
+        profile: ProfileClient | None = None,
     ):
         self.base_dir = Path(base_dir)
         self.crypto = crypto
         self.catalog = catalog or load_catalog()
+        self.profile = profile
 
     def for_user(self, identity: Identity) -> UserStorage:
         folder = self.base_dir / "users" / user_dir_name(identity)
@@ -901,4 +955,5 @@ class WebStorage:
             root=folder,
             crypto=self.crypto,
             catalog=self.catalog,
+            profile=self.profile,
         )
