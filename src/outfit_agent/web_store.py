@@ -662,6 +662,13 @@ class UserStorage:
         known = {spec.id for spec in self.catalog.providers}
         return [cred for cred in found if cred.provider in known]
 
+    @property
+    def shared_ai_email(self) -> str:
+        """Who to ask the owner's shared AI for, after `credentials()`. "" while the person's AI
+        profile can't be reached: they may have keys there, and an outage mustn't move them onto
+        the owner's AI without saying so."""
+        return "" if self.profile_down else self.identity.email
+
     def profile_note(self, so: str, gain: str) -> str:
         """Why there was no key to use, for the note on a page; "" when profiles are off."""
         if self.profile is None:

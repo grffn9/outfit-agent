@@ -415,7 +415,7 @@ class UserCloset:
         """Ask the user's own providers, in their order, what the uploaded item is. `keys` are
         their credentials, read once by the caller so the ones used are the ones it redacts. The
         answer is checked with `clean_fields` (inside `intake.propose`) before it is shown."""
-        chain, skipped = user_chain(keys, catalog, post=post)
+        chain, skipped = user_chain(keys, catalog, post=post, email=self.store.shared_ai_email)
         if chain is None:
             note = self.store.profile_note(
                 "fill in the details yourself", "to have your photos read for you"

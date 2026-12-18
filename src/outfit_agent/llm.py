@@ -164,6 +164,9 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+SERVICE_TOKENS = ("AI_PROFILE_TOKEN", "SHARED_AI_TOKEN")
+
+
 def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tuple[int, str, str]:
     """(returncode, stdout, stderr). On timeout, kills the whole process tree and raises
     subprocess.TimeoutExpired."""
@@ -176,8 +179,8 @@ def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tu
         encoding="utf-8",
         errors="replace",
         cwd=cwd,
-        # The web app's service token may be in the same .env; no CLI needs it.
-        env={k: v for k, v in os.environ.items() if k != "AI_PROFILE_TOKEN"},
+        # The web app's service tokens may be in the same .env; no CLI needs them.
+        env={k: v for k, v in os.environ.items() if k not in SERVICE_TOKENS},
         start_new_session=os.name != "nt",
     )
     try:

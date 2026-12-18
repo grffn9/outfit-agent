@@ -5,7 +5,8 @@ and model examples are loaded directly from `../model-backends`. In environments
 sibling checkout (such as CI or isolated worktrees), built-in provider metadata is used.
 
 HTTP key verification runs through Python's `urllib` with `http.TLS` (or an injected fake
-`http_get`) and never reads host LLM environment variables or invokes host CLI tools.
+`http_get`) and never reads host LLM environment variables or invokes host CLI tools. The one
+host AI a user can reach is the gateway in `shared_backend`, for people its owner picked.
 """
 
 from __future__ import annotations
@@ -548,6 +549,8 @@ def check_provider_key(
 # Saved provider id -> `llm.ApiBackend` name, for providers whose APIs `llm.py` already speaks.
 CHAIN_BACKENDS = {"anthropic": "anthropic", "openai": "openai", "gemini": "google"}
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+SHARED_AI = "shared"
+SHARED_CHECK_TIMEOUT = 3
 
 
 @dataclass(frozen=True)
@@ -561,14 +564,17 @@ class UserCredential:
 
 @dataclass
 class OpenRouterBackend:
-    """OpenRouter's OpenAI-compatible chat API, called with the user's own key. Like
-    `llm.ApiBackend`, errors never include the key or the reply body."""
+    """OpenRouter's OpenAI-compatible chat API, called with the user's own key, or another host
+    that speaks it (`shared_backend`). Like `llm.ApiBackend`, errors never include the key or the
+    reply body."""
 
     model: str
     key: str = field(default="", repr=False)
     post: Callable[..., bytes] | None = field(default=None, repr=False)
     timeout: int = API_TIMEOUT
     name: str = "openrouter"
+    url: str = OPENROUTER_CHAT_URL
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
 
     def run(self, prompt: str, images: list[Path] | None = None, **_: object) -> str:
         content: list[dict] = [{"type": "text", "text": prompt}]
@@ -579,9 +585,13 @@ class OpenRouterBackend:
         body = {"model": self.model, "messages": [{"role": "user", "content": content}]}
         try:
             raw = (self.post or http.request)(
-                OPENROUTER_CHAT_URL,
+                self.url,
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.key}",
+                    **self.headers,
+                },
                 method="POST",
                 retries=1,
                 timeout=self.timeout,
@@ -601,14 +611,42 @@ class OpenRouterBackend:
         return text
 
 
+def shared_backend(
+    email: str, post: Callable[..., bytes] | None = None
+) -> OpenRouterBackend | None:
+    """The host's shared AI for this verified user, or None when the server has none or its owner
+    hasn't given this person access. The AI gateway (`SHARED_AI_URL`, in grffn9/vps-infra) decides
+    that and holds the provider keys; this app has only a token that says which app it is."""
+    url = (os.environ.get("SHARED_AI_URL") or "").strip().rstrip("/")
+    token = (os.environ.get("SHARED_AI_TOKEN") or "").strip()
+    if not (url and token and email):
+        return None
+    who = {"X-Shared-AI-User": email}
+    try:
+        (post or http.request)(
+            f"{url}/models",
+            headers={"Authorization": f"Bearer {token}", **who},
+            retries=1,
+            timeout=SHARED_CHECK_TIMEOUT,
+        )
+    except (http.FetchError, OSError):
+        return None
+    return OpenRouterBackend(
+        "auto", token, post=post, name=SHARED_AI, url=f"{url}/chat/completions", headers=who
+    )
+
+
 def user_chain(
     credentials: Sequence[UserCredential],
     catalog: ProviderCatalog | None = None,
     post: Callable[..., bytes] | None = None,
+    *,
+    email: str = "",
 ) -> tuple[Chain | None, list[str]]:
     """A model chain over the user's saved keys in their order, and the labels of saved
     providers that can't be called here (they are skipped, not borrowed from anyone else).
-    Never reads host keys or CLIs: with no usable key the answer is `(None, skipped)`."""
+    Never reads host keys or CLIs. With the user's verified `email`, the host's shared AI comes
+    last if its owner gave them access. With nothing usable the answer is `(None, skipped)`."""
     cat = catalog or load_catalog()
     backends: list = []
     skipped: list[str] = []
@@ -626,4 +664,6 @@ def user_chain(
             backends.append(OpenRouterBackend(model, cred.api_key, post=post))
         else:
             skipped.append(spec.label)
+    if shared := shared_backend(email, post):
+        backends.append(shared)
     return (Chain(backends) if backends else None), skipped

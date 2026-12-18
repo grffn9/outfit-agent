@@ -393,7 +393,9 @@ class UserShopping:
         if not use:
             return None, [], []
         keys = self._credentials()
-        chain, skipped = user_chain(keys, self.catalog, post=self.llm_post)
+        chain, skipped = user_chain(
+            keys, self.catalog, post=self.llm_post, email=self.store.shared_ai_email
+        )
         return chain, keys, skipped
 
     def _guard(self, keys: Sequence[UserCredential]) -> AbstractContextManager:

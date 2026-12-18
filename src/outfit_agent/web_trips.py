@@ -355,7 +355,9 @@ class UserTrips:
             style=style,
         )
         keys, key_error = self._credentials()
-        chain, skipped = user_chain(keys, self.catalog, post=self.llm_post)
+        chain, skipped = user_chain(
+            keys, self.catalog, post=self.llm_post, email=self.store.shared_ai_email
+        )
         with self._guard(keys):
             plan = plan_trip(trip, items, history, chain)
         notes: list[str] = []

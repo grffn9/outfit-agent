@@ -817,7 +817,9 @@ class UserOutfits:
         if place:
             ctx.place = place
         keys = self._credentials()
-        chain, skipped = user_chain(keys, self.catalog, post=self.llm_post)
+        chain, skipped = user_chain(
+            keys, self.catalog, post=self.llm_post, email=self.store.shared_ai_email
+        )
         guard: AbstractContextManager = (
             self.redactor.protect(*(k.api_key for k in keys)) if self.redactor else nullcontext()
         )

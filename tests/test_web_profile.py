@@ -312,10 +312,11 @@ def test_profile_addresses_must_be_web_addresses(name, bad):
         web.load_settings(env)
 
 
-def test_clis_started_by_the_app_never_see_the_token(monkeypatch, tmp_path):
-    monkeypatch.setenv("AI_PROFILE_TOKEN", TOKEN)
+@pytest.mark.parametrize("name", ["AI_PROFILE_TOKEN", "SHARED_AI_TOKEN"])
+def test_clis_started_by_the_app_never_see_the_token(monkeypatch, tmp_path, name):
+    monkeypatch.setenv(name, TOKEN)
     monkeypatch.setenv("PROFILE_TEST_OTHER", "kept")
-    show = "import os; print(os.environ.get('AI_PROFILE_TOKEN'), os.environ['PROFILE_TEST_OTHER'])"
+    show = f"import os; print(os.environ.get('{name}'), os.environ['PROFILE_TEST_OTHER'])"
     _, out, _ = run_command([sys.executable, "-c", show], None, 60, str(tmp_path))
     assert out.split() == ["None", "kept"]
 
@@ -476,6 +477,31 @@ def test_notes_mention_an_outage_when_the_saved_key_fails(
     text = _text(_submit(client, rsa_key, path).text)
     assert "AI provider" in text or "Your AI keys didn't give a usable answer" in text
     assert ("Your AI profile couldn't be reached, so only the keys saved" in text) is down
+
+
+@pytest.mark.parametrize("path", ["/today/pick", "/shop/sessions", "/trips", "/closet/photos"])
+@pytest.mark.parametrize("down", [True, False])
+def test_an_outage_never_falls_back_to_the_owners_shared_ai(
+    make_client, rsa_key, tmp_path, monkeypatch, path, down
+):
+    monkeypatch.setenv("SHARED_AI_URL", "http://ai-gateway:8090/v1")
+    monkeypatch.setenv("SHARED_AI_TOKEN", "app-token")
+    asked = []
+
+    def gateway(url: str, *args: object, headers: dict, **kw: object) -> bytes:
+        asked.append((url, headers["X-Shared-AI-User"]))
+        return b"{}"
+
+    _seed(tmp_path)
+    fake = FakeProfiles()
+    fake.down = down
+    text = _text(_submit(make_client(fake, llm_post=gateway), rsa_key, path).text)
+    assert ("Your AI profile couldn't be reached, so" in text) is down
+    if down:
+        assert asked == []
+    else:
+        assert {who for _, who in asked} == {ALICE}
+        assert any(url.endswith("/chat/completions") for url, _ in asked)
 
 
 def test_a_find_mentions_an_outage_when_the_saved_key_fails(make_client, rsa_key, tmp_path):
