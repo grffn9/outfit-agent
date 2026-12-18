@@ -76,8 +76,11 @@ Google); offline rules take over when none answers.
   new features.
 - Do not build charter non-goals: no public signup, app-managed passwords or login sessions,
   public profiles, social feeds or cross-user data sharing.
-- Do not add host-funded web AI, host LLM keys or CLIs in the web app, billing, usage metering,
-  live store inventory, checkout, affiliate links or native mobile apps.
+- Do not add host LLM keys or CLIs in the web app, billing, usage metering, live store inventory,
+  checkout, affiliate links or native mobile apps. The only host-funded web AI is the owner's
+  shared AI gateway (`SHARED_AI_URL`, `web_ai.shared_backend`), which runs in `grffn9/vps-infra`,
+  holds the keys, and decides who may use it and how much. A user's own keys always go first, and a
+  profile outage never falls back to it (`UserStorage.shared_ai_email`).
 - Never spend money, create accounts or API keys, deploy a tunnel, change a live dashboard or
   publish anything; all tests and acceptance checks must run locally and offline.
 - Preserve the Python 3.12+ `uv` CLI, local SQLite and files in `data/`, Open-Meteo,

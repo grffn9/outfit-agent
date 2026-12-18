@@ -335,7 +335,10 @@ saved location in your units, your style, fit, warmth, color and notes preferenc
 wore recently: a model answer that repeats a top or dress from the last few days, or a whole
 recent outfit, is sent back when the offline rules find another outfit that fits. Your own
 saved keys are tried in your fallback order, every answer is checked against your closet, and
-with no key, or when every provider fails, the offline rules pick and the page says so.
+with no key, or when every provider fails, the offline rules pick and the page says so. If the
+server's owner runs the AI gateway from `grffn9/vps-infra` (`SHARED_AI_URL`) and gave you access,
+their AI is tried after your own keys; you never see its keys. While your AI profile can't be
+reached, the owner's AI isn't used in its place.
 
 If you host a service that keeps each person's own AI keys for several apps, set `AI_PROFILE_URL`
 and `AI_PROFILE_TOKEN` and the app also uses the signed-in person's keys from there. Keys saved at

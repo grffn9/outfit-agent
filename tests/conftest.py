@@ -16,6 +16,8 @@ def _is_setting(key: str) -> bool:
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
+        "SHARED_AI_URL",
+        "SHARED_AI_TOKEN",
     )
 
 
