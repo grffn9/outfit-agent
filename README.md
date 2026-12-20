@@ -344,7 +344,9 @@ If you host a service that keeps each person's own AI keys for several apps, set
 and `AI_PROFILE_TOKEN` and the app also uses the signed-in person's keys from there. Keys saved at
 `/keys` are tried first and win for the same provider. `/keys` shows which providers come from the
 profile. When the service can't be reached, the app uses a copy up to 10 minutes old, then only the
-keys saved here; if those don't give an answer, the page says your profile couldn't be reached. See
+keys saved here; if those don't give an answer, the page says your profile couldn't be reached. On
+the VPS the owner's profile can also give the app their own Claude, ChatGPT and Antigravity plans
+(`ai-plans`, at `AI_PLANS_URL`), listed as "Your plans" and used only for them. See
 [AI profiles](docs/self-hosting.md#6-ai-profiles-optional).
 
 - `/today` shows the day's outfit. Once you have saved your settings, a pick is made at or after
@@ -526,7 +528,7 @@ in UTC), `OUTFIT_NTFY_TOPIC`, `OUTFIT_NTFY_SERVER`, `OUTFIT_SERVE_TOKEN` (signs 
 `OUTFIT_HOME` or pass `outfit --home <folder> ...`; `outfit schedule` includes it in the job.
 `outfit web` reads `APP_ENV`, `APP_HOST`, `APP_PORT`, `APP_SECRET_KEY`, `CF_ACCESS_TEAM_DOMAIN`,
 `CF_ACCESS_AUD`, `ALLOWED_EMAILS`, `ALLOWED_SERVICE_TOKENS`, `DEV_AUTH_EMAIL` and the optional
-`AI_PROFILE_URL`, `AI_PROFILE_TOKEN` and `AI_PROFILE_PAGE` (see
+`AI_PROFILE_URL`, `AI_PROFILE_TOKEN`, `AI_PROFILE_PAGE` and `AI_PLANS_URL` (see
 [In a browser](#in-a-browser-early)).
 
 ### Outside the US

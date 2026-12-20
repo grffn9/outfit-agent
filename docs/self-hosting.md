@@ -348,7 +348,7 @@ Content-Type: application/json
 ```
 
 and expects a 200 with the person's keys in the order to try them. Provider names are the ones
-`/keys` lists: `anthropic`, `openai`, `gemini`, `openrouter`.
+`/keys` lists: `anthropic`, `openai`, `gemini`, `openrouter`, plus `plans` (below).
 
 ```json
 {
@@ -367,6 +367,22 @@ Someone with no keys gets a 200 with an empty list. What the app does with the a
   uses its last copy if that is at most 10 minutes old, otherwise only the keys saved at `/keys`.
   If those don't give an answer, the page says the profile couldn't be reached. A morning pick with no other key waits up to
   30 minutes before the offline rules make it.
+
+### The owner's plans
+
+On the VPS, `grffn9/vps-infra` also runs `ai-plans`, which serves the owner's own Claude, ChatGPT
+and Antigravity plans through an OpenAI-compatible API. For the owner only, the profile adds:
+
+```json
+{ "provider": "plans", "env": "AI_PLANS_KEY", "key": "plans.<…>.<64 hex digits>" }
+```
+
+The key is a token that works for a few hours. The app uses it like any other profile key, in the
+profile's order, as the Bearer key for `POST <AI_PLANS_URL>/chat/completions` with model `plans`
+(`AI_PLANS_URL` defaults to `http://ai-plans:8092/v1`). `/keys` lists it as "Your plans"; it can't
+be saved there. It is only ever used for the person whose profile gave it, never as the server's
+shared AI. ai-plans refuses a photo when no plan can read it, and the app then tries the person's
+next key, or asks them to fill in the details.
 
 ## 7. Keep data across container recreation
 

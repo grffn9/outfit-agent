@@ -156,7 +156,7 @@ def test_compose_app_is_private_production_and_keeps_data_on_a_named_volume():
 
 def test_compose_passes_the_ai_profile_settings_and_leaves_them_off_by_default():
     env = compose()["services"]["app"]["environment"]
-    for name in ("AI_PROFILE_URL", "AI_PROFILE_TOKEN", "AI_PROFILE_PAGE"):
+    for name in ("AI_PROFILE_URL", "AI_PROFILE_TOKEN", "AI_PROFILE_PAGE", "AI_PLANS_URL"):
         assert env[name] == f"${{{name}:-}}", name
 
 
