@@ -1,0 +1,22 @@
+/* Swing tag design tokens: the one place for colors, type, spacing and shape.
+   Shared by the web app (app.css), `outfit serve` and the 403 page. See docs/design.md. */
+:root {
+  color-scheme: light dark;
+  --page: #f3f5f4; --surface: #ffffff; --ink: #15181a; --muted: #565c60;
+  --line: #d3d8d6; --field: #7f878b;
+  --accent: #2b3f8f; --accent-strong: #1f2f70; --on-accent: #ffffff;
+  --ok: #1f6b45; --warn: #855000; --err: #b3261e;
+  --sans: "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --t-xs: .75rem; --t-sm: .875rem; --t-md: 1rem; --t-lg: 1.25rem; --t-xl: 2rem;
+  --s1: .25rem; --s2: .5rem; --s3: .75rem; --s4: 1rem; --s6: 1.5rem; --s8: 2rem; --s12: 3rem;
+  --radius: 2px; --tap: 44px; --fade: 120ms;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #121416; --surface: #1b1e21; --ink: #ecefee; --muted: #a4abaf;
+    --line: #33383c; --field: #737b80;
+    --accent: #a9b7f5; --accent-strong: #c6d0fa; --on-accent: #121416;
+    --ok: #6cc596; --warn: #e5ae55; --err: #f58a80;
+  }
+}

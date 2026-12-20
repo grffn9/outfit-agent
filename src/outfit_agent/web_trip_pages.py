@@ -21,6 +21,7 @@ from starlette.routing import Route
 from .csrf import FIELD as CSRF_FIELD
 from .items import Item
 from .recommend import MAX_STYLE
+from .theme import tag
 from .web import (
     SECURITY_HEADERS,
     Pages,
@@ -82,8 +83,11 @@ def _item_list(ids: Sequence[str], items: Mapping[str, Item]) -> str:
             if i in items and items[i].status == "laundry"
             else ""
         )
-        rows.append(f"<li>{_e(_label(i, items))}{laundry}</li>")
-    return f"<ul>{''.join(rows)}</ul>"
+        rows.append(
+            f'<li class="item-row">{tag(items.get(i))}'
+            f"<div>{_e(_label(i, items))}{laundry}</div></li>"
+        )
+    return f'<ul class="item-list">{"".join(rows)}</ul>'
 
 
 def _notes(notes: Sequence[str]) -> str:
@@ -169,19 +173,27 @@ day and anything your closet is missing for your plans. Trips within {FORECAST_D
 forecast; trips further out use typical weather from past years.</p>
 <form method="post" action="/trips">
 {self._csrf(token)}
+<div class="fields">
+<div class="field wide">
 <label for="trip-destination">Where are you going?</label>
 <input id="trip-destination" name="destination" type="text" required
  maxlength="{MAX_DESTINATION}" placeholder="e.g. Burlington, VT"
  value="{_e(values.get("destination", ""))}"{dest_attr}>
 {dest_err}
+</div>
+<div class="field">
 <label for="trip-start">First day</label>
 <input id="trip-start" name="start" type="date" required min="{today.isoformat()}"
  value="{_e(start)}"{start_attr}>
 {start_err}
+</div>
+<div class="field">
 <label for="trip-end">Last day</label>
 <input id="trip-end" name="end" type="date" required min="{today.isoformat()}"
  value="{_e(end)}"{end_attr}>
 {end_err}
+</div>
+</div>
 <label for="trip-plans">Plans (optional)</label>
 <textarea id="trip-plans" name="plans" maxlength="{MAX_PLANS}" rows="3"
  placeholder="e.g. formal wedding Saturday, brewery tour Sunday"{plans_attr}>
@@ -201,7 +213,7 @@ forecast; trips further out use typical weather from past years.</p>
     def _summary_card(trip: SavedTrip) -> str:
         parts = [
             '<section class="card" aria-labelledby="trip-summary">',
-            '<h2 id="trip-summary">The trip</h2>',
+            '<h2 id="trip-summary">The trip</h2><div class="strip">',
             f"<p><strong>Where:</strong> {_e(trip.destination)}",
         ]
         if trip.place and trip.place.lower() != trip.destination.lower():
@@ -214,6 +226,7 @@ forecast; trips further out use typical weather from past years.</p>
         )
         if trip.style:
             parts.append(f"<p><strong>Style:</strong> {_e(trip.style)}</p>")
+        parts.append("</div>")
         basis = BASIS_TEXT.get(trip.basis)
         if basis:
             parts.append(f'<p class="muted">{_e(basis)}</p>')
@@ -253,16 +266,17 @@ forecast; trips further out use typical weather from past years.</p>
             iso = day.isoformat()
             entry = planned.get(iso)
             wx = trip.weather_on(iso)
-            parts = [f"<li><strong>{_e(day.strftime('%a'))} {_e(iso)}</strong>"]
+            parts = [f'<li class="day-row"><div><strong>{day:%a} {_e(iso)}</strong>']
             if wx is not None:
                 parts.append(f'<br><span class="muted">{_e(wx.line())}</span>')
+            parts.append("</div><div>")
             if entry is not None and entry.items:
-                parts.append(f"<br>{_e(', '.join(_label(i, items) for i in entry.items))}")
+                parts.append(_e(", ".join(_label(i, items) for i in entry.items)))
                 if entry.note:
                     parts.append(f"<br><em>{_e(entry.note)}</em>")
             else:
-                parts.append("<br>No outfit planned for this day.")
-            parts.append("</li>")
+                parts.append("No outfit planned for this day.")
+            parts.append("</div></li>")
             rows.append("".join(parts))
         return (
             '<section class="card" aria-labelledby="daily">'
@@ -303,7 +317,7 @@ forecast; trips further out use typical weather from past years.</p>
     @staticmethod
     def _trip_rows(trips: Sequence[SavedTrip]) -> str:
         if not trips:
-            return "<p>No trips yet.</p>"
+            return '<p class="empty">No trips yet.</p>'
         rows = []
         for t in trips:
             rows.append(

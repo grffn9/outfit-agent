@@ -34,6 +34,7 @@ from .db import Closet
 from .intake import Proposal, add_item, propose, update_item
 from .items import CATEGORIES, Item, ItemError, clean_fields
 from .llm import HEIC_HELP, Chain, LLMError
+from .theme import TOKENS
 
 MIN_TOKEN = 16
 MAX_FORM = 64 * 1024
@@ -57,27 +58,37 @@ HEIC_BRANDS = {
     b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
 }  # fmt: skip
 
-CSS = """
-:root { color-scheme: light dark; --line: #8886; --accent: #2563eb; }
+# Same tokens as `outfit web`, in system fonts: this page's policy allows no font files.
+CSS = (
+    TOKENS
+    + """
 * { box-sizing: border-box; }
-body { margin: 0; font: 16px/1.45 system-ui, sans-serif; }
-main { max-width: 34rem; margin: 0 auto; padding: 1rem; }
-h1 { font-size: 1.4rem; margin: .25rem 0 1rem; }
-label { display: block; margin: .75rem 0 .2rem; font-weight: 600; }
-input, select, textarea, button { width: 100%; font: inherit; padding: .65rem; border-radius: .5rem;
-  border: 1px solid var(--line); }
-input[type=checkbox] { width: auto; margin-right: .5rem; }
-label.check { display: flex; align-items: center; }
-button { margin-top: .6rem; cursor: pointer; background: transparent; color: inherit; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff;
-  font-weight: 600; }
-.row { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
-.note { padding: .7rem .8rem; border: 1px solid var(--line); border-radius: .5rem;
-  margin: .75rem 0; }
-.error { border-color: #dc2626; }
-.muted { opacity: .75; font-size: .9rem; }
-progress { width: 100%; }
+body { margin: 0; font: var(--t-md)/1.5 var(--sans); color: var(--ink); background: var(--page); }
+main { max-width: 34rem; margin: 0 auto; padding: var(--s4); }
+h1 { margin: var(--s2) 0 var(--s6); padding-bottom: var(--s3); font-size: var(--t-lg);
+  line-height: 1.15; border-bottom: 1px solid var(--ink); }
+a { color: var(--accent); text-underline-offset: .2em; }
+label { display: block; margin: var(--s3) 0 var(--s1); font-size: var(--t-sm); font-weight: 600; }
+input, select, textarea, button { width: 100%; min-height: var(--tap); font: inherit;
+  padding: var(--s2) var(--s3); color: var(--ink); background: var(--surface);
+  border: 1px solid var(--field); border-radius: var(--radius); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+::placeholder { color: var(--muted); opacity: 1; }
+input[type=checkbox] { width: 1.25rem; height: 1.25rem; min-height: 0; margin: 0 var(--s3) 0 0;
+  accent-color: var(--accent); }
+label.check { display: flex; align-items: center; min-height: var(--tap); }
+button { margin-top: var(--s3); cursor: pointer; background: transparent; font-weight: 600; }
+button:hover { border-color: var(--accent); color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.primary:hover { background: var(--accent-strong); }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
+.note { padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line);
+  margin: var(--s3) 0; }
+.error { border-color: var(--err); }
+.muted { color: var(--muted); font-size: var(--t-sm); }
+progress { width: 100%; accent-color: var(--accent); }
 """
+)
 _CSS_HASH = base64.b64encode(hashlib.sha256(CSS.encode()).digest()).decode()
 SECURITY_HEADERS = (
     (

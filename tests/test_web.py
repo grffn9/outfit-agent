@@ -437,6 +437,7 @@ ROUTES = [
     ("GET", "/"),
     ("GET", "/health"),
     ("GET", "/static/app.css"),
+    ("GET", "/static/fonts/archivo.woff2"),
     ("GET", "/cdn-cgi/access/logout"),
     ("GET", "/no-such-page"),
     ("GET", "/oauth/google/callback?code=abc"),

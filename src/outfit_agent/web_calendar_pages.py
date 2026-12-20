@@ -168,7 +168,7 @@ encrypted on this server, and disconnecting deletes them.</p>
             listing = f'<ul class="key-list">{items}</ul>'
         else:
             listing = (
-                '<p class="muted">No calendars yet. Picks treat every day as free until you add '
+                '<p class="empty">No calendars yet. Picks treat every day as free until you add '
                 "one.</p>"
             )
         body = f"""<h1>Your calendars</h1>

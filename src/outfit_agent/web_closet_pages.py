@@ -21,6 +21,7 @@ from starlette.routing import Route
 from .csrf import FIELD as CSRF_FIELD
 from .intake import Proposal
 from .items import STATUSES, Item, ItemError, describe
+from .theme import tag
 from .web import (
     SECURITY_HEADERS,
     Pages,
@@ -132,47 +133,71 @@ def _item_inputs(values: Mapping[str, object], *, category: bool, prefix: str = 
         return _e(str(values.get(name, "")))
 
     pid = f"{prefix}-" if prefix else ""
+
+    def field(control: str, wide: bool = False) -> str:
+        return f'<div class="field{" wide" if wide else ""}">{control}</div>'
+
     parts = [
-        f'<label for="{pid}name">Name</label>'
-        f'<input id="{pid}name" name="name" type="text" required maxlength="120" '
-        f'value="{v("name")}" placeholder="e.g. Navy merino crew sweater">'
+        '<div class="fields">',
+        field(
+            f'<label for="{pid}name">Name</label>'
+            f'<input id="{pid}name" name="name" type="text" required maxlength="120" '
+            f'value="{v("name")}" placeholder="e.g. Navy merino crew sweater">',
+            wide=True,
+        ),
     ]
     if category:
+        choices = _options(CATEGORY_LABELS, str(values.get("category", "")), "Choose a category")
         parts.append(
-            f'<label for="{pid}category">Category</label>'
-            f'<select id="{pid}category" name="category" required>'
-            f"{_options(CATEGORY_LABELS, str(values.get('category', '')), 'Choose a category')}"
-            "</select>"
+            field(
+                f'<label for="{pid}category">Category</label>'
+                f'<select id="{pid}category" name="category" required>{choices}</select>',
+                wide=True,
+            )
         )
-    parts.append(
-        f'<label for="{pid}warmth">Warmth</label>'
-        f'<select id="{pid}warmth" name="warmth">'
-        f"{_options(WARMTH_LABELS, str(values.get('warmth', '2')))}</select>"
-        f'<label for="{pid}formality">Formality</label>'
-        f'<select id="{pid}formality" name="formality">'
-        f"{_options(FORMALITY_LABELS, str(values.get('formality', '2')))}</select>"
-        f'<label for="{pid}colors">Colors</label>'
-        f'<input id="{pid}colors" name="colors" type="text" maxlength="200" '
-        f'value="{v("colors")}" placeholder="e.g. navy, white">'
-    )
     checked = " checked" if values.get("waterproof") else ""
-    parts.append(
-        f'<label class="check" for="{pid}waterproof">'
-        f'<input id="{pid}waterproof" name="waterproof" type="checkbox" value="yes"{checked}> '
-        "Waterproof (fine in the rain)</label>"
-    )
+    parts += [
+        field(
+            f'<label for="{pid}warmth">Warmth</label>'
+            f'<select id="{pid}warmth" name="warmth">'
+            f"{_options(WARMTH_LABELS, str(values.get('warmth', '2')))}</select>"
+        ),
+        field(
+            f'<label for="{pid}formality">Formality</label>'
+            f'<select id="{pid}formality" name="formality">'
+            f"{_options(FORMALITY_LABELS, str(values.get('formality', '2')))}</select>"
+        ),
+        field(
+            f'<label for="{pid}colors">Colors</label>'
+            f'<input id="{pid}colors" name="colors" type="text" maxlength="200" '
+            f'value="{v("colors")}" placeholder="e.g. navy, white">',
+            wide=True,
+        ),
+        field(
+            f'<label class="check" for="{pid}waterproof">'
+            f'<input id="{pid}waterproof" name="waterproof" type="checkbox" value="yes"{checked}> '
+            "Waterproof (fine in the rain)</label>",
+            wide=True,
+        ),
+    ]
     for name, label, hint in TEXT_INPUTS:
         placeholder = f' placeholder="{_e(hint)}"' if hint else ""
         parts.append(
-            f'<label for="{pid}{name}">{_e(label)}</label>'
-            f'<input id="{pid}{name}" name="{name}" type="text" maxlength="200" '
-            f'value="{v(name)}"{placeholder}>'
+            field(
+                f'<label for="{pid}{name}">{_e(label)}</label>'
+                f'<input id="{pid}{name}" name="{name}" type="text" maxlength="200" '
+                f'value="{v(name)}"{placeholder}>'
+            )
         )
     parts.append(
-        f'<label for="{pid}notes">Notes</label>'
-        f'<textarea id="{pid}notes" name="notes" maxlength="2000" '
-        f'placeholder="Fit, comfort, what it goes with">{v("notes")}</textarea>'
+        field(
+            f'<label for="{pid}notes">Notes</label>'
+            f'<textarea id="{pid}notes" name="notes" maxlength="2000" '
+            f'placeholder="Fit, comfort, what it goes with">{v("notes")}</textarea>',
+            wide=True,
+        )
     )
+    parts.append("</div>")
     return "".join(parts)
 
 
@@ -277,12 +302,12 @@ tags). iPhone HEIC photos need converting to JPEG first.</p>
             )
         if shown:
             rows = "".join(self._list_row(entry) for entry in shown)
-            listing = f'<ul class="item-list">{rows}</ul>'
+            listing = f'<ul class="rack">{rows}</ul>'
         elif everything:
-            listing = '<p class="muted">Nothing with this status.</p>'
+            listing = '<p class="empty">Nothing with this status.</p>'
         else:
             listing = (
-                '<p class="muted">Your closet is empty. <a href="/closet/add">Add your first '
+                '<p class="empty">Your closet is empty. <a href="/closet/add">Add your first '
                 "item</a> by hand or from a photo.</p>"
             )
         laundry = counts["laundry"]
@@ -325,18 +350,12 @@ anything is saved.</p>
     @staticmethod
     def _list_row(entry: ClosetEntry) -> str:
         item = entry.item
-        thumb = (
-            f'<img class="thumb" src="{_e(_photo_url(item.photos[0]))}" alt="" width="64" '
-            'height="64">'
-            if item.photos
-            else '<span class="thumb none" aria-hidden="true"></span>'
-        )
         return (
-            f'<li class="item-row">{thumb}<div>'
+            f"<li>{tag(item)}"
             f'<a href="/closet/items/{_e(entry.ref)}">{_e(item.name)}</a> '
-            f'<span class="muted">{_e(item.id)}</span><br>'
-            f'<span class="muted">{_e(describe(item))}</span> {_status_badge(item.status)}'
-            "</div></li>"
+            f'<span class="muted">{_e(describe(item))}</span> '
+            f'<span class="rack-foot"><span class="code">{_e(item.id)}</span> '
+            f"{_status_badge(item.status)}</span></li>"
         )
 
     # ---- add by hand ---------------------------------------------------------------------------
@@ -566,7 +585,7 @@ anything is saved.</p>
             f'<a href="{_e(_photo_url(name))}"><img class="preview" src="{_e(_photo_url(name))}" '
             f'alt="{_e(item.name)}, photo {n}" width="160" height="160"></a>'
             for n, name in enumerate(item.photos, 1)
-        )
+        ) or tag(item)
         notes = f"<p>{_e(item.notes)}</p>" if item.notes else '<p class="muted">No notes yet.</p>'
         body = f"""<h1>{_e(item.name)}</h1>
 {_notice(request)}{_error_card(error) if error else ""}

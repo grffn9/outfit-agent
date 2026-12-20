@@ -810,5 +810,5 @@ def test_stylesheet_uses_accessible_light_warning_color_and_keeps_dark_override(
     client, _, _ = _make_client(tmp_path, rsa_key)
     css = client.get("/static/app.css", headers=as_user(rsa_key, ALICE))
     assert css.status_code == 200
-    assert "--warn: #8a5700;" in css.text
-    assert "--warn: #f0b449;" in css.text
+    assert "--warn: #855000;" in css.text
+    assert "--warn: #e5ae55;" in css.text

@@ -26,6 +26,7 @@ import jwt
 from starlette.concurrency import run_in_threadpool
 
 from . import http
+from .theme import PLAIN_CSS
 
 log = logging.getLogger("outfit_agent.access")
 
@@ -41,10 +42,11 @@ MAX_JWKS_BYTES = 1024 * 1024
 FETCH_TIMEOUT = 5
 
 FORBIDDEN_HTML = (
-    b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
-    b"<title>Forbidden</title></head><body><h1>Forbidden</h1>"
-    b"<p>You don't have access to this page.</p></body></html>"
-)
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    f"<title>Forbidden</title><style>{PLAIN_CSS}</style></head><body><h1>Forbidden</h1>"
+    "<p>You don't have access to this page.</p></body></html>"
+).encode()
 
 
 class AccessDenied(Exception):  # noqa: N818 - a refusal, not a bug

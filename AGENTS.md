@@ -54,6 +54,8 @@ Google); offline rules take over when none answers.
   saved trips, `web_trip_pages.py` the trip pages, `access.py` the Cloudflare Access gate in front of every web route,
   `csrf.py` web form tokens and same-origin checks, `healthcheck.py` the container health probe
   (any HTTP answer is healthy).
+- `src/outfit_agent/theme.py` and `static/`: the look of every web page (design tokens, stylesheet,
+  self-hosted fonts, item tags). Read `docs/design.md` before adding or changing a page.
 - `Dockerfile`, `.dockerignore`, `compose.yaml`: the runtime-only web image, the app and the
   `cloudflared` tunnel sidecar on a private bridge with the `outfit-data` volume.
 - `data/` (gitignored) holds the user's closet database, photos, daily outfits, trips and

@@ -27,7 +27,7 @@ from zoneinfo import available_timezones
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from .access import (
@@ -44,6 +44,7 @@ from .config import project_root
 from .csrf import FIELD as CSRF_FIELD
 from .csrf import CSRFGuard, CSRFTokens
 from .secrets_box import SecretBox, SecretRedactingFilter
+from .theme import APP_CSS, APP_CSS_VERSION, FONTS, PLAIN_CSS, STATIC
 from .web_ai import (
     HttpGetFn,
     ProviderCatalog,
@@ -85,9 +86,20 @@ MORNING_EVERY = 60.0  # seconds between passes of the morning-pick scheduler
 ACCESS_COOKIE = "CF_Authorization"
 REQUIRED_ACCESS = ("CF_ACCESS_TEAM_DOMAIN", "CF_ACCESS_AUD", "ALLOWED_EMAILS")
 NOT_FOUND_HTML = (
-    b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
-    b"<title>Not Found</title></head><body><h1>Not Found</h1>"
-    b"<p>The requested resource was not found.</p></body></html>"
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    f"<title>Not Found</title><style>{PLAIN_CSS}</style></head><body><h1>Not Found</h1>"
+    "<p>The requested resource was not found.</p></body></html>"
+).encode()
+# The four main links, then everything behind "More". Pages under a link's path light it up.
+MAIN_LINKS = (("/today", "Today"), ("/closet", "Closet"), ("/shop", "Shop"), ("/trips", "Trips"))
+MORE_LINKS = (
+    ("/closet/add", "Add item"),
+    ("/with", "Items with me"),
+    ("/history", "History"),
+    ("/calendars", "Calendars"),
+    ("/settings", "Settings"),
+    ("/keys", "AI keys"),
 )
 
 
@@ -233,95 +245,6 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
 
 # ---- pages -------------------------------------------------------------------------------
 
-CSS = """
-:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #f6f5f2; --card: #fff;
-  --muted: #5b5b60; --accent: #2b5d8a; --line: #dcdad4; --ok: #1d6f42; --err: #b42318;
-  --warn: #8a5700; }
-@media (prefers-color-scheme: dark) {
-  :root { --fg: #eeeeec; --bg: #161618; --card: #222225; --muted: #b0b0b6;
-    --accent: #8cb8e0; --line: #3a3a3f; --ok: #5ec285; --err: #f97066; --warn: #f0b449; }
-}
-* { box-sizing: border-box; }
-body { margin: 0; font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--fg); background: var(--bg); }
-a { color: var(--accent); }
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible,
-textarea:focus-visible {
-  outline: 3px solid var(--accent); outline-offset: 2px;
-}
-.skip { position: absolute; left: -999px; }
-.skip:focus { left: 1rem; top: 1rem; background: var(--card); padding: .5rem; }
-.bar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center;
-  justify-content: space-between; padding: .75rem 1rem; border-bottom: 1px solid var(--line);
-  background: var(--card); }
-.brand { font-weight: 700; text-decoration: none; color: var(--fg); }
-.bar nav { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; }
-.who { color: var(--muted); overflow-wrap: anywhere; }
-main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
-h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 1rem; }
-h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: .75rem;
-  padding: 1rem 1.25rem; margin: 0 0 1rem; }
-.note { border-left: 4px solid var(--warn); }
-.ok { border-left: 4px solid var(--ok); }
-.err { border-left: 4px solid var(--err); }
-.email { overflow-wrap: anywhere; }
-.muted { color: var(--muted); font-size: .92rem; }
-label { display: block; font-weight: 600; margin: .75rem 0 .25rem; }
-input, select, textarea { width: 100%; font: inherit; padding: .55rem .7rem; min-height: 44px;
-  border-radius: .5rem; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
-button, .btn { display: inline-flex; align-items: center; justify-content: center; font: inherit;
-  padding: .55rem .95rem; min-height: 44px; border-radius: .5rem; text-decoration: none;
-  border: 1px solid var(--accent); background: var(--accent); color: var(--bg); cursor: pointer; }
-button.secondary, .btn.secondary { background: transparent; color: var(--accent); }
-button.danger { background: transparent; color: var(--err); border-color: var(--err); }
-.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; align-items: center; }
-.actions form { margin: 0; }
-.key-list { list-style: none; padding: 0; margin: 0; }
-.key-item { border: 1px solid var(--line); border-radius: .6rem; padding: .9rem 1rem;
-  margin: 0 0 .85rem; }
-.key-head { display: flex; flex-wrap: wrap; gap: .5rem; align-items: baseline;
-  justify-content: space-between; }
-.badge { display: inline-block; font-size: .82rem; font-weight: 600; padding: .15rem .5rem;
-  border-radius: 999px; border: 1px solid var(--line); }
-.badge-accepted { color: var(--ok); border-color: var(--ok); }
-.badge-refused { color: var(--err); border-color: var(--err); }
-.badge-unchecked { color: var(--warn); border-color: var(--warn); }
-textarea { min-height: 6rem; resize: vertical; }
-fieldset { border: 0; padding: 0; margin: 0 0 1rem; }
-legend { font-size: 1.15rem; font-weight: 700; padding: 0; }
-.field-error { color: var(--err); font-weight: 600; margin: .25rem 0 0; }
-.facts { margin: .25rem 0 0; }
-.facts div { display: flex; flex-wrap: wrap; gap: 0 .5rem; }
-.facts dt { font-weight: 600; }
-.facts dd { margin: 0; overflow-wrap: anywhere; }
-.provider-list { padding-left: 1.2rem; margin: .5rem 0 0; }
-.provider-list li { margin: .4rem 0; }
-code { font-size: .92em; overflow-wrap: anywhere; }
-h3 { font-size: 1rem; margin: 1rem 0 .25rem; }
-label.check { display: flex; gap: .5rem; align-items: center; font-weight: 600; }
-label.check input { width: auto; min-height: 0; }
-.filters { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: 0 0 .75rem; }
-.filters a[aria-current] { font-weight: 700; color: var(--fg); }
-.item-list { list-style: none; padding: 0; margin: 0; }
-.item-row { display: flex; gap: .75rem; align-items: flex-start; padding: .6rem 0;
-  border-top: 1px solid var(--line); }
-.item-row a { font-weight: 600; }
-.thumb { width: 64px; height: 64px; object-fit: cover; border-radius: .4rem; flex: none;
-  border: 1px solid var(--line); background: var(--bg); }
-.previews { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 .5rem; }
-.preview { width: 160px; height: 160px; object-fit: cover; border-radius: .5rem;
-  border: 1px solid var(--line); }
-.status-laundry { color: var(--warn); border-color: var(--warn); }
-.status-away, .status-retired { color: var(--muted); }
-.status-available { color: var(--ok); border-color: var(--ok); }
-@media (max-width: 30rem) {
-  h1 { font-size: 1.35rem; }
-  button, .btn { width: 100%; }
-  .actions form { width: 100%; }
-}
-"""
-
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -332,6 +255,22 @@ SECURITY_HEADERS = {
 
 def _e(text: str) -> str:
     return html.escape(text, quote=True)
+
+
+def _current_link(path: str) -> str:
+    """The navigation link a page belongs to: the longest one its path starts with."""
+    if path.startswith("/outfits/"):
+        return "/history"
+    links = [href for href, _ in (*MAIN_LINKS, *MORE_LINKS)]
+    return max((h for h in links if path == h or path.startswith(f"{h}/")), key=len, default="")
+
+
+def _nav_links(links: tuple[tuple[str, str], ...], here: str) -> str:
+    out = []
+    for href, label in links:
+        current = ' aria-current="true"' if href == here else ""
+        out.append(f'<a href="{href}"{current}>{_e(label)}</a>')
+    return "\n".join(out)
 
 
 def identity_of(request: Request) -> Identity:
@@ -409,16 +348,10 @@ class Pages:
                 '<p class="card note" role="status">Development mode: Cloudflare Access is off '
                 "and you are signed in from <code>DEV_AUTH_EMAIL</code>.</p>"
             )
-        nav_links = (
-            '<a href="/today">Today</a>\n<a href="/history">History</a>\n'
-            '<a href="/with">Items with me</a>\n'
-            '<a href="/closet">Closet</a>\n<a href="/closet/add">Add item</a>\n'
-            '<a href="/calendars">Calendars</a>\n<a href="/shop">Shop</a>\n'
-            '<a href="/trips">Trips</a>\n'
-            '<a href="/settings">Settings</a>\n<a href="/keys">AI keys</a>'
-            if identity.is_user
-            else ""
-        )
+        here = _current_link(request.url.path)
+        main_links = _nav_links(MAIN_LINKS, here) if identity.is_user else ""
+        more_links = _nav_links(MORE_LINKS, here) if identity.is_user else ""
+        more_cls = "more here" if here in dict(MORE_LINKS) else "more"
         doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -426,17 +359,25 @@ class Pages:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{_e(token)}">
 <title>{_e(title)} · Outfit Agent</title>
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/app.css?v={APP_CSS_VERSION}">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="bar">
+<div class="bar-in">
 <a class="brand" href="/">Outfit Agent</a>
-<nav aria-label="Account">
-{nav_links}
+<nav class="tabs" aria-label="Main">
+{main_links}
+<details class="{more_cls}">
+<summary>More</summary>
+<div class="more-menu">
+{more_links}
 <span class="who">Signed in as <strong class="email">{_e(identity.label)}</strong></span>
 <a href="{_e(self.settings.logout_url)}">Sign out</a>
+</div>
+</details>
 </nav>
+</div>
 </header>
 <main id="main">
 {banner}{body}
@@ -534,7 +475,7 @@ class Pages:
                     f'<div class="actions">'
                     f'<form method="post" action="/keys/{_e(item.id)}/test">'
                     f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
-                    f'<button type="submit">Test</button></form>'
+                    f'<button type="submit" class="secondary">Test</button></form>'
                     f"{up_form}{down_form}"
                     f'<a class="btn secondary" href="/keys/{_e(item.id)}">Edit</a>'
                     f'<form method="post" action="/keys/{_e(item.id)}/delete">'
@@ -669,30 +610,30 @@ time.</p>
 <h2 id="closet">Your closet</h2>
 <p>Add clothes by hand or from a photo, edit them, add notes, and track what's in the laundry
 or away.</p>
-<p class="actions"><a class="btn" href="/closet">Open your closet</a>
+<p class="actions"><a class="btn secondary" href="/closet">Open your closet</a>
 <a class="btn secondary" href="/closet/add">Add an item</a></p>
 </section>
 <section class="card" aria-labelledby="calendars">
 <h2 id="calendars">Your calendars</h2>
 <p>Connect a calendar account read-only, add a private ICS link or upload an <code>.ics</code>
 file, so each pick knows your events.</p>
-<p><a class="btn" href="/calendars">Manage calendars</a></p>
+<p><a class="btn secondary" href="/calendars">Manage calendars</a></p>
 </section>
 <section class="card" aria-labelledby="prefs">
 <h2 id="prefs">Your settings</h2>
 {self._context_summary(context)}
-<p><a class="btn" href="/settings">Edit settings and preferences</a></p>
+<p><a class="btn secondary" href="/settings">Edit settings and preferences</a></p>
 </section>
 <section class="card" aria-labelledby="keys">
 <h2 id="keys">Personal AI keys</h2>
 <p>Add, test, reorder, edit, and remove your encrypted personal LLM provider keys.</p>
-<p><a class="btn" href="/keys">Manage AI provider keys</a></p>
+<p><a class="btn secondary" href="/keys">Manage AI provider keys</a></p>
 </section>
 <section class="card" aria-labelledby="shopping">
 <h2 id="shopping">Shopping</h2>
 <p>Plan a trip to the stores around what your closet is missing, get a verdict on each thing you
 find by text or photo against your budget, or get online picks with checked product links.</p>
-<p class="actions"><a class="btn" href="/shop">Go shopping</a>
+<p class="actions"><a class="btn secondary" href="/shop">Go shopping</a>
 <a class="btn secondary" href="/shop/online">Shop online</a></p>
 </section>
 <section class="card" aria-labelledby="trips">
@@ -700,7 +641,7 @@ find by text or photo against your budget, or get online picks with checked prod
 <p>Plan what to pack for a trip from your closet: a packing list, an outfit to travel in, an
 outfit for each day and what your closet is missing, on the forecast for trips within 16 days
 and typical weather from past years for trips further out.</p>
-<p><a class="btn" href="/trips">Plan a trip</a></p>
+<p><a class="btn secondary" href="/trips">Plan a trip</a></p>
 </section>
 <section class="card" aria-labelledby="leave">
 <h2 id="leave">Sign out</h2>
@@ -708,7 +649,7 @@ and typical weather from past years for trips further out.</p>
 browser.</p>
 <form method="post" action="/signout">
 <input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
-<button type="submit">Sign out of this browser</button>
+<button type="submit" class="secondary">Sign out of this browser</button>
 </form>
 </section>
 """
@@ -792,33 +733,45 @@ browser.</p>
 {self._context_summary(context)}
 {saved_html}
 </section>
-<form method="post" action="/settings" class="card" novalidate>
+<form method="post" action="/settings" class="settings" novalidate>
 <input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
 <fieldset>
 <legend>Location</legend>
+<div class="fields">
+<div class="field">
 <label for="location">ZIP, postal code or city</label>
 <input id="location" name="location" type="text" value="{v("location")}"
  maxlength="{MAX_LOCATION}" autocomplete="postal-code" placeholder="A ZIP code or a city name"
 {described("location", "location-hint")}>
 <p class="muted" id="location-hint">Used to look up your weather.</p>
 {err("location")}
+</div>
+<div class="field">
 <label for="country">Country (two-letter code)</label>
 <input id="country" name="country" type="text" value="{v("country")}" maxlength="2"
  autocomplete="country" placeholder="US"{described("country")}>
 {err("country")}
+</div>
+</div>
 </fieldset>
 <fieldset>
 <legend>Units and time</legend>
+<div class="fields">
+<div class="field">
 <label for="units">Units</label>
 <select id="units" name="units"{described("units")}>
 {self._options(UNIT_CHOICES, values.get("units", ""))}
 </select>
 {err("units")}
+</div>
+<div class="field">
 <label for="clock">Clock format</label>
 <select id="clock" name="clock"{described("clock")}>
 {self._options(CLOCK_CHOICES, values.get("clock", ""))}
 </select>
 {err("clock")}
+</div>
+<div class="field">
 <label for="timezone">Timezone</label>
 <input id="timezone" name="timezone" type="text" list="timezone-choices"
  value="{v("timezone")}" maxlength="64" placeholder="e.g. America/New_York"
@@ -826,36 +779,52 @@ browser.</p>
 <datalist id="timezone-choices">{zones}</datalist>
 <p class="muted" id="timezone-hint">An IANA name such as America/New_York or Europe/London.</p>
 {err("timezone")}
+</div>
+<div class="field">
 <label for="morning_time">Local morning time</label>
 <input id="morning_time" name="morning_time" type="time" value="{v("morning_time")}"
 {described("morning_time", "morning-hint")}>
 <p class="muted" id="morning-hint">When your daily outfit should be ready.</p>
 {err("morning_time")}
+</div>
+</div>
 </fieldset>
 <fieldset>
 <legend>Style</legend>
+<div class="fields">
+<div class="field">
 <label for="style">Style</label>
 <input id="style" name="style" type="text" value="{v("style")}" maxlength="{MAX_STYLE}"
  placeholder="e.g. minimalist"{described("style")}>
 {err("style")}
+</div>
+<div class="field">
 <label for="fit">Fit</label>
 <input id="fit" name="fit" type="text" value="{v("fit")}" maxlength="{MAX_FIT}"
  placeholder="e.g. slim through the shoulders"{described("fit")}>
 {err("fit")}
+</div>
+<div class="field">
 <label for="warmth">Warmth preference</label>
 <select id="warmth" name="warmth"{described("warmth")}>
 {self._options(WARMTH_CHOICES, values.get("warmth", ""))}
 </select>
 {err("warmth")}
+</div>
+<div class="field">
 <label for="colors">Colors you like</label>
 <input id="colors" name="colors" type="text" value="{v("colors")}" maxlength="{MAX_COLORS}"
  placeholder="e.g. black, grey, rust"{described("colors")}>
 {err("colors")}
+</div>
+<div class="field wide">
 <label for="style_notes">Style notes</label>
 <textarea id="style_notes" name="style_notes" maxlength="{MAX_NOTES}"
  placeholder="Anything the stylist should know, e.g. no wool next to skin"
 {described("notes")}>{v("notes")}</textarea>
 {err("notes")}
+</div>
+</div>
 </fieldset>
 <div class="actions">
 <button type="submit">Save settings</button>
@@ -1230,9 +1199,19 @@ the server.</p>
 
     async def stylesheet(self, request: Request) -> Response:
         return Response(
-            CSS,
+            APP_CSS,
             media_type="text/css",
             headers={**SECURITY_HEADERS, "Cache-Control": "private, max-age=300"},
+        )
+
+    async def font(self, request: Request) -> Response:
+        name = request.path_params["name"]
+        if name not in FONTS:
+            return not_found()
+        return FileResponse(
+            STATIC / "fonts" / name,
+            media_type="font/woff2",
+            headers={**SECURITY_HEADERS, "Cache-Control": "private, max-age=86400"},
         )
 
     async def signout(self, request: Request) -> Response:
@@ -1413,8 +1392,12 @@ def create_app(
             # running picks off the event loop; their daemon threads can't delay exit after.
             await asyncio.to_thread(outfits.close, shutdown_grace)
 
+    async def unknown_page(_request: Request, _error: Exception) -> Response:
+        return not_found()
+
     routes = Starlette(
         lifespan=lifespan,
+        exception_handlers={404: unknown_page},
         routes=[
             Route("/", pages.home, methods=["GET"]),
             Route("/settings", pages.settings_page, methods=["GET"]),
@@ -1429,6 +1412,7 @@ def create_app(
             Route("/keys/{key_id}/delete", pages.keys_delete, methods=["POST"]),
             Route("/health", pages.health, methods=["GET"]),
             Route("/static/app.css", pages.stylesheet, methods=["GET"]),
+            Route("/static/fonts/{name}", pages.font, methods=["GET"]),
             Route("/signout", pages.signout, methods=["POST"]),
             Route(LOGOUT_PATH, pages.access_logout, methods=["GET"]),
             *closet.routes(),
