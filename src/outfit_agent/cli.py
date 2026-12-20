@@ -461,13 +461,13 @@ def _shop_finds(req: ShopRequest, chain: Chain | None, items: dict[str, Item]) -
     print("A blank line finishes.")
     try:
         while find := _ask_text("found> "):
-            price = price_in_text(find)
+            price = price_in_text(find, req.currency)
             while price is None:
                 text = _ask_text("Price? (blank to skip this one) ")
                 if not text:
                     break
                 try:
-                    price = parse_money(text)
+                    price = parse_money(text, req.currency)
                 except ShopError as e:
                     print(f"  {e}")
             if price is None:
@@ -476,7 +476,7 @@ def _shop_finds(req: ShopRequest, chain: Chain | None, items: dict[str, Item]) -
             _show_warnings(verdict)
             print(render.shopping_verdict(verdict, items))
             if price <= remaining and _ask("Buying it? [y/N] ") in ("y", "yes"):
-                bought.append((without_price(find), price))
+                bought.append((without_price(find, req.currency), price))
                 remaining -= price
                 print(f"{req.money(remaining)} left of {req.money(req.budget)}.")
     except KeyboardInterrupt:
@@ -505,7 +505,9 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     if market is None:
         market = US_MARKET
         warn(f"no store list for {cfg.country} yet; using US stores and US dollars")
-    budget = parse_money(args.budget or _ask_text("How much do you want to spend? "))
+    budget = parse_money(
+        args.budget or _ask_text("How much do you want to spend? "), market.currency
+    )
     wanted = args.want or ""
     suggestions = True
     if mode == "in-person":

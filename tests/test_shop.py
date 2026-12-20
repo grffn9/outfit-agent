@@ -238,6 +238,81 @@ def test_price_in_text(text, cents):
     assert shop.price_in_text(text) == cents
 
 
+EURO = shop.market_for("FR").currency
+POUND = shop.market_for("GB").currency
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [("49,90", 4990), ("€49,90", 4990), ("€ 49,9", 4990), ("1.299,00", 129900),
+     ("1.299", 129900), ("1.234.567,89", 123456789), ("1,20", 120), ("49.90", 4990),
+     ("1,200", 120000), ("1,200.50", 120050), ("€200", 20000)],
+)  # fmt: skip
+def test_parse_money_reads_decimal_commas_in_the_euro_area(text, cents):
+    assert shop.parse_money(text, EURO) == cents
+
+
+@pytest.mark.parametrize("currency", [shop.USD, POUND])
+def test_outside_the_euro_area_a_comma_still_groups_thousands(currency):
+    assert shop.parse_money("1,200", currency) == 120000
+    assert shop.parse_money("1,200.50", currency) == 120050
+    for text in ("49,90", "1.299,00", "1,20"):
+        with pytest.raises(shop.ShopError):
+            shop.parse_money(text, currency)
+
+
+@pytest.mark.parametrize("text", ["0,00", "1.2,50", "1,234,5", "1.23.456", "49,90,1", "abc"])
+def test_parse_money_rejects_broken_euro_amounts(text):
+    with pytest.raises(shop.ShopError):
+        shop.parse_money(text, EURO)
+
+
+def test_money_errors_show_an_example_in_the_markets_own_style():
+    with pytest.raises(shop.ShopError, match=r"like 200 or 49,90, got 'abc'"):
+        shop.parse_money("abc", EURO)
+    with pytest.raises(shop.ShopError, match=r"like 200 or 49\.90, got '49,90'"):
+        shop.parse_money("49,90", POUND)
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [("wool scarf €49,90", 4990), ("wool scarf 49,90 €", 4990), ("rain jacket 49,90 euros", 4990),
+     ("wool coat €1.299,00", 129900), ("wool coat 1.299,00 € on sale", 129900),
+     ("wool scarf €24.50", 2450), ("coat €1,200", 120000), ("Levi's 501 jeans", None)],
+)  # fmt: skip
+def test_price_in_text_reads_decimal_commas_in_the_euro_area(text, cents):
+    assert shop.price_in_text(text, EURO) == cents
+
+
+@pytest.mark.parametrize(
+    ("text", "cents"),
+    [("wool coat €1.299,00", None), ("wool coat 1.299,50 €", None), ("scarf $49,90", None),
+     ("coat $1,200", 120000), ("coat $68, size M", 6800), ("coat $68.", 6800)],
+)  # fmt: skip
+def test_price_in_text_outside_the_euro_area_reads_no_part_of_a_euro_style_price(text, cents):
+    assert shop.price_in_text(text) == cents
+
+
+def test_without_price_drops_a_whole_euro_style_price():
+    assert shop.without_price("wool coat €1.299,00", EURO) == "wool coat"
+    assert shop.without_price("grey scarf 49,90 €", EURO) == "grey scarf"
+
+
+def test_a_euro_area_model_answer_may_write_its_price_with_a_comma():
+    germany = shop.market_for("DE")
+    req = shop.ShopRequest(
+        mode="in-person",
+        budget=100_00,
+        items=[],
+        day=date(2026, 3, 2),
+        stores=[shop.find_store("Zara", germany)],
+        market=germany,
+    )
+    answer = {"picks": [{"name": "Merino crewneck", "category": "layer", "store": "Zara",
+                         "price": "49,90", "why": "warm", "pairs_with": []}]}  # fmt: skip
+    assert shop.check_plan_answer(answer, req).picks[0].price == 4990
+
+
 def test_named_stores_match_the_catalog_and_unknown_ones_are_kept():
     stores = shop.parse_stores("h&m, LL Bean, Bob's Thrift, H and M")
     assert [s.name for s in stores] == ["H&M", "L.L.Bean", "Bob's Thrift"]
@@ -752,6 +827,20 @@ def test_in_person_stores_are_looked_up_in_the_local_market(home, capsys, monkey
     assert code == 0, err
     assert "Marks & Spencer" in out and "£70 left" in out
     assert "Spent £30 of £100" in saved(home)[0]
+
+
+def test_in_person_shopping_in_the_euro_area_takes_decimal_commas(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_COUNTRY", "DE")
+    code, out, err, _ = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", "149,50", "--stores", "Zara", "--no-llm"],
+        ["merino crewneck €49,90", "y", "wool scarf", "zwanzig", "19,90", "n", ""],
+    )
+    assert code == 0, err
+    assert "like 200 or 49,90, got 'zwanzig'" in out
+    assert "€99.60 left of €149.50" in out
+    assert "merino crewneck" in saved(home)[0]
 
 
 def test_local_prices_scale_the_typical_prices():
