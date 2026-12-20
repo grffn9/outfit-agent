@@ -1,7 +1,8 @@
 """`outfit serve`: a small phone page for adding clothes, on the local network.
 
 The same flow as `outfit add`: send photos and/or a description, review what the model proposes
-(and any match to an existing item), then add, update, edit or cancel. Standard library only.
+(and any match to an existing item), then add, update, edit or cancel. Standard library only,
+apart from `cryptography` to read the HTTPS certificate's expiry date.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from email.message import Message
 from email.parser import HeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +56,11 @@ FORM_FIELDS = (
     "name", "category", "kind", "colors", "pattern", "brand", "size", "warmth", "formality",
     "material", "care", "notes",
 )  # fmt: skip
+EXPIRY_WARNING_DAYS = 14
+TLS_LOAD_ERROR = (
+    "couldn't load OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY: they must be PEM files, the "
+    "key must match the certificate and have no passphrase"
+)
 HEIC_BRANDS = {
     b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
 }  # fmt: skip
@@ -160,11 +167,96 @@ def tls_context(cert: Path | None, key: Path | None) -> ssl.SSLContext | None:
     try:  # a passphrase would make OpenSSL prompt on the console; refuse it instead
         context.load_cert_chain(cert, key, password=lambda: b"")
     except (ssl.SSLError, OSError, ValueError) as err:
-        raise ServeError(
-            "couldn't load OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY: they must be PEM files, the "
-            "key must match the certificate and have no passphrase"
-        ) from err
+        raise ServeError(TLS_LOAD_ERROR) from err
     return context
+
+
+@dataclass(frozen=True)
+class Certificate:
+    """What `outfit check` and `outfit serve` show about the HTTPS certificate: its path and
+    expiry date. Never the files' contents."""
+
+    path: Path
+    key: Path
+    expires: datetime  # UTC
+    names: tuple[str, ...] = ()
+
+    @property
+    def expiry(self) -> str:
+        return self.expires.strftime("%Y-%m-%d %H:%M UTC")
+
+    @property
+    def tailscale_name(self) -> str | None:
+        """The tailnet name (`*.ts.net`) when this is a Tailscale certificate."""
+        for name in self.names:
+            if name.lower().rstrip(".").endswith(".ts.net"):
+                return name.rstrip(".")
+        return None
+
+    def expired(self, now: datetime) -> bool:
+        return self.expires <= now
+
+
+def read_certificate(cert: Path, key: Path) -> Certificate:
+    """The expiry date and names of the first certificate in OUTFIT_SERVE_CERT (the server's own,
+    ahead of any chain). Call it after `tls_context` has accepted the files."""
+    from cryptography import x509  # imported here so other commands don't pay for it
+    from cryptography.x509.oid import NameOID
+
+    try:
+        parsed = x509.load_pem_x509_certificate(cert.read_bytes())
+        names = [
+            attr.value
+            for attr in parsed.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+            if isinstance(attr.value, str)
+        ]
+        try:
+            alt = parsed.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+            names += alt.value.get_values_for_type(x509.DNSName)
+        except x509.ExtensionNotFound:
+            pass
+        expires = parsed.not_valid_after_utc
+    except (OSError, ValueError) as err:
+        raise ServeError(TLS_LOAD_ERROR) from err
+    return Certificate(cert, key, expires, tuple(dict.fromkeys(names)))
+
+
+def load_https(cert: Path | None, key: Path | None) -> tuple[ssl.SSLContext, Certificate] | None:
+    """`tls_context` and what the certificate says about its expiry, or None for plain HTTP."""
+    context = tls_context(cert, key)
+    if context is None or cert is None or key is None:
+        return None
+    return context, read_certificate(cert, key)
+
+
+def _command_arg(path: Path) -> str:
+    text = str(path)
+    return f'"{text}"' if any(ch.isspace() for ch in text) else text
+
+
+def renew_hint(cert: Certificate) -> str:
+    name = cert.tailscale_name
+    if name is None:
+        return "renew it, then restart outfit serve"
+    command = (
+        f"tailscale cert --cert-file {_command_arg(cert.path)} "
+        f"--key-file {_command_arg(cert.key)} {name}"
+    )
+    return f"renew it with `{command}`, then restart outfit serve"
+
+
+def expiry_warning(cert: Certificate, now: datetime) -> str | None:
+    """A warning once the certificate is within EXPIRY_WARNING_DAYS of expiring, or past it."""
+    left = cert.expires - now
+    if left > timedelta(days=EXPIRY_WARNING_DAYS):
+        return None
+    if left <= timedelta(0):
+        status = f"the certificate expired on {cert.expiry}, so phones will refuse the page"
+    else:
+        days = left.days
+        soon = "in less than a day" if days == 0 else f"in {days} day{'s' * (days != 1)}"
+        status = f"the certificate expires on {cert.expiry}, {soon}"
+    return f"{status}; {renew_hint(cert)}"
 
 
 def wrap_connection(conn: socket.socket, tls: ssl.SSLContext) -> ssl.SSLSocket:

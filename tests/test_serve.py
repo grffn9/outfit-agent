@@ -6,6 +6,7 @@ import re
 import socket
 import ssl
 import threading
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -15,6 +16,7 @@ from outfit_agent.db import Closet
 from outfit_agent.llm import LLMError
 from outfit_agent.serve import (
     DRAFT_SECONDS,
+    EXPIRY_WARNING_DAYS,
     MAX_DRAFTS,
     MAX_PHOTOS,
     MAX_TEXT,
@@ -24,6 +26,9 @@ from outfit_agent.serve import (
     Request,
     ServeError,
     check_host,
+    expiry_warning,
+    load_https,
+    read_certificate,
     tls_context,
     wrap_connection,
 )
@@ -634,3 +639,88 @@ def test_https_sign_in_works_end_to_end_and_logs_no_secret(build, tmp_path, capf
     out, err = capfd.readouterr()
     for secret in (TOKEN, key.read_text(), cert.read_text()):
         assert secret not in out + err + head
+
+
+# ---- certificate expiry ------------------------------------------------------------------
+
+
+def test_https_reads_the_certificate_expiry_and_names(tmp_path):
+    cert_path, key_path = make_certificate(tmp_path)
+    tls, cert = load_https(cert_path, key_path)
+    assert isinstance(tls, ssl.SSLContext)
+    assert cert.path == cert_path and cert.key == key_path and "localhost" in cert.names
+    left = cert.expires - datetime.now(UTC)
+    assert timedelta(hours=23) < left <= timedelta(days=1)  # make_certificate's lifetime
+    assert cert.expiry == cert.expires.strftime("%Y-%m-%d %H:%M UTC")
+    assert cert.tailscale_name is None
+
+
+def test_https_is_plain_http_for_load_https_without_files():
+    assert load_https(None, None) is None
+
+
+def test_no_expiry_warning_with_time_to_spare(tmp_path):
+    cert = read_certificate(*make_certificate(tmp_path))
+    now = cert.expires - timedelta(days=EXPIRY_WARNING_DAYS, minutes=1)
+    assert expiry_warning(cert, now) is None and not cert.expired(now)
+
+
+@pytest.mark.parametrize(
+    ("left", "when"),
+    [
+        (timedelta(days=EXPIRY_WARNING_DAYS), "in 14 days"),
+        (timedelta(days=5, hours=3), "in 5 days"),
+        (timedelta(days=1, hours=1), "in 1 day;"),
+        (timedelta(hours=2), "in less than a day"),
+    ],
+)
+def test_expiry_warning_names_the_date_within_two_weeks(tmp_path, left, when):
+    cert = read_certificate(*make_certificate(tmp_path))
+    now = cert.expires - left
+    warning = expiry_warning(cert, now)
+    assert warning is not None and not cert.expired(now)
+    assert f"expires on {cert.expiry}" in warning and when in warning
+    assert "tailscale" not in warning and "restart outfit serve" in warning
+
+
+def test_expiry_warning_says_an_expired_certificate_has_expired(tmp_path):
+    cert = read_certificate(*make_certificate(tmp_path))
+    for now in (cert.expires, cert.expires + timedelta(days=3)):
+        warning = expiry_warning(cert, now)
+        assert cert.expired(now) and warning is not None
+        assert f"expired on {cert.expiry}" in warning and "expires on" not in warning
+
+
+def test_expiry_warning_gives_the_tailscale_renew_command(tmp_path):
+    folder = tmp_path / "tls dir"  # a space: the paths are quoted in the command
+    folder.mkdir()
+    cert_path, key_path = make_certificate(folder, name="laptop.tail1234.ts.net")
+    cert = read_certificate(cert_path, key_path)
+    assert cert.tailscale_name == "laptop.tail1234.ts.net"
+    warning = expiry_warning(cert, cert.expires - timedelta(days=3))
+    assert (
+        f'`tailscale cert --cert-file "{cert_path}" --key-file "{key_path}" '
+        "laptop.tail1234.ts.net`" in warning
+    )
+    expired = expiry_warning(cert, cert.expires + timedelta(days=1))
+    assert "expired on" in expired and "tailscale cert" in expired
+
+
+def test_expiry_warning_never_quotes_the_files(tmp_path):
+    cert_path, key_path = make_certificate(tmp_path, name="laptop.tail1234.ts.net")
+    cert = read_certificate(cert_path, key_path)
+    warning = expiry_warning(cert, cert.expires)
+    pem = cert_path.read_text() + key_path.read_text()
+    assert "BEGIN" not in warning
+    for line in pem.splitlines():
+        if line and not line.startswith("-----"):
+            assert line not in warning
+
+
+def test_reading_a_certificate_that_is_not_one_names_no_contents(tmp_path):
+    _, key = make_certificate(tmp_path)
+    junk = tmp_path / "junk.pem"
+    junk.write_text("-----BEGIN CERTIFICATE-----\nc2VjcmV0\n-----END CERTIFICATE-----\n")
+    with pytest.raises(ServeError) as err:
+        read_certificate(junk, key)
+    assert "c2VjcmV0" not in str(err.value) and "OUTFIT_SERVE_CERT" in str(err.value)

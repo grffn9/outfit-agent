@@ -1,7 +1,9 @@
 """End to end through `outfit ...` with a temporary closet; no network or LLM calls."""
 
 import ssl
-from datetime import date
+from datetime import date, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,13 +77,19 @@ def test_serve_listens_on_the_lan_address_by_default(home, capsys, monkeypatch):
     assert calls == [("192.168.1.20", 9000, None, False)] and token not in out + err
 
 
-def test_serve_uses_https_with_a_certificate_and_key_from_env(home, capsys, monkeypatch):
-    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+def use_certificate(home, name="localhost"):
+    """make_certificate's files in data/tls, set in .env. They expire in a day."""
     tls_dir = home / "data" / "tls"
-    tls_dir.mkdir(parents=True)
-    make_certificate(tls_dir)
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    cert, key = make_certificate(tls_dir, name=name)
     with (home / ".env").open("a", encoding="utf-8") as env:
         env.write("OUTFIT_SERVE_CERT=data/tls/cert.pem\nOUTFIT_SERVE_KEY=data/tls/key.pem\n")
+    return cert, key
+
+
+def test_serve_uses_https_with_a_certificate_and_key_from_env(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+    cert, key = use_certificate(home)
     calls = []
     monkeypatch.setattr(
         serve, "run", lambda app, host, port, tls: calls.append((host, tls, app.secure))
@@ -90,6 +98,78 @@ def test_serve_uses_https_with_a_certificate_and_key_from_env(home, capsys, monk
     assert code == 0, err
     [(host, tls, secure)] = calls
     assert host == "127.0.0.1" and isinstance(tls, ssl.SSLContext) and secure
+    # make_certificate's certificate expires tomorrow, well within the warning window
+    assert "outfit serve: warning: the certificate expires on " in err
+    assert "in less than a day" in err and "tailscale" not in err
+    assert "BEGIN" not in err and cert.read_text() not in err and key.read_text() not in err
+
+
+def test_serve_gives_the_tailscale_renew_command(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_SERVE_TOKEN", "correct-horse-battery-staple")
+    use_certificate(home, name="laptop.tail1234.ts.net")
+    monkeypatch.setattr(serve, "run", lambda app, host, port, tls: None)
+    code, _, err = run(capsys, "serve", "--host", "127.0.0.1")
+    assert code == 0, err
+    assert "outfit serve: warning:" in err and "`tailscale cert --cert-file " in err
+    assert "laptop.tail1234.ts.net`, then restart outfit serve" in err
+
+
+def no_llm_clis(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda n: None)
+    monkeypatch.setattr(cli, "_find_agy", lambda: None)
+
+
+def test_check_reports_plain_http(home, capsys, monkeypatch):
+    no_llm_clis(monkeypatch)
+    code, out, err = run(capsys, "check")
+    assert code == 0, out + err
+    assert "Phone page: plain HTTP (set OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY for HTTPS)" in out
+
+
+def test_check_reports_https_and_warns_before_the_certificate_expires(home, capsys, monkeypatch):
+    no_llm_clis(monkeypatch)
+    cert, key = use_certificate(home)
+    code, out, err = run(capsys, "check")
+    assert code == 0, out + err  # a warning, not a failure, until it has expired
+    where = str(Path("tls") / "cert.pem")
+    assert "Phone page: HTTPS, certificate and key load (" in out
+    assert f"{where}, expires " in out
+    assert "Phone page: WARNING (the certificate expires on " in out
+    assert "BEGIN" not in out and cert.read_text() not in out and key.read_text() not in out
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ("", "for HTTPS set both OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY"),
+        ("data/tls/nowhere.pem", "OUTFIT_SERVE_KEY: no file at "),
+        ("data/tls/junk.pem", "couldn't load OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY"),
+    ],
+)
+def test_check_fails_when_the_certificate_or_key_does_not_load(
+    home, capsys, monkeypatch, key, message
+):
+    no_llm_clis(monkeypatch)
+    use_certificate(home)
+    junk = home / "data" / "tls" / "junk.pem"
+    junk.write_text("-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n")
+    monkeypatch.setenv("OUTFIT_SERVE_KEY", key)  # wins over .env
+    code, out, _ = run(capsys, "check")
+    assert code == 1
+    assert f"Phone page: HTTPS, FAILED ({message}" in out and "c2VjcmV0" not in out
+
+
+def test_check_fails_once_the_certificate_has_expired(home, capsys):
+    cert_path, key_path = use_certificate(home, name="laptop.tail1234.ts.net")
+    cfg = SimpleNamespace(serve_cert=cert_path, serve_key=key_path)
+    expires = serve.read_certificate(cert_path, key_path).expires
+    assert cli.check_phone_page(cfg, expires - timedelta(days=30))
+    out = capsys.readouterr().out
+    assert "Phone page: HTTPS, certificate and key load" in out and "WARNING" not in out
+    assert not cli.check_phone_page(cfg, expires + timedelta(days=1))
+    out = capsys.readouterr().out
+    assert "Phone page: FAILED (the certificate expired on " in out
+    assert "`tailscale cert --cert-file " in out
 
 
 def test_serve_explains_a_certificate_without_a_key(home, capsys, monkeypatch):
