@@ -23,14 +23,15 @@ from starlette.testclient import TestClient
 from outfit_agent import web
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
 from outfit_agent.http import FetchError
-from outfit_agent.llm import run_command
+from outfit_agent.llm import Chain, LLMError, run_command
 from outfit_agent.secrets_box import SecretBox, SecretError
+from outfit_agent.web_ai import UserCredential, shared_backend, user_chain
 from outfit_agent.web_closet import UserCloset
 from outfit_agent.web_outfits import NO_KEY_NOTE, Outfits, UserOutfits
 from outfit_agent.web_profile import ProfileClient, ProfileUnreachableError, default_post
-from outfit_agent.web_store import UserStorage, WebStorage
+from outfit_agent.web_store import KeyValidationError, UserStorage, WebStorage
 from tests.test_web import FakeCerts, Key, as_user, good_env
-from tests.test_web_closet import JPEG, FakeProviders
+from tests.test_web_closet import JPEG, PROPOSAL, FakeProviders
 from tests.test_web_outfits import GOOD_ANSWER, WARDROBE, FakeWeather
 
 ALICE = "alice@example.com"
@@ -622,3 +623,248 @@ def test_profile_keys_and_the_token_are_redacted_from_logs(make_client, rsa_key,
     assert _post(client, rsa_key, "/today/pick").status_code == 303
     assert "calling with" in caplog.text and "[REDACTED]" in caplog.text
     assert key not in caplog.text and TOKEN not in caplog.text
+
+
+# ---- the owner's plans ---------------------------------------------------------------------------
+
+PLANS_TOKEN = "plans.eyJzdWIiOiJvd25lciIsImV4cCI6MX0." + "0a" * 32
+PLANS_CHAT = "http://ai-plans:8092/v1/chat/completions"
+
+
+def plans(key: str = PLANS_TOKEN, env: str = "AI_PLANS_KEY") -> dict:
+    return {"provider": "plans", "env": env, "key": key}
+
+
+class FakePlans(FakeProviders):
+    """ai-plans' and the shared AI gateway's OpenAI-compatible chat APIs next to the other
+    providers. Like ai-plans when no signed-in plan can read images, it can refuse photos with a
+    400."""
+
+    def __init__(self, answer: object = GOOD_ANSWER, *, refuse_images: bool = False):
+        super().__init__(answer)
+        self.refuse_images = refuse_images
+
+    def __call__(self, url: str, data: bytes | None = None, headers=None, **kw: object) -> bytes:
+        headers = headers or {}
+        if not url.endswith(("/chat/completions", "/models")):
+            return super().__call__(url, data, headers, **kw)
+        body = json.loads(data) if data else {}
+        self.calls.append({"url": url, "headers": headers, "body": body})
+        if url.endswith("/models"):
+            return b'{"data": []}'
+        parts = body["messages"][0]["content"]
+        if self.refuse_images and "ai-plans" in url:
+            if any(p["type"] == "image_url" for p in parts):
+                raise FetchError("HTTP 400 from ai-plans")
+        text = self.answer if isinstance(self.answer, str) else json.dumps(self.answer)
+        return json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+
+    def plans_calls(self) -> list[dict]:
+        return [c for c in self.calls if "ai-plans" in c["url"]]
+
+
+@pytest.fixture
+def no_plans_url(monkeypatch):
+    monkeypatch.delenv("AI_PLANS_URL", raising=False)
+
+
+def test_a_well_formed_plans_token_is_kept_in_the_profiles_order():
+    fake = FakeProfiles(alice=[plans(), connection("gemini", GEMINI_KEY)])
+    keys = ProfileClient(URL, TOKEN, post=fake).keys(ALICE)
+    assert pairs(keys) == [("plans", PLANS_TOKEN), ("gemini", GEMINI_KEY)]
+    assert PLANS_TOKEN not in repr(keys)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        plans("plans.short." + "0a" * 32),  # too short a middle
+        plans(PLANS_TOKEN.upper()),  # hex digits are lowercase
+        plans(PLANS_TOKEN[:-1]),  # 63 hex digits
+        plans(PLANS_TOKEN + "0"),  # 65
+        plans(PLANS_TOKEN.replace("eyJ", "e+J")),  # not base64url
+        plans("sk-ant-profile-anthropic-key-for-tests-1234"),  # another provider's key
+        plans(PLANS_TOKEN + "\n"),
+        plans(env="OPENAI_API_KEY"),
+        {"provider": "plans", "key": PLANS_TOKEN},  # no env
+    ],
+)
+def test_a_malformed_plans_entry_is_dropped(entry):
+    fake = FakeProfiles(alice=[entry, connection("gemini", GEMINI_KEY)])
+    assert pairs(ProfileClient(URL, TOKEN, post=fake).keys(ALICE)) == [("gemini", GEMINI_KEY)]
+
+
+def test_the_plans_token_joins_the_profile_keys_and_is_never_saved(tmp_path):
+    store = _store(tmp_path, FakeProfiles(alice=[plans(), connection("gemini", GEMINI_KEY)]))
+    store.add_key("openai", OPENAI_KEY)
+    assert pairs(store.credentials()) == [
+        ("openai", OPENAI_KEY),
+        ("plans", PLANS_TOKEN),
+        ("gemini", GEMINI_KEY),
+    ]
+    with pytest.raises(KeyValidationError):
+        store.add_key("plans", PLANS_TOKEN)
+    assert PLANS_TOKEN.encode() not in store.db_path.read_bytes()
+
+
+def test_a_plans_key_asks_ai_plans_with_the_token_and_model_plans(no_plans_url):
+    post = FakePlans("hello")
+    chain, skipped = user_chain([UserCredential("plans", "", PLANS_TOKEN)], post=post)
+    assert skipped == [] and [b.name for b in chain.backends] == ["plans"]
+    assert chain.backends[0].run("hi") == "hello"
+    ((call,),) = [post.calls]
+    assert call["url"] == PLANS_CHAT
+    assert call["headers"]["Authorization"] == f"Bearer {PLANS_TOKEN}"
+    assert call["body"]["model"] == "plans"
+    assert PLANS_TOKEN not in repr(chain)
+
+
+def test_ai_plans_url_moves_the_endpoint(monkeypatch):
+    monkeypatch.setenv("AI_PLANS_URL", " http://plans.internal:9000/v1/ ")
+    post = FakePlans("hello")
+    chain, _ = user_chain([UserCredential("plans", "", PLANS_TOKEN)], post=post)
+    chain.backends[0].run("hi")
+    assert post.calls[0]["url"] == "http://plans.internal:9000/v1/chat/completions"
+
+
+def test_a_plans_error_never_quotes_the_token(no_plans_url):
+    def refused(*args: object, **kw: object) -> bytes:
+        raise FetchError("HTTP 401 from ai-plans")
+
+    chain, _ = user_chain([UserCredential("plans", "", PLANS_TOKEN)], post=refused)
+    with pytest.raises(LLMError) as error:
+        chain.ask_json("hi")
+    assert "plans" in str(error.value) and PLANS_TOKEN not in str(error.value)
+
+
+def test_nothing_uses_ai_plans_without_the_token(no_plans_url, monkeypatch):
+    post = FakePlans()
+    assert user_chain([], post=post, email=ALICE) == (None, [])
+    bad = UserCredential("plans", "", "plans.not-a-token")
+    assert user_chain([bad], post=post) == (None, [])
+    with pytest.raises(LLMError):
+        Chain.parse("plans")  # the CLI's own AI can't name it
+    monkeypatch.setenv("SHARED_AI_URL", "http://ai-gateway:8090/v1")
+    monkeypatch.setenv("SHARED_AI_TOKEN", "app-token")
+    shared = shared_backend(ALICE, post)
+    assert shared is not None and "ai-plans" not in shared.url and shared.model != "plans"
+    assert post.plans_calls() == []
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    monkeypatch.setenv("SHARED_AI_URL", "http://ai-gateway:8090/v1")
+    monkeypatch.setenv("SHARED_AI_TOKEN", "app-token")
+
+
+def _chats(models: FakePlans, host: str) -> list[dict]:
+    return [c for c in models.calls if host in c["url"] and c["url"].endswith("/completions")]
+
+
+@pytest.mark.parametrize("path", ["/today/pick", "/shop/sessions", "/trips"])
+def test_the_owners_plans_come_before_the_shared_ai(
+    make_client, rsa_key, tmp_path, gateway, no_plans_url, path
+):
+    _seed(tmp_path)
+    models = FakePlans()
+    _submit(make_client(FakeProfiles(alice=[plans()]), llm_post=models), rsa_key, path)
+    assert _chats(models, "ai-plans")
+    for call in _chats(models, "ai-plans"):
+        assert call["url"] == PLANS_CHAT and call["body"]["model"] == "plans"
+        assert call["headers"]["Authorization"] == f"Bearer {PLANS_TOKEN}"
+    assert _chats(models, "ai-gateway") == []
+    for call in models.calls:  # the gateway's access check never carries the token either
+        if "ai-gateway" in call["url"]:
+            assert PLANS_TOKEN not in json.dumps(call["headers"])
+
+
+def test_someone_else_never_gets_the_owners_plans(
+    make_client, rsa_key, tmp_path, gateway, no_plans_url
+):
+    storage = WebStorage(tmp_path / "web-data", SecretBox(SECRET))
+    store = storage.for_user(Identity(kind="user", email=BOB))
+    for fields in WARDROBE:
+        UserCloset(store).add(fields)
+    store.save_preferences({"location": "02108", "timezone": "UTC"})
+    models = FakePlans()
+    client = make_client(FakeProfiles(alice=[plans()], bob=[]), llm_post=models)
+    client.get("/keys", headers=as_user(rsa_key))  # Alice's token is in memory now
+    headers = as_user(rsa_key, BOB)
+    page = client.get("/history", headers=headers).text
+    csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', page).group(1)
+    picked = client.post(
+        "/today/pick", data={"csrf_token": csrf}, headers={**headers, "Origin": ORIGIN}
+    )
+    assert picked.status_code == 303
+    assert _chats(models, "ai-plans") == []
+    assert [c["headers"]["X-Shared-AI-User"] for c in _chats(models, "ai-gateway")] == [BOB]
+    assert PLANS_TOKEN not in json.dumps([c["headers"] for c in models.calls])
+
+
+def test_a_photo_plans_cant_read_goes_to_the_next_key(make_client, rsa_key, no_plans_url):
+    models = FakePlans(PROPOSAL, refuse_images=True)
+    fake = FakeProfiles(alice=[plans(), connection("gemini", GEMINI_KEY)])
+    res = _submit(make_client(fake, llm_post=models), rsa_key, "/closet/photos")
+    assert [c["url"].split("/")[2] for c in models.calls] == [
+        "ai-plans:8092",
+        "generativelanguage.googleapis.com",
+    ]
+    image = models.calls[0]["body"]["messages"][0]["content"][1]["image_url"]["url"]
+    assert image.startswith("data:image/jpeg;base64,")
+    assert "Proposed by your google key" in _text(res.text)
+
+
+def test_a_photo_only_plans_refuse_is_filled_in_by_hand(make_client, rsa_key, no_plans_url):
+    models = FakePlans(PROPOSAL, refuse_images=True)
+    res = _submit(
+        make_client(FakeProfiles(alice=[plans()]), llm_post=models), rsa_key, "/closet/photos"
+    )
+    assert len(models.plans_calls()) == 1
+    assert "couldn't describe this photo right now, so fill in the details yourself" in _text(
+        res.text
+    )
+    assert PLANS_TOKEN not in res.text
+
+
+def test_a_morning_pick_uses_the_owners_plans(tmp_path, no_plans_url):
+    _seed(tmp_path)
+    models = FakePlans()
+    entry = _outfits(tmp_path, FakeProfiles(alice=[plans()]), models, FakeWeather()).ensure_morning(
+        NOON
+    )
+    assert entry is not None and entry.outfit.source == "plans"
+    assert len(models.plans_calls()) == 1
+
+
+def test_keys_page_names_the_plans_and_offers_no_way_to_save_them(make_client, rsa_key):
+    client = make_client(FakeProfiles(alice=[plans(), connection("gemini", GEMINI_KEY)]))
+    page = client.get("/keys", headers=as_user(rsa_key)).text
+    section = page[page.index('id="profile-keys"') :].split("</section>")[0]
+    assert "Your plans" in _text(section) and "Google Gemini" in section
+    assert 'value="plans"' not in page and PLANS_TOKEN not in page
+    saved = _post(client, rsa_key, "/keys", {"provider": "plans", "api_key": PLANS_TOKEN})
+    assert saved.status_code == 422 and PLANS_TOKEN not in saved.text
+
+
+def test_a_pick_by_the_plans_says_so(make_client, rsa_key, tmp_path, no_plans_url):
+    _seed(tmp_path)
+    client = make_client(FakeProfiles(alice=[plans()]), llm_post=FakePlans())
+    assert _post(client, rsa_key, "/today/pick").status_code == 303
+    page = _text(client.get("/today", headers=as_user(rsa_key)).text)
+    assert "Picked by your plans" in page and "plans key" not in page
+
+
+def test_the_plans_token_is_redacted_from_logs(
+    make_client, rsa_key, tmp_path, caplog, no_plans_url
+):
+    _seed(tmp_path)
+    leaky = logging.getLogger("outfit_agent.web_profile")
+    models = FakePlans()
+
+    def logging_post(url: str, data: bytes, headers: dict, **kw: object) -> bytes:
+        leaky.warning("calling with %s", headers)
+        return models(url, data, headers, **kw)
+
+    client = make_client(FakeProfiles(alice=[plans()]), llm_post=logging_post)
+    assert _post(client, rsa_key, "/today/pick").status_code == 303
+    assert "calling with" in caplog.text and PLANS_TOKEN not in caplog.text
