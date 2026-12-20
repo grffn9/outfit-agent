@@ -254,7 +254,7 @@ have left.</p>
     def _verdict_body(session: Session, find: Find, items: Mapping[str, Item]) -> str:
         verdict: Verdict = find.verdict
         parts = [
-            f'<p><span class="badge {VERDICT_CLASS.get(verdict.verdict, "")}">'
+            f'<p><span class="badge verdict {VERDICT_CLASS.get(verdict.verdict, "")}">'
             f"{_e(verdict.verdict.upper())}</span> {_e(find.text)}, "
             f"{_e(session.money(find.price))}</p>",
             f"<p>{_e(verdict.reason)}</p>",
@@ -322,7 +322,7 @@ have left.</p>
             )
         return (
             '<section class="card" aria-labelledby="budget">'
-            f'<h2 id="budget">Budget</h2><p role="status">{_e(line)}</p></section>'
+            f'<h2 id="budget">Budget</h2><p class="figure" role="status">{_e(line)}</p></section>'
         )
 
     @staticmethod
@@ -353,23 +353,25 @@ have left.</p>
         plan = session.plan
         parts = ['<section class="card" aria-labelledby="plan">']
         if session.mode == "in-person":
-            parts.append('<h2 id="plan">Your plan</h2>')
-            parts.append(
-                f"<p><strong>Stores:</strong> {_e(', '.join(session.stores))}</p>"
-                '<p class="muted">Likely finds from what these stores usually carry, not live '
-                "stock.</p>"
-            )
+            parts.append('<h2 id="plan">Your plan</h2><div class="strip">')
+            parts.append(f"<p><strong>Stores:</strong> {_e(', '.join(session.stores))}</p>")
         else:
-            parts.append('<h2 id="plan">Your picks</h2>')
+            parts.append('<h2 id="plan">Your picks</h2><div class="strip">')
         if session.wants:
             parts.append(f"<p><strong>You asked for:</strong> {_e(session.wants)}</p>")
         if session.style:
             parts.append(f"<p><strong>Style:</strong> {_e(session.style)}</p>")
+        parts.append("</div>")
+        if session.mode == "in-person":
+            parts.append(
+                '<p class="muted">Likely finds from what these stores usually carry, not live '
+                "stock.</p>"
+            )
         for store in dict.fromkeys(p.store for p in plan.picks):
             rows = "".join(
                 self._pick_row(session, p, items) for p in plan.picks if p.store == store
             )
-            parts.append(f"<h3>{_e(store)}</h3><ul>{rows}</ul>")
+            parts.append(f'<h3>{_e(store)}</h3><ul class="rows">{rows}</ul>')
         if not plan.picks:
             parts.append("<p>Nothing fits this budget at these stores.</p>")
         if plan.tips:
@@ -450,7 +452,7 @@ have left.</p>
     @staticmethod
     def _session_rows(sessions: Sequence[Session]) -> str:
         if not sessions:
-            return "<p>No shopping sessions yet.</p>"
+            return '<p class="empty">No shopping sessions yet.</p>'
         rows = []
         for s in sessions:
             where = MODE_TEXT.get(s.mode, s.mode)

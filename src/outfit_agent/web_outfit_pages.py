@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from .csrf import FIELD as CSRF_FIELD
 from .items import Item, describe
+from .theme import tag
 from .web import (
     SECURITY_HEADERS,
     Pages,
@@ -55,6 +56,7 @@ NOTICES = {
     "logged": "Logged what you wore.",
     "with": "Saved as the day's outfit.",
 }
+KICKER = ' class="kicker"'  # a small page title, above an outfit that is the real headline
 NEXT_PAGES = ("today", "history", "outfit")
 
 
@@ -91,12 +93,15 @@ def _item_rows(ids: Sequence[str], items: Mapping[str, Item]) -> str:
     for item_id in ids:
         item = items.get(item_id)
         if item is None:
-            rows.append(f'<li class="item-row"><div>{_e(item_id)} (no longer in closet)</div></li>')
+            rows.append(
+                f'<li class="item-row">{tag(None)}<div>{_e(item_id)} (no longer in closet)'
+                "</div></li>"
+            )
             continue
         rows.append(
-            f'<li class="item-row"><div><strong>{_e(item.name)}</strong> '
-            f'<span class="muted">{_e(item.id)}</span><br>'
-            f'<span class="muted">{_e(describe(item))}</span></div></li>'
+            f'<li class="item-row">{tag(item)}<div><strong>{_e(item.name)}</strong><br>'
+            f'<span class="muted">{_e(describe(item))}</span></div> '
+            f'<span class="code">{_e(item.id)}</span></li>'
         )
     return f'<ul class="item-list">{"".join(rows)}</ul>'
 
@@ -204,14 +209,15 @@ class OutfitPages:
         outfit = entry.outfit
         status = outfit.status
         parts = [
-            f'<section class="card" aria-labelledby="{heading_id}">',
+            f'<section class="card look" aria-labelledby="{heading_id}">',
+            '<div class="look-head">',
             f'<h2 id="{heading_id}">{_e(outfit.summary or "Your outfit")}</h2>',
             f'<p class="muted">{_e(entry.origin_label)} {_status_badge(status)}',
         ]
         source = _source_text(outfit.source)
         parts.append(f" · {_e(source)}</p>" if source else "</p>")
         if entry.weather:
-            parts.append(f"<p><strong>Weather:</strong> {_e(entry.weather)}</p>")
+            parts.append(f'<p class="weather"><strong>Weather:</strong> {_e(entry.weather)}</p>')
         if entry.occasion:
             parts.append(f"<p><strong>Occasion:</strong> {_e(entry.occasion)}</p>")
         if entry.events:  # calendar text is someone else's: shown escaped, never as markup
@@ -220,19 +226,22 @@ class OutfitPages:
                 f'<h3>On your calendar</h3><ul class="events" aria-label="Events this outfit was '
                 f'picked for">{lines}</ul>'
             )
+        parts.append('</div><div class="look-items">')
         if outfit.items:
             parts.append(_item_rows(outfit.items, items))
         else:
             parts.append('<p class="muted">No items.</p>')
         if outfit.bring:
             parts.append("<h3>Bring along</h3>" + _item_rows(outfit.bring, items))
+        parts.append("</div>")
+        notes = []
         if outfit.why:
-            parts.append(f"<h3>Why</h3><p>{_e(outfit.why)}</p>")
+            notes.append(f"<h3>Why</h3><p>{_e(outfit.why)}</p>")
         if outfit.tips:
             tips = "".join(f"<li>{_e(t)}</li>" for t in outfit.tips)
-            parts.append(f"<h3>Tips</h3><ul>{tips}</ul>")
+            notes.append(f"<h3>Tips</h3><ul>{tips}</ul>")
         if entry.note:
-            parts.append(f'<p class="card note" role="note">{_e(entry.note)}</p>')
+            notes.append(f'<p class="card note" role="note">{_e(entry.note)}</p>')
 
         # Order matters to people scanning the buttons: change it, confirm it, or skip it.
         actions = []
@@ -257,6 +266,8 @@ class OutfitPages:
                 self._status_form(token, entry, "planned", "Undo skip", nxt, "secondary")
             )
         parts.append(f'<div class="actions">{"".join(actions)}</div>')
+        if notes:
+            parts.append(f'<div class="look-notes">{"".join(notes)}</div>')
         parts.append("</section>")
         return "".join(parts)
 
@@ -364,7 +375,7 @@ so the next picks know what you wore.</p>
         token = self._token(request)
         heading = "Today's outfit" if day == today else f"Outfit for {day.strftime('%A, %B %d')}"
         parts = [
-            f"<h1>{_e(heading)}</h1>",
+            f"<h1{KICKER if entry is not None else ''}>{_e(heading)}</h1>",
             f'<p class="muted">{_e(_day_text(day))}</p>',
             _notice(request),
             _error_card(error) if error else "",
@@ -673,22 +684,24 @@ weather and your preferences.</p>
     ) -> Response:
         sug = pick.suggestion
         parts = [
-            "<h1>Your outfit from these items</h1>",
+            f"<h1{KICKER}>Your outfit from these items</h1>",
             f'<p class="muted">{_e(_day_text(pick.day))}</p>',
-            '<section class="card" aria-labelledby="with-pick">',
-            f'<h2 id="with-pick">{_e(sug.summary or "Your outfit")}</h2>',
+            '<section class="card look" aria-labelledby="with-pick">',
+            f'<div class="look-head"><h2 id="with-pick">{_e(sug.summary or "Your outfit")}</h2>',
         ]
         source = _source_text(sug.source)
         if source:
             parts.append(f'<p class="muted">{_e(source)}</p>')
         if pick.weather:
-            parts.append(f"<p><strong>Weather:</strong> {_e(pick.weather)}</p>")
+            parts.append(f'<p class="weather"><strong>Weather:</strong> {_e(pick.weather)}</p>')
+        parts.append('</div><div class="look-items">')
         if sug.items:
             parts.append(_item_rows(sug.items, items))
         else:
             parts.append("<p>None of those items is needed in this weather.</p>")
         if sug.bring:
             parts.append("<h3>Bring along</h3>" + _item_rows(sug.bring, items))
+        parts.append('</div><div class="look-notes">')
         if sug.why:
             parts.append(f"<h3>Why</h3><p>{_e(sug.why)}</p>")
         if sug.tips:
@@ -698,7 +711,7 @@ weather and your preferences.</p>
             parts.append(f'<p class="card note" role="note">{_e(note)}</p>')
         parts.append(
             '<p class="muted">Not saved. To make it the day\'s outfit, pick again with "Make it '
-            "that day's outfit\" ticked.</p></section>"
+            "that day's outfit\" ticked.</p></div></section>"
             '<p class="actions"><a class="btn secondary" href="/with">Choose different items</a>'
             ' <a class="btn secondary" href="/today">Back to today\'s outfit</a></p>'
         )
@@ -722,16 +735,15 @@ weather and your preferences.</p>
                 names = ", ".join(_item_label(i, items) for i in entry.outfit.items) or "No items"
                 offline = " · offline rules" if entry.offline else ""
                 rows.append(
-                    '<li class="item-row"><div>'
-                    f'<a href="/outfits/{_e(entry.ref)}">{_e(_day_text(entry.day))}</a> '
-                    f"{_status_badge(entry.status)} "
-                    f'<span class="muted">{_e(entry.origin_label)}{offline}</span><br>'
-                    f"{_e(names)}</div></li>"
+                    '<li class="log-row"><div>'
+                    f'<a href="/outfits/{_e(entry.ref)}">{_e(_day_text(entry.day))}</a><br>'
+                    f"{_status_badge(entry.status)}</div><div><p>{_e(names)}</p>"
+                    f'<span class="muted">{_e(entry.origin_label)}{offline}</span></div></li>'
                 )
             listing = f'<ul class="item-list">{"".join(rows)}</ul>'
         else:
             listing = (
-                '<p class="muted">No outfits yet. <a href="/today">Pick today\'s outfit</a> to '
+                '<p class="empty">No outfits yet. <a href="/today">Pick today\'s outfit</a> to '
                 "start your history.</p>"
             )
         summary = (
@@ -775,7 +787,7 @@ weather and your preferences.</p>
             token, entry, items, nxt="outfit", today=context.today(), show_repick=False
         )
         body = (
-            f"<h1>Outfit for {_e(_day_text(entry.day))}</h1>{_notice(request)}{card}"
+            f"<h1{KICKER}>Outfit for {_e(_day_text(entry.day))}</h1>{_notice(request)}{card}"
             f'<p class="actions"><a class="btn secondary" href="{self._day_url(entry.day)}">'
             'Open this day</a> <a class="btn secondary" href="/history">Back to history</a></p>'
         )
