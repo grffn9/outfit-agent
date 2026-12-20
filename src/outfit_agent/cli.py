@@ -10,7 +10,7 @@ import os
 import shutil
 import sqlite3
 import sys
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from . import events, notify, render, schedule, serve, weather, web
@@ -335,7 +335,13 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_serve(args, cfg: Config, closet: Closet) -> None:
-    tls = serve.tls_context(cfg.serve_cert, cfg.serve_key)
+    https = serve.load_https(cfg.serve_cert, cfg.serve_key)
+    tls = None
+    if https is not None:
+        tls, cert = https
+        warning = serve.expiry_warning(cert, datetime.now(UTC))
+        if warning:
+            print(f"outfit serve: warning: {warning}", file=sys.stderr, flush=True)
     app = serve.App(
         cfg.serve_token,
         lambda: Closet(cfg.db_path),
@@ -461,13 +467,13 @@ def _shop_finds(req: ShopRequest, chain: Chain | None, items: dict[str, Item]) -
     print("A blank line finishes.")
     try:
         while find := _ask_text("found> "):
-            price = price_in_text(find)
+            price = price_in_text(find, req.currency)
             while price is None:
                 text = _ask_text("Price? (blank to skip this one) ")
                 if not text:
                     break
                 try:
-                    price = parse_money(text)
+                    price = parse_money(text, req.currency)
                 except ShopError as e:
                     print(f"  {e}")
             if price is None:
@@ -476,7 +482,7 @@ def _shop_finds(req: ShopRequest, chain: Chain | None, items: dict[str, Item]) -
             _show_warnings(verdict)
             print(render.shopping_verdict(verdict, items))
             if price <= remaining and _ask("Buying it? [y/N] ") in ("y", "yes"):
-                bought.append((without_price(find), price))
+                bought.append((without_price(find, req.currency), price))
                 remaining -= price
                 print(f"{req.money(remaining)} left of {req.money(req.budget)}.")
     except KeyboardInterrupt:
@@ -505,7 +511,9 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     if market is None:
         market = US_MARKET
         warn(f"no store list for {cfg.country} yet; using US stores and US dollars")
-    budget = parse_money(args.budget or _ask_text("How much do you want to spend? "))
+    budget = parse_money(
+        args.budget or _ask_text("How much do you want to spend? "), market.currency
+    )
     wanted = args.want or ""
     suggestions = True
     if mode == "in-person":
@@ -554,6 +562,24 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     print(f"\nSaved to {path}")
 
 
+def check_phone_page(cfg: Config, now: datetime) -> bool:
+    """`outfit check`'s lines for `outfit serve`'s HTTPS setup: paths and expiry date only."""
+    try:  # the same checks and messages as `outfit serve`
+        https = serve.load_https(cfg.serve_cert, cfg.serve_key)
+    except serve.ServeError as e:
+        print(f"Phone page: HTTPS, FAILED ({e})")
+        return False
+    if https is None:
+        print("Phone page: plain HTTP (set OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY for HTTPS)")
+        return True
+    cert = https[1]
+    print(f"Phone page: HTTPS, certificate and key load ({cert.path}, expires {cert.expiry})")
+    warning = serve.expiry_warning(cert, now)
+    if warning:
+        print(f"Phone page: {'FAILED' if cert.expired(now) else 'WARNING'} ({warning})")
+    return not cert.expired(now)
+
+
 def cmd_check(args, cfg: Config, closet: Closet) -> None:
     ok = True
     print(f"Data folder: {cfg.data}")
@@ -597,6 +623,7 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
         ok = False
         print(f"LLM: {e}")
     print(f"Phone notifications: {'on' if cfg.ntfy_topic else 'off (set OUTFIT_NTFY_TOPIC)'}")
+    ok = check_phone_page(cfg, datetime.now(UTC)) and ok
     if not ok:
         raise CLIError("some checks failed")
 
