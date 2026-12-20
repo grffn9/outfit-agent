@@ -365,6 +365,24 @@ def test_photo_only_find_needs_a_price_and_bad_photos_are_refused(client, rsa_ke
     assert not photos.exists() or not any(photos.iterdir())
 
 
+def test_euro_area_budgets_and_prices_take_decimal_commas(client, rsa_key, data_dir, providers):
+    _seed(data_dir, country="DE")
+    alice = as_user(rsa_key)
+    res = _start(client, alice, budget="149.50")
+    assert res.status_code == 303  # a decimal point still works
+    res = _start(client, alice, budget="viel")
+    assert res.status_code == 422 and "like 200 or 149,50, not" in res.text
+    url = _session_url(_start(client, alice, budget="149,50", stores="Zara"))
+    providers.answer = BUY
+    res = _judge(client, alice, url, "Merino crewneck €49,90", "")
+    page = client.get(res.headers["location"], headers=alice).text
+    assert "Buying it leaves €99.60 of €149.50" in page
+    res = _judge(client, alice, url, "Wool scarf", "zwanzig")
+    assert res.status_code == 422 and "like 49,90, not" in res.text
+    res = _judge(client, alice, url, "Wool scarf", "19,90")
+    assert res.status_code == 303
+
+
 def test_bad_start_input_is_shown_on_the_form(client, rsa_key, data_dir):
     _seed(data_dir)
     alice = as_user(rsa_key)

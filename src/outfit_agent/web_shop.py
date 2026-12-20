@@ -46,6 +46,8 @@ from .secrets_box import SecretRedactingFilter
 from .shop import (
     MODES,
     US_MARKET,
+    USD,
+    Currency,
     Market,
     Pick,
     ShopError,
@@ -150,31 +152,33 @@ def one_line(value: object, limit: int, name: str, label: str) -> str:
     return text
 
 
-def parse_budget(value: object) -> int:
+def parse_budget(value: object, currency: Currency = USD) -> int:
     text = str(value or "").strip()
     if not text:
         raise ShopInputError("Enter a budget, like 200.", "budget")
     try:
-        cents = parse_money(text)
+        cents = parse_money(text, currency)
     except ShopError:
+        example = f"149{currency.decimal}50"
         raise ShopInputError(
-            f"Enter the budget as an amount, like 200 or 149.50, not '{text[:40]}'.", "budget"
+            f"Enter the budget as an amount, like 200 or {example}, not '{text[:40]}'.", "budget"
         ) from None
     if cents > MAX_BUDGET:
         raise ShopInputError("That budget is too large for a shopping trip.", "budget")
     return cents
 
 
-def parse_price(value: object, find: str) -> int:
+def parse_price(value: object, find: str, currency: Currency = USD) -> int:
     text = str(value or "").strip()
     if text:
         try:
-            return parse_money(text)
+            return parse_money(text, currency)
         except ShopError:
             raise ShopInputError(
-                f"Enter the price as an amount, like 49.90, not '{text[:40]}'.", "price"
+                f"Enter the price as an amount, like {currency.example}, not '{text[:40]}'.",
+                "price",
             ) from None
-    price = price_in_text(find)
+    price = price_in_text(find, currency)
     if price is None:
         raise ShopInputError("Enter the price on the tag.", "price")
     return price
@@ -437,14 +441,14 @@ class UserShopping:
         mode = str(raw.get("mode") or "in-person").strip().lower()
         if mode not in MODES:
             raise ShopInputError("Choose in-person or online shopping.", "mode")
-        budget = parse_budget(raw.get("budget"))
-        wants = one_line(raw.get("wants"), MAX_WANTS, "wants", "What you want")
         context = self.context()
-        style = one_line(raw.get("style"), MAX_STYLE, "style", "Style") or context.style
         country = context.country or "US"
         market = market_for(country)
         if market is None:
             market, country = US_MARKET, "US"
+        budget = parse_budget(raw.get("budget"), market.currency)
+        wants = one_line(raw.get("wants"), MAX_WANTS, "wants", "What you want")
+        style = one_line(raw.get("style"), MAX_STYLE, "style", "Style") or context.style
         suggest = True
         if mode == "in-person":
             text = one_line(raw.get("stores"), MAX_STORES_TEXT, "stores", "Stores")
@@ -617,7 +621,7 @@ class UserShopping:
         text = one_line(raw.get("find"), MAX_FIND, "find", "The find")
         if not text and not photos:
             raise ShopInputError("Describe what you found, or add a photo of it.", "find")
-        price = parse_price(raw.get("price"), text)
+        price = parse_price(raw.get("price"), text, session.market.currency)
         if not text:
             text = PHOTO_FIND
         photo_name = ""
