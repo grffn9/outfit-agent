@@ -3,9 +3,9 @@ Code) or directly over HTTP with an API key (Anthropic, OpenAI, Google).
 
 Backends are tried in order (Claude last by default). Each call can attach images, which the
 intake step uses to read photos of clothes and their tags. Shopping calls can search the web:
-the `claude` CLI gets only its search and fetch tools, with fetch limited to the store sites,
-and API backends get their provider's server-side search (limited to the store sites where the
-provider supports it).
+the `claude` CLI gets only its search and fetch tools, both limited to the store sites (search
+by a PreToolUse hook, `search_hook.py`), and API backends get their provider's server-side
+search (limited to the store sites where the provider supports it).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 from collections.abc import Callable
@@ -43,6 +44,10 @@ DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 WEB_BACKENDS = ("claude", *API_KEY_VARS)
 # A hostname such as "hm.com": anything else could break out of a WebFetch(domain:...) rule.
 _HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}")
+# The claude CLI's web settings (the WebSearch hook), one level above its working folder.
+CLAUDE_WEB_SETTINGS = "claude-web-settings.json"
+SEARCH_HOOK = Path(__file__).with_name("search_hook.py")
+SEARCH_HOOK_TIMEOUT = 30  # seconds; the hook only reads a little JSON
 WEB_MAX_USES = 10  # searches (and page fetches) per call: each is billed by the provider
 MAX_CONTINUATIONS = 3  # an Anthropic turn that pauses mid-search is resumed this many times
 # Models with web_search_20260209 (dynamic filtering); older ones get the basic tool versions.
@@ -128,6 +133,47 @@ def _write_agy_no_tools(root: Path) -> None:
         )
     except OSError as e:
         raise LLMError("could not set up agy's no-tools folder") from e
+
+
+def claude_web_settings(hosts: list[str]) -> dict:
+    """Settings for `claude --settings`: a PreToolUse hook that denies any WebSearch not limited
+    to `hosts`. Permission rules have no domain form for WebSearch, so the hook checks the
+    call's allowed_domains. It runs this Python directly (no shell, so paths with spaces are
+    fine on every OS), and a hook that can't start or times out blocks the search."""
+    return {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "WebSearch",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": sys.executable,
+                            "args": ["-I", str(SEARCH_HOOK), *hosts],
+                            "timeout": SEARCH_HOOK_TIMEOUT,
+                            "onFailure": "block",
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+
+
+def _write_claude_web_settings(root: Path, domains: tuple[str, ...]) -> None:
+    """Write the WebSearch hook settings next to the work folder. The claude CLI never searches
+    without them: a failed setup is an LLMError."""
+    hosts = _store_hosts(domains)
+    if not hosts:
+        return  # no web tools at all (see _claude_web_flags)
+    if not sys.executable or not SEARCH_HOOK.is_file():
+        raise LLMError("can't find Python or the web search hook to limit claude's searches")
+    try:
+        (root / CLAUDE_WEB_SETTINGS).write_text(
+            json.dumps(claude_web_settings(hosts)), encoding="utf-8"
+        )
+    except OSError as e:
+        raise LLMError("could not write claude's web search settings") from e
 
 
 def _find_agy() -> str | None:
@@ -254,7 +300,8 @@ class Backend:
                 listed = "\n".join(f"- {base / img}" for img in images)
                 prompt = f"First read these image files with the Read tool:\n{listed}\n\n{prompt}"
             elif web:
-                cmd += _claude_web_flags(domains)
+                settings = (cwd or Path.cwd()).parent / CLAUDE_WEB_SETTINGS
+                cmd += _claude_web_flags(domains, settings)
             else:
                 cmd += ["--tools", ""]
             return cmd + (["--model", model] if model else []), prompt
@@ -273,6 +320,8 @@ class Backend:
             work.mkdir()
             if self.name == "gemini":
                 _write_agy_no_tools(Path(tmp))
+            if self.name == "claude" and web:
+                _write_claude_web_settings(Path(tmp), tuple(domains))
             # Copy images to simple names so no CLI trips over spaces or odd characters.
             local = []
             for n, img in enumerate(images, 1):
@@ -297,26 +346,33 @@ class Backend:
         return out
 
 
-def _claude_web_flags(domains: tuple[str, ...]) -> list[str]:
-    """Search anywhere, fetch only from the store sites. A bare domain rule doesn't match
-    subdomains (www2.hm.com), so each site gets a wildcard rule too. dontAsk denies every call
-    no rule allows, and with no settings files or MCP servers loaded, nothing allows more."""
+def _store_hosts(domains: tuple[str, ...]) -> list[str]:
+    """The store domains that are plain hostnames, lower-case, without repeats. Anything else
+    (`*`, `)`, `,`, spaces, `localhost`) could break out of a rule, so it's skipped."""
     hosts = dict.fromkeys(d.strip().lower() for d in domains)
-    rules = [
-        f"WebFetch(domain:{pattern})"
-        for host in hosts
-        if _HOSTNAME.fullmatch(host)
-        for pattern in (host, f"*.{host}")
-    ]
-    tools = "WebSearch,WebFetch" if rules else "WebSearch"
+    return [host for host in hosts if _HOSTNAME.fullmatch(host)]
+
+
+def _claude_web_flags(domains: tuple[str, ...], settings: Path) -> list[str]:
+    """Search and fetch only on the store sites. A bare domain rule doesn't match subdomains
+    (www2.hm.com), so each site gets a wildcard fetch rule too. WebSearch has no domain rule, so
+    the hook in `settings` denies any search not limited to the stores. dontAsk denies every
+    call no rule allows, and with no settings files or MCP servers loaded, nothing allows more.
+    With no store sites there is nothing safe to search or fetch, so there are no web tools."""
+    hosts = _store_hosts(domains)
+    if not hosts:
+        return ["--tools", ""]
+    rules = [f"WebFetch(domain:{pattern})" for host in hosts for pattern in (host, f"*.{host}")]
     return [
         "--tools",
-        tools,
+        "WebSearch,WebFetch",
         "--allowedTools",
         "WebSearch",
         *rules,
         "--permission-mode",
         "dontAsk",
+        "--settings",
+        str(settings),
         "--setting-sources",
         "",
         "--strict-mcp-config",

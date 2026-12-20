@@ -48,11 +48,10 @@ def test_claude_web_fetch_is_limited_to_the_store_sites_and_their_subdomains(mon
     assert "--strict-mcp-config" in cmd
 
 
-def test_claude_web_search_without_store_sites_gets_no_fetch(monkeypatch):
+def test_claude_web_search_without_store_sites_gets_no_web_tools(monkeypatch):
     cmd = claude_web_command(monkeypatch, ())
-    assert flag_values(cmd, "--tools") == ["WebSearch"]
-    assert flag_values(cmd, "--allowedTools") == ["WebSearch"]
-    assert not any("WebFetch" in arg for arg in cmd)
+    assert flag_values(cmd, "--tools") == [""]  # the search hook would deny every search
+    assert not any("Web" in arg for arg in cmd)
 
 
 @pytest.mark.parametrize(
