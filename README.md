@@ -304,7 +304,7 @@ Finding products needs a backend that can search the web without running anythin
 
 | Backend | Web search |
 | --- | --- |
-| `claude` CLI | Its WebSearch tool, and WebFetch limited to the store sites |
+| `claude` CLI | Its WebSearch and WebFetch tools, limited to the store sites |
 | `anthropic` | Anthropic's web search and fetch, limited to the store sites |
 | `openai` | OpenAI's web search, limited to the store sites |
 | `google` | Grounding with Google Search (Gemini can't limit it to the stores) |
