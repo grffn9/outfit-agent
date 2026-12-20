@@ -25,12 +25,10 @@ from .recommend import SuggestionError, _ids, _texts, item_lines, style_hint
 
 MODES = ("in-person", "online")
 MAX_PICKS = 8
-_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
+_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"  # 1,200.50
+_COMMA_AMOUNT = r"(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?"  # 1.200,50, as in the euro area
 _SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€])"  # $, £, €, C$, A$, CA$, AU$
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
-_PRICE_IN_TEXT = re.compile(
-    rf"{_SYMBOL}\s*({_AMOUNT})(?![\d,])|\b({_AMOUNT})\s*(?:(?:{_CURRENCY_WORDS})\b|€|£)", re.I
-)
 _MORE_CATEGORY_WORDS = {
     "parka": "outerwear", "blazer": "outerwear", "windbreaker": "outerwear", "anorak": "outerwear",
     "vest": "layer", "pullover": "layer", "crewneck": "layer", "quarter-zip": "layer",
@@ -66,17 +64,53 @@ class Currency:
     code: str
     symbol: str
     name: str
+    decimal_comma: bool = False  # prices are also written 1.299,90, as in the euro area
+
+    @property
+    def decimal(self) -> str:
+        """The mark before the cents in the market's own style."""
+        return "," if self.decimal_comma else "."
+
+    @property
+    def example(self) -> str:
+        """An amount with cents, written the way the market writes it."""
+        return f"49{self.decimal}90"
 
 
 USD = Currency("USD", "$", "US dollars")
 
 
-def parse_money(text: object) -> int:
-    """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted."""
-    match = re.fullmatch(rf"{_SYMBOL}?\s*({_AMOUNT})", str(text).strip(), re.I)
-    cents = int(Decimal(match.group(1).replace(",", "")) * 100) if match else 0
+def _amount(decimal_comma: bool) -> str:
+    return rf"(?:{_AMOUNT}|{_COMMA_AMOUNT})" if decimal_comma else _AMOUNT
+
+
+def _price_pattern(decimal_comma: bool) -> re.Pattern[str]:
+    # An amount never stops just before a digit or a separator and a digit, so '€1.299,00'
+    # is read whole (or not at all) rather than as '€1'.
+    amount = rf"({_amount(decimal_comma)})(?!\d|[.,]\d)"
+    return re.compile(
+        rf"{_SYMBOL}\s*{amount}|(?<![\d.,])\b{amount}\s*(?:(?:{_CURRENCY_WORDS})\b|€|£)", re.I
+    )
+
+
+_PRICE_IN_TEXT = {comma: _price_pattern(comma) for comma in (False, True)}
+
+
+def _cents(amount: str) -> int:
+    """Whole cents of a matched amount, in whichever of the two styles it is written."""
+    if not re.fullmatch(_AMOUNT, amount):  # only the euro area's 1.299,90 is left
+        amount = amount.replace(".", "").replace(",", ".")
+    return int(Decimal(amount.replace(",", "")) * 100)
+
+
+def parse_money(text: object, currency: Currency = USD) -> int:
+    """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted.
+    Where the currency writes a decimal comma, '€1.200,50' and '49,90' are read too."""
+    amount = _amount(currency.decimal_comma)
+    match = re.fullmatch(rf"{_SYMBOL}?\s*({amount})", str(text).strip(), re.I)
+    cents = _cents(match.group(1)) if match else 0
     if cents <= 0:
-        raise ShopError(f"enter an amount like 200 or 49.90, got '{text}'")
+        raise ShopError(f"enter an amount like 200 or {currency.example}, got '{text}'")
     return cents
 
 
@@ -85,19 +119,20 @@ def money(cents: int, currency: Currency = USD) -> str:
     return f"{currency.symbol}{whole:,}" + (f".{part:02d}" if part else "")
 
 
-def price_in_text(text: str) -> int | None:
+def price_in_text(text: str, currency: Currency = USD) -> int | None:
     """The last price written with a currency sign or word ('$68', '24 quid') in free text."""
-    found = [m.group(1) or m.group(2) for m in _PRICE_IN_TEXT.finditer(text)]
+    pattern = _PRICE_IN_TEXT[currency.decimal_comma]
+    found = [m.group(1) or m.group(2) for m in pattern.finditer(text)]
     for amount in reversed(found):
         try:
-            return parse_money(amount)
+            return parse_money(amount, currency)
         except ShopError:
             continue
     return None
 
 
-def without_price(text: str) -> str:
-    return _clean(_PRICE_IN_TEXT.sub(" ", text)).strip(" ,-:")
+def without_price(text: str, currency: Currency = USD) -> str:
+    return _clean(_PRICE_IN_TEXT[currency.decimal_comma].sub(" ", text)).strip(" ,-:")
 
 
 # ---- stores ------------------------------------------------------------------------------
@@ -237,7 +272,7 @@ MARKETS = {
     ),
     "EU": Market(
         "the euro area",
-        Currency("EUR", "€", "euros"),
+        Currency("EUR", "€", "euros", decimal_comma=True),
         0.9,
         (
             Store("Primark", "primark.com", tier=1, quality=2),
@@ -553,10 +588,10 @@ Rules:
 Reply with ONLY a JSON object: {PLAN_SHAPE}"""
 
 
-def _answer_price(value: object) -> int:
+def _answer_price(value: object, currency: Currency = USD) -> int:
     if isinstance(value, bool):
         raise ShopError(f"a price must be an amount, got {value}")
-    return parse_money(f"{value:.2f}" if isinstance(value, int | float) else value)
+    return parse_money(f"{value:.2f}" if isinstance(value, int | float) else value, currency)
 
 
 def _check_ids(value: object, req: ShopRequest) -> list[str]:
@@ -598,7 +633,7 @@ def check_plan_answer(answer: object, req: ShopRequest) -> ShopPlan:
                 name=name,
                 category=category,
                 store=store.name,
-                price=_answer_price(entry.get("price")),
+                price=_answer_price(entry.get("price"), req.currency),
                 why=_clean(entry.get("why")),
                 pairs_with=_check_ids(entry.get("pairs_with"), req),
                 url=url if on_domain(url, store.domain) else "",
