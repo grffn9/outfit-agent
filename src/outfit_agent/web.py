@@ -102,6 +102,7 @@ MORE_LINKS = (
     ("/settings", "Settings"),
     ("/keys", "AI keys"),
 )
+REPORT_BUG_URL = "https://apps.griffinmunhall.com/report?app=outfit-agent"
 
 
 class WebConfigError(ValueError):
@@ -374,6 +375,7 @@ class Pages:
 <div class="more-menu">
 {more_links}
 <span class="who">Signed in as <strong class="email">{_e(identity.label)}</strong></span>
+<a href="{REPORT_BUG_URL}" target="_blank" rel="noopener">Report a bug</a>
 <a href="{_e(self.settings.logout_url)}">Sign out</a>
 </div>
 </details>
