@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -19,6 +20,29 @@ def _is_setting(key: str) -> bool:
         "SHARED_AI_URL",
         "SHARED_AI_TOKEN",
     )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def fast_sqlite():
+    """Skip SQLite's crash-safety disk work in tests: keep the rollback journal in memory and
+    never fsync. By default every commit creates, flushes and deletes a `-journal` file, which
+    took about 27 ms per commit on the Windows CI runner (0.06 ms without) and made the suite
+    take over three minutes there (#27). Locking, transactions and rollback behave the same;
+    only surviving a crash or power cut is lost, which no test checks."""
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        try:
+            conn.execute("PRAGMA journal_mode = MEMORY")
+            conn.execute("PRAGMA synchronous = OFF")
+        except sqlite3.Error:
+            pass  # e.g. not a database: let the code under test meet the error as it would
+        return conn
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sqlite3, "connect", connect)
+        yield
 
 
 @pytest.fixture(autouse=True)
