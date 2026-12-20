@@ -31,6 +31,7 @@ from .web import (
     log,
     not_found,
 )
+from .web_ai import source_text
 from .web_outfits import (
     LOG_BACK,
     MAX_OCCASION,
@@ -110,7 +111,7 @@ def _source_text(source: str) -> str:
     if source == "rules":
         return "Picked by the offline rules"
     if source:
-        return f"Picked by your {source} key"
+        return f"Picked by {source_text(source)}"
     return ""
 
 

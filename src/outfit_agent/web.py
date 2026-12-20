@@ -51,6 +51,7 @@ from .web_ai import (
     check_provider_key,
     key_format_warning,
     load_catalog,
+    provider_label,
 )
 from .web_calendars import OAuthClient, Transport, oauth_clients_from_env
 from .web_profile import ProfileClient, ProfilePost
@@ -553,7 +554,7 @@ class Pages:
             )
         elif found:
             rows = "".join(
-                f"<li><strong>{_e(self.catalog.get(cred.provider).label)}</strong>"
+                f"<li><strong>{_e(provider_label(cred.provider, self.catalog))}</strong>"
                 + (": your key saved here is used instead" if cred.provider in here else "")
                 + "</li>"
                 for cred in found

@@ -31,6 +31,7 @@ from .web import (
     identity_of,
     not_found,
 )
+from .web_ai import source_text
 from .web_trips import (
     FORECAST_DAYS,
     MAX_DESTINATION,
@@ -114,7 +115,7 @@ def _source_text(source: str) -> str:
     if source == "rules":
         return "Packed by the offline rules"
     if source:
-        return f"Packed by your {source} key"
+        return f"Packed by {source_text(source)}"
     return ""
 
 
