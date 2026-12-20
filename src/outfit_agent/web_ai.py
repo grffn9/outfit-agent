@@ -552,6 +552,27 @@ OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 SHARED_AI = "shared"
 SHARED_CHECK_TIMEOUT = 3
 
+# The server owner's own Claude, ChatGPT and Antigravity plans, run by the `ai-plans` service in
+# grffn9/vps-infra. Only an AI profile hands out its key, and only for the owner: a token that
+# works for a few hours, which is never saved here.
+PLANS = "plans"
+PLANS_LABEL = "Your plans"
+PLANS_ENV = "AI_PLANS_KEY"
+PLANS_KEY = re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}")
+PLANS_URL = "http://ai-plans:8092/v1"
+
+
+def provider_label(provider: str, catalog: ProviderCatalog | None = None) -> str:
+    """What to call a provider on a page, including the owner's plans."""
+    if provider == PLANS:
+        return PLANS_LABEL
+    return (catalog or load_catalog()).get(provider).label
+
+
+def source_text(source: str) -> str:
+    """Whose AI answered, after "by": "your plans", "your openai key" and so on."""
+    return "your plans" if source == PLANS else f"your {source} key"
+
 
 @dataclass(frozen=True)
 class UserCredential:
@@ -636,6 +657,14 @@ def shared_backend(
     )
 
 
+def plans_backend(key: str, post: Callable[..., bytes] | None = None) -> OpenRouterBackend:
+    """The owner's plans through ai-plans' OpenAI-compatible API, with the token their AI profile
+    gave them. ai-plans tries Claude, then ChatGPT, then Antigravity, and refuses a photo with a
+    400 when none of them can read it here, so the chain goes on to the next backend."""
+    url = (os.environ.get("AI_PLANS_URL") or "").strip().rstrip("/") or PLANS_URL
+    return OpenRouterBackend(PLANS, key, post=post, name=PLANS, url=f"{url}/chat/completions")
+
+
 def user_chain(
     credentials: Sequence[UserCredential],
     catalog: ProviderCatalog | None = None,
@@ -651,6 +680,10 @@ def user_chain(
     backends: list = []
     skipped: list[str] = []
     for cred in credentials:
+        if cred.provider == PLANS:  # only ever this person's own token, from their AI profile
+            if PLANS_KEY.fullmatch(cred.api_key):
+                backends.append(plans_backend(cred.api_key, post))
+            continue
         try:
             spec = cat.get(cred.provider)
         except ValueError:

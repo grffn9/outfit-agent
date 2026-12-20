@@ -23,7 +23,7 @@ from http.client import HTTPException
 
 from . import http
 from .access import normalize
-from .web_ai import UserCredential
+from .web_ai import PLANS, PLANS_ENV, PLANS_KEY, UserCredential
 
 log = logging.getLogger("outfit_agent.web_profile")
 
@@ -84,8 +84,12 @@ def _parse(body: bytes) -> tuple[UserCredential, ...]:
         if not isinstance(entry, dict):
             continue
         provider, key = entry.get("provider"), entry.get("key")
-        if isinstance(provider, str) and isinstance(key, str) and _KEY.fullmatch(key):
-            found.setdefault(provider, UserCredential(provider, "", key))
+        if not (isinstance(provider, str) and isinstance(key, str) and _KEY.fullmatch(key)):
+            continue
+        # The server owner's plans token: nothing else passes for one.
+        if provider == PLANS and not (entry.get("env") == PLANS_ENV and PLANS_KEY.fullmatch(key)):
+            continue
+        found.setdefault(provider, UserCredential(provider, "", key))
     return tuple(found.values())
 
 

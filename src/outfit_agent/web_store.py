@@ -37,7 +37,7 @@ from .db import SCHEMA as CLOSET_SCHEMA
 from .recommend import MAX_STYLE
 from .recommend import Context as OutfitContext
 from .secrets_box import SecretBox, SecretError, mask_secret
-from .web_ai import KeyCheckResult, ProviderCatalog, UserCredential, load_catalog
+from .web_ai import PLANS, KeyCheckResult, ProviderCatalog, UserCredential, load_catalog
 from .web_profile import ProfileClient, ProfileUnreachableError
 
 WEB_SCHEMA = """
@@ -649,8 +649,9 @@ class UserStorage:
         return saved, unreadable
 
     def profile_keys(self) -> list[UserCredential]:
-        """The keys in this person's AI profile that this app knows how to name; empty when
-        profiles are off, and when the profile can't be reached (`profile_down`)."""
+        """The keys in this person's AI profile that this app knows how to name, the owner's
+        plans included; empty when profiles are off, and when the profile can't be reached
+        (`profile_down`)."""
         self.profile_down = False
         if self.profile is None:
             return []
@@ -659,7 +660,7 @@ class UserStorage:
         except ProfileUnreachableError:
             self.profile_down = True
             return []
-        known = {spec.id for spec in self.catalog.providers}
+        known = {PLANS, *(spec.id for spec in self.catalog.providers)}
         return [cred for cred in found if cred.provider in known]
 
     @property
