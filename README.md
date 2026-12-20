@@ -228,8 +228,11 @@ is one the phone already trusts:
 5. Run `uv run outfit serve --host <this computer's address from tailscale ip -4>` and open
    `https://laptop.tail1234.ts.net:8787` on the phone.
 
-Tailscale certificates last 90 days: run step 3 again and restart `outfit serve` before then. The
-machine name is published in public certificate logs, so don't put anything private in it.
+Tailscale certificates last 90 days: run step 3 again and restart `outfit serve` before then.
+`outfit check` shows whether the page uses HTTPS and whether the certificate and key load, and
+both it and `outfit serve` warn from 14 days before the certificate expires, with the date and,
+for a Tailscale certificate (a `*.ts.net` name), the command that renews it. The machine name is
+published in public certificate logs, so don't put anything private in it.
 
 Without Tailscale, any certificate the phone trusts works. For example,
 [mkcert](https://github.com/FiloSottile/mkcert) makes one for this computer's network address:

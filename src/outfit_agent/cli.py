@@ -10,7 +10,7 @@ import os
 import shutil
 import sqlite3
 import sys
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from . import events, notify, render, schedule, serve, weather, web
@@ -335,7 +335,13 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_serve(args, cfg: Config, closet: Closet) -> None:
-    tls = serve.tls_context(cfg.serve_cert, cfg.serve_key)
+    https = serve.load_https(cfg.serve_cert, cfg.serve_key)
+    tls = None
+    if https is not None:
+        tls, cert = https
+        warning = serve.expiry_warning(cert, datetime.now(UTC))
+        if warning:
+            print(f"outfit serve: warning: {warning}", file=sys.stderr, flush=True)
     app = serve.App(
         cfg.serve_token,
         lambda: Closet(cfg.db_path),
@@ -554,6 +560,24 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     print(f"\nSaved to {path}")
 
 
+def check_phone_page(cfg: Config, now: datetime) -> bool:
+    """`outfit check`'s lines for `outfit serve`'s HTTPS setup: paths and expiry date only."""
+    try:  # the same checks and messages as `outfit serve`
+        https = serve.load_https(cfg.serve_cert, cfg.serve_key)
+    except serve.ServeError as e:
+        print(f"Phone page: HTTPS, FAILED ({e})")
+        return False
+    if https is None:
+        print("Phone page: plain HTTP (set OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY for HTTPS)")
+        return True
+    cert = https[1]
+    print(f"Phone page: HTTPS, certificate and key load ({cert.path}, expires {cert.expiry})")
+    warning = serve.expiry_warning(cert, now)
+    if warning:
+        print(f"Phone page: {'FAILED' if cert.expired(now) else 'WARNING'} ({warning})")
+    return not cert.expired(now)
+
+
 def cmd_check(args, cfg: Config, closet: Closet) -> None:
     ok = True
     print(f"Data folder: {cfg.data}")
@@ -597,6 +621,7 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
         ok = False
         print(f"LLM: {e}")
     print(f"Phone notifications: {'on' if cfg.ntfy_topic else 'off (set OUTFIT_NTFY_TOPIC)'}")
+    ok = check_phone_page(cfg, datetime.now(UTC)) and ok
     if not ok:
         raise CLIError("some checks failed")
 
