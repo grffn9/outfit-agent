@@ -31,6 +31,7 @@ from .web import (
     identity_of,
     not_found,
 )
+from .web_ai import source_text
 from .web_closet import (
     MAX_PHOTO_BYTES,
     MAX_PHOTOS,
@@ -448,7 +449,7 @@ anything is saved.</p>
         hidden = "".join(f'<input type="hidden" name="pending" value="{_e(n)}">' for n in pending)
         info = []
         if proposal is not None:
-            source = f" by {_e(proposal.source)}" if proposal.source else ""
+            source = f" by {_e(source_text(proposal.source))}" if proposal.source else ""
             info.append(
                 f"<p>Proposed{source} from your photo. Check every field, change anything that's "
                 "wrong, then save. Nothing is in your closet until you do.</p>"

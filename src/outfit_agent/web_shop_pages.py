@@ -32,6 +32,7 @@ from .web import (
     identity_of,
     not_found,
 )
+from .web_ai import source_text
 from .web_closet import (
     MAX_PHOTO_BYTES,
     PHOTO_TYPES,
@@ -87,7 +88,7 @@ def _source_text(source: str, what: str) -> str:
     if source == "rules":
         return f"{what} by the offline rules"
     if source:
-        return f"{what} by your {source} key"
+        return f"{what} by {source_text(source)}"
     return ""
 
 

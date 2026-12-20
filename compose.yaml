@@ -38,6 +38,8 @@ services:
       AI_PROFILE_URL: ${AI_PROFILE_URL:-}
       AI_PROFILE_TOKEN: ${AI_PROFILE_TOKEN:-}
       AI_PROFILE_PAGE: ${AI_PROFILE_PAGE:-}
+      # Empty means http://ai-plans:8092/v1, for the owner's plans token from their AI profile.
+      AI_PLANS_URL: ${AI_PLANS_URL:-}
     volumes:
       # Per-user SQLite records, photos and files (OUTFIT_WEB_DATA=/data/web).
       - outfit-data:/data
