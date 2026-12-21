@@ -96,7 +96,7 @@ CREATE INDEX IF NOT EXISTS web_shop_finds_session ON web_shop_finds (session_ref
 """
 
 SHOP_STATUSES = ("available", "laundry", "away")  # what the closet has, as the CLI counts it
-MAX_BUDGET = 100_000_00  # cents
+MAX_BUDGET = 100_000_00  # cents, times the rate where a dollar is many units (yen, kronor)
 MAX_STORES = 12
 MAX_STORES_TEXT = 500
 MAX_WANTS = 300
@@ -152,18 +152,19 @@ def one_line(value: object, limit: int, name: str, label: str) -> str:
     return text
 
 
-def parse_budget(value: object, currency: Currency = USD) -> int:
+def parse_budget(value: object, market: Market = US_MARKET) -> int:
+    currency = market.currency
     text = str(value or "").strip()
     if not text:
         raise ShopInputError("Enter a budget, like 200.", "budget")
     try:
         cents = parse_money(text, currency)
     except ShopError:
-        example = f"149{currency.decimal}50"
+        example = "14950" if currency.whole else f"149{currency.decimal}50"
         raise ShopInputError(
             f"Enter the budget as an amount, like 200 or {example}, not '{text[:40]}'.", "budget"
         ) from None
-    if cents > MAX_BUDGET:
+    if cents > MAX_BUDGET * max(1, market.rate):
         raise ShopInputError("That budget is too large for a shopping trip.", "budget")
     return cents
 
@@ -446,7 +447,7 @@ class UserShopping:
         market = market_for(country)
         if market is None:
             market, country = US_MARKET, "US"
-        budget = parse_budget(raw.get("budget"), market.currency)
+        budget = parse_budget(raw.get("budget"), market)
         wants = one_line(raw.get("wants"), MAX_WANTS, "wants", "What you want")
         style = one_line(raw.get("style"), MAX_STYLE, "style", "Style") or context.style
         suggest = True

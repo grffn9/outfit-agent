@@ -383,6 +383,31 @@ def test_euro_area_budgets_and_prices_take_decimal_commas(client, rsa_key, data_
     assert res.status_code == 303
 
 
+@pytest.mark.parametrize(
+    ("country", "budget", "store", "find", "left", "example"),
+    [("CH", "1'500", "Manor", "coat CHF 1'299.90", "CHF 200.10 of CHF 1,500", "149.50"),
+     ("SE", "1 500", "Lindex", "coat 1 299,90 kr", "kr 200.10 of kr 1,500", "149,50"),
+     ("NO", "1500,-", "Cubus", "coat kr 1 299", "kr 201 of kr 1,500", "149,50"),
+     ("DK", "1.500,00", "Magasin", "coat 1.299,95 kr.", "kr 200.05 of kr 1,500", "149,50"),
+     ("JP", "150,000", "GU", "coat 4,990円", "¥145,010 of ¥150,000", "14950"),
+     ("IN", "1,50,000", "Myntra", "coat Rs. 1,299/-", "₹148,701 of ₹150,000", "149.50"),
+     ("MX", "150,000", "Liverpool", "coat $1,299 MXN", "$148,701 of $150,000", "149.50"),
+     ("NZ", "1,500", "Kmart", "coat $85.90", "$1,414.10 of $1,500", "149.50")],
+)  # fmt: skip
+def test_new_markets_take_local_prices_and_stores(
+    client, rsa_key, data_dir, providers, country, budget, store, find, left, example
+):
+    _seed(data_dir, country=country)
+    alice = as_user(rsa_key)
+    res = _start(client, alice, budget="lots")
+    assert res.status_code == 422 and f"like 200 or {example}, not" in res.text
+    url = _session_url(_start(client, alice, budget=budget, stores=store))
+    providers.answer = BUY
+    res = _judge(client, alice, url, find, "")
+    page = client.get(res.headers["location"], headers=alice).text
+    assert f"Buying it leaves {left}." in page
+
+
 def test_bad_start_input_is_shown_on_the_form(client, rsa_key, data_dir):
     _seed(data_dir)
     alice = as_user(rsa_key)
