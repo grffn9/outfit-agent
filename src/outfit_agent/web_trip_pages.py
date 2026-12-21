@@ -21,7 +21,7 @@ from starlette.routing import Route
 from .csrf import FIELD as CSRF_FIELD
 from .items import Item
 from .recommend import MAX_STYLE
-from .theme import tag
+from .theme import day_text, tag, thumbs
 from .web import (
     SECURITY_HEADERS,
     Pages,
@@ -103,9 +103,10 @@ def _title(trip: SavedTrip) -> str:
 
 
 def _span(trip: SavedTrip) -> str:
+    """The dates and how long that is, as HTML."""
     nights = (trip.end - trip.start).days
     return (
-        f"{trip.start.isoformat()} to {trip.end.isoformat()} "
+        f"{day_text(trip.start, short=True)} to {day_text(trip.end, short=True)} "
         f"({len(trip.dates())} day{'s' if len(trip.dates()) != 1 else ''}, "
         f"{nights} night{'s' if nights != 1 else ''})"
     )
@@ -168,10 +169,10 @@ class TripPages:
         start = values.get("start") or (today + timedelta(days=1)).isoformat()
         end = values.get("end") or (today + timedelta(days=3)).isoformat()
         return f"""<section class="card" aria-labelledby="new-trip">
-<h2 id="new-trip">Plan a trip</h2>
+<div class="card-head"><h2 id="new-trip">Plan a trip</h2>
 <p class="muted">Get a packing list from your closet, an outfit to travel in, an outfit for each
 day and anything your closet is missing for your plans. Trips within {FORECAST_DAYS} days use the
-forecast; trips further out use typical weather from past years.</p>
+forecast; trips further out use typical weather from past years.</p></div>
 <form method="post" action="/trips">
 {self._csrf(token)}
 <div class="fields">
@@ -220,7 +221,7 @@ forecast; trips further out use typical weather from past years.</p>
         if trip.place and trip.place.lower() != trip.destination.lower():
             parts.append(f' <span class="muted">(weather for {_e(trip.place)})</span>')
         parts.append("</p>")
-        parts.append(f"<p><strong>When:</strong> {_e(_span(trip))}</p>")
+        parts.append(f"<p><strong>When:</strong> {_span(trip)}</p>")
         parts.append(f"<p><strong>Plans:</strong> {_e(trip.plans or 'none given')}</p>")
         parts.append(
             f"<p><strong>Luggage:</strong> {'carry-on only' if trip.carry_on else 'normal'}</p>"
@@ -267,11 +268,12 @@ forecast; trips further out use typical weather from past years.</p>
             iso = day.isoformat()
             entry = planned.get(iso)
             wx = trip.weather_on(iso)
-            parts = [f'<li class="day-row"><div><strong>{day:%a} {_e(iso)}</strong>']
+            parts = [f'<li class="day-row"><div><strong>{day_text(day, short=True)}</strong>']
             if wx is not None:
                 parts.append(f'<br><span class="muted">{_e(wx.line())}</span>')
             parts.append("</div><div>")
             if entry is not None and entry.items:
+                parts.append(thumbs(entry.items, items))
                 parts.append(_e(", ".join(_label(i, items) for i in entry.items)))
                 if entry.note:
                     parts.append(f"<br><em>{_e(entry.note)}</em>")
@@ -308,11 +310,13 @@ forecast; trips further out use typical weather from past years.</p>
 
     def _delete_form(self, token: str, trip: SavedTrip) -> str:
         return (
-            '<section class="card" aria-labelledby="done"><h2 id="done">Done with this trip?</h2>'
+            '<details class="card"><summary><h2>Delete this trip</h2><span class="muted">'
+            "Removes the packing list for good.</span></summary>"
+            '<div class="fold">'
             f'<form method="post" action="/trips/{_e(trip.ref)}/delete">'
             f"{self._csrf(token)}"
             '<button type="submit" class="danger">Delete this trip</button></form>'
-            "</section>"
+            "</div></details>"
         )
 
     @staticmethod
@@ -324,7 +328,7 @@ forecast; trips further out use typical weather from past years.</p>
             rows.append(
                 f'<li class="item-row"><div><a href="/trips/{_e(t.ref)}">'
                 f"{_e(t.destination)}</a><br>"
-                f'<span class="muted">{_e(_span(t))} · {len(t.plan.pack)} to pack</span>'
+                f'<span class="muted">{_span(t)} · {len(t.plan.pack)} to pack</span>'
                 "</div></li>"
             )
         return f'<ul class="item-list">{"".join(rows)}</ul>'
@@ -382,13 +386,13 @@ forecast; trips further out use typical weather from past years.</p>
         token = self._token(request)
         body = "".join(
             [
+                '<a class="crumb" href="/trips">All trips</a>',
                 f"<h1>{_e(_title(trip))}</h1>",
                 self._summary_card(trip),
                 self._pack_card(trip, items),
                 self._days_card(trip, items),
                 self._gaps_card(trip),
                 self._delete_form(token, trip),
-                '<p><a href="/trips">All trips</a></p>',
             ]
         )
         return self.pages.render(request, _title(trip), body, token)

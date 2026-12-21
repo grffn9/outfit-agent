@@ -14,13 +14,14 @@ from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
 from .csrf import FIELD as CSRF_FIELD
-from .items import Item, describe
-from .theme import tag
+from .items import Item
+from .theme import day_text, facts, item_tiles, tag, thumbs
 from .web import (
     SECURITY_HEADERS,
     Pages,
@@ -47,7 +48,7 @@ from .web_outfits import (
 from .web_store import UserContext
 
 STATUS_TEXT = {"planned": "Picked", "worn": "Worn", "skipped": "Skipped"}
-STATUS_CLASS = {"planned": "status-laundry", "worn": "status-available", "skipped": "status-away"}
+STATUS_CLASS = {"planned": "status-planned", "worn": "status-available", "skipped": "status-away"}
 NOTICES = {
     "picked": "Outfit picked.",
     "repicked": "Picked again.",
@@ -57,7 +58,6 @@ NOTICES = {
     "logged": "Logged what you wore.",
     "with": "Saved as the day's outfit.",
 }
-KICKER = ' class="kicker"'  # a small page title, above an outfit that is the real headline
 NEXT_PAGES = ("today", "history", "outfit")
 
 
@@ -71,10 +71,6 @@ def _error_card(message: str, title: str = "Not done") -> str:
         '<section class="card err" role="alert" aria-labelledby="outfit-error">'
         f'<h2 id="outfit-error">{_e(title)}</h2><p>{_e(message)}</p></section>'
     )
-
-
-def _day_text(day: date) -> str:
-    return f"{day.strftime('%A')} {day.isoformat()}"
 
 
 def _status_badge(status: str) -> str:
@@ -101,7 +97,7 @@ def _item_rows(ids: Sequence[str], items: Mapping[str, Item]) -> str:
             continue
         rows.append(
             f'<li class="item-row">{tag(item)}<div><strong>{_e(item.name)}</strong><br>'
-            f'<span class="muted">{_e(describe(item))}</span></div> '
+            f'<span class="muted">{_e(facts(item))}</span></div> '
             f'<span class="code">{_e(item.id)}</span></li>'
         )
     return f'<ul class="item-list">{"".join(rows)}</ul>'
@@ -185,16 +181,25 @@ class OutfitPages:
         )
 
     @staticmethod
-    def _item_options(items: Sequence[Item], selected: Sequence[str] = ()) -> str:
+    def _picker(prefix: str, items: Sequence[Item], selected: Sequence[str] = ()) -> str:
+        """Items as checkboxes, plus a box to type names or IDs. Both add up to one choice."""
         chosen = set(selected)
-        out = []
+        boxes = []
         for it in items:
-            mark = " selected" if it.id in chosen else ""
-            out.append(
-                f'<option value="{_e(it.id)}"{mark}>{_e(it.name)} ({_e(it.id)}, '
-                f"{_e(it.category)})</option>"
+            mark = " checked" if it.id in chosen else ""
+            boxes.append(
+                f'<label for="{prefix}-{_e(it.id)}"><input id="{prefix}-{_e(it.id)}" name="item" '
+                f'type="checkbox" value="{_e(it.id)}"{mark}>{tag(it)}<span>{_e(it.name)}'
+                f'<span class="muted">{_e(it.id)}</span></span></label>'
             )
-        return "".join(out)
+        return f'<div class="picker">{"".join(boxes)}</div>'
+
+    @staticmethod
+    def _chosen(form: FormData) -> tuple[list[str], str]:
+        """The ticked item IDs and the typed names of a submitted picker."""
+        ids = [i for key in ("item", "items") for i in form.getlist(key) if isinstance(i, str)]
+        names = ", ".join(n for n in form.getlist("names") if isinstance(n, str))
+        return ids, names[:600]
 
     def _outfit_card(
         self,
@@ -211,12 +216,9 @@ class OutfitPages:
         status = outfit.status
         parts = [
             f'<section class="card look" aria-labelledby="{heading_id}">',
-            '<div class="look-head">',
+            f'<div class="look-head"><p>{_status_badge(status)}</p>',
             f'<h2 id="{heading_id}">{_e(outfit.summary or "Your outfit")}</h2>',
-            f'<p class="muted">{_e(entry.origin_label)} {_status_badge(status)}',
         ]
-        source = _source_text(outfit.source)
-        parts.append(f" · {_e(source)}</p>" if source else "</p>")
         if entry.weather:
             parts.append(f'<p class="weather"><strong>Weather:</strong> {_e(entry.weather)}</p>')
         if entry.occasion:
@@ -229,7 +231,7 @@ class OutfitPages:
             )
         parts.append('</div><div class="look-items">')
         if outfit.items:
-            parts.append(_item_rows(outfit.items, items))
+            parts.append(item_tiles(outfit.items, items))
         else:
             parts.append('<p class="muted">No items.</p>')
         if outfit.bring:
@@ -243,6 +245,8 @@ class OutfitPages:
             notes.append(f"<h3>Tips</h3><ul>{tips}</ul>")
         if entry.note:
             notes.append(f'<p class="card note" role="note">{_e(entry.note)}</p>')
+        source = " · ".join(t for t in (entry.origin_label, _source_text(outfit.source)) if t)
+        notes.append(f'<p class="source">{_e(source)}</p>')
 
         # Order matters to people scanning the buttons: change it, confirm it, or skip it.
         actions = []
@@ -267,49 +271,63 @@ class OutfitPages:
                 self._status_form(token, entry, "planned", "Undo skip", nxt, "secondary")
             )
         parts.append(f'<div class="actions">{"".join(actions)}</div>')
-        if notes:
-            parts.append(f'<div class="look-notes">{"".join(notes)}</div>')
+        parts.append(f'<div class="look-notes">{"".join(notes)}</div>')
         parts.append("</section>")
         return "".join(parts)
 
-    def _override_form(
+    def _worn_form(
         self, token: str, day: date, items: Sequence[Item], selected: Sequence[str]
     ) -> str:
-        return f"""<section class="card" aria-labelledby="override">
-<h2 id="override">Wore something else?</h2>
-<p class="muted">Choose what you actually had on. It replaces this day's outfit in your history,
-so the next picks know what you wore.</p>
-<form method="post" action="/today/worn">
+        return f"""<form method="post" action="/today/worn">
 {self._csrf(token)}
 <input type="hidden" name="date" value="{day.isoformat()}">
-<label for="worn-items">Items you wore</label>
-<select id="worn-items" name="items" multiple size="8" aria-describedby="worn-hint">
-{self._item_options(items, selected)}
-</select>
-<p class="muted" id="worn-hint">Hold Ctrl (or Cmd) to choose several.</p>
-<label for="worn-names">Or type item names or IDs</label>
-<input id="worn-names" name="names" type="text" maxlength="600"
+<p class="legend" id="worn-label">Items you wore</p>
+<div role="group" aria-labelledby="worn-label">{self._picker("worn", items, selected)}</div>
+<label for="worn-items">Or type item names or IDs</label>
+<input id="worn-items" name="names" type="text" maxlength="600"
  placeholder="e.g. oxford, chinos, SHO-001">
 <div class="actions"><button type="submit">Log what I actually wore</button></div>
-</form>
-</section>"""
+</form>"""
+
+    def _override(self, token: str, day: date, items: Sequence[Item]) -> str:
+        return f"""<details class="card">
+<summary><h2>Wore something else?</h2>
+<span class="muted">Log what you had on instead, so the next picks know.</span></summary>
+<div class="fold">{self._worn_form(token, day, items, ())}</div>
+</details>"""
 
     def _day_form(self, token: str, day: date, today: date) -> str:
         last = today + timedelta(days=PICK_AHEAD)
         value = day if today <= day <= last else today
-        return f"""<section class="card" aria-labelledby="another-day">
-<h2 id="another-day">Pick for a day</h2>
-<form method="post" action="/today/pick">
+        return f"""<details class="card">
+<summary><h2>Pick for another day or occasion</h2>
+<span class="muted">Up to {PICK_AHEAD} days ahead, around anything special you have on.</span>
+</summary>
+<div class="fold"><form method="post" action="/today/pick">
 {self._csrf(token)}
+<div class="fields">
+<div class="field">
 <label for="pick-date">Day</label>
 <input id="pick-date" name="date" type="date" value="{value.isoformat()}"
  min="{today.isoformat()}" max="{last.isoformat()}" required>
+</div>
+<div class="field">
 <label for="pick-occasion">Anything special? (optional)</label>
 <input id="pick-occasion" name="occasion" type="text" maxlength="{MAX_OCCASION}"
- placeholder="e.g. dinner with friends, long walk">
-<div class="actions"><button type="submit" class="secondary">Pick outfit</button></div>
-</form>
-</section>"""
+ placeholder="e.g. dinner with friends">
+</div>
+</div>
+<div class="actions"><button type="submit">Pick outfit</button></div>
+</form></div>
+</details>"""
+
+    def _day_nav(self, day: date, today: date) -> str:
+        next_label = "Tomorrow" if day == today else "Next day"
+        links = [f'<a href="{self._day_url(day - timedelta(days=1))}">Previous day</a>']
+        if day != today:
+            links.append('<a href="/today">Today</a>')
+        links.append(f'<a href="{self._day_url(day + timedelta(days=1))}">{next_label}</a>')
+        return f'<nav class="day-nav" aria-label="Other days">{"".join(links)}</nav>'
 
     @staticmethod
     def _waiting_text(
@@ -374,10 +392,10 @@ so the next picks know what you wore.</p>
         entry = await run_in_threadpool(user.for_day, day)
         items = await run_in_threadpool(user.items_by_id)
         token = self._token(request)
-        heading = "Today's outfit" if day == today else f"Outfit for {day.strftime('%A, %B %d')}"
+        heading = "Today's outfit" if day == today else f"Outfit for {day:%A, %B} {day.day}"
         parts = [
-            f"<h1{KICKER if entry is not None else ''}>{_e(heading)}</h1>",
-            f'<p class="muted">{_e(_day_text(day))}</p>',
+            f'<div class="page-head"><div><h1>{_e(heading)}</h1><p>{day_text(day)}</p></div>'
+            f"{self._day_nav(day, today)}</div>",
             _notice(request),
             _error_card(error) if error else "",
         ]
@@ -385,7 +403,7 @@ so the next picks know what you wore.</p>
         if entry is not None:
             parts.append(self._outfit_card(token, entry, items, nxt="today", today=today))
             if day <= today:  # starts empty, so only what the user chooses gets logged
-                parts.append(self._override_form(token, day, wearable, ()))
+                parts.append(self._override(token, day, wearable))
         else:
             available = any(it.status == "available" for it in items.values())
             label = "Pick today's outfit" if day == today else f"Pick an outfit for {day:%A}"
@@ -408,15 +426,11 @@ so the next picks know what you wore.</p>
             )
         if any(it.status == "available" for it in items.values()):
             parts.append(self._day_form(token, day, today))
-        previous, following = day - timedelta(days=1), day + timedelta(days=1)
-        next_label = "Tomorrow" if day == today else "Next day"
-        links = [f'<a href="{self._day_url(previous)}">Previous day</a>']
-        if day != today:
-            links.append('<a href="/today">Today</a>')
-        links.append(f'<a href="{self._day_url(following)}">{next_label}</a>')
-        links.append('<a href="/history">Outfit history</a>')
-        links.append('<a href="/with">Pick from items with you</a>')
-        parts.append(f'<nav class="filters" aria-label="Other days">{" ".join(links)}</nav>')
+        if wearable:
+            parts.append(
+                '<p class="actions"><a class="btn secondary" href="/with">Pick from items with '
+                'you</a><a class="btn secondary" href="/history">Outfit history</a></p>'
+            )
         return self.pages.render(
             request, heading, "\n".join(p for p in parts if p), token=token, status_code=status_code
         )
@@ -536,16 +550,22 @@ so the next picks know what you wore.</p>
         token = self._token(request)
         wearable = await run_in_threadpool(user.wearable)
         if wearable:
-            form = self._override_form(token, day, wearable, selected)
+            form = (
+                '<section class="card" aria-labelledby="log"><div class="card-head">'
+                '<h2 id="log">What did you wear?</h2><p class="muted">It replaces this day\'s '
+                "outfit in your history, so the next picks know what you wore.</p></div>"
+                f"{self._worn_form(token, day, wearable, selected)}</section>"
+            )
         else:
             form = (
-                '<p class="card">Your closet is empty. <a href="/closet/add">Add items</a> '
+                '<p class="empty">Your closet is empty. <a href="/closet/add">Add items</a> '
                 "first.</p>"
             )
         body = (
-            f'<h1>Log what you wore</h1><p class="muted">{_e(_day_text(day))}</p>'
+            f'<a class="crumb" href="{self._day_url(day)}">Back to the day</a>'
+            f'<div class="page-head"><div><h1>Log what you wore</h1><p>{day_text(day)}</p></div>'
+            "</div>"
             f"{_error_card(error, 'Not logged') if error else ''}{form}"
-            f'<p><a href="{self._day_url(day)}">Back to the day</a></p>'
         )
         return self.pages.render(
             request, "Log what you wore", body, token=token, status_code=status_code
@@ -560,8 +580,7 @@ so the next picks know what you wore.</p>
             if self._other_user(request, form):
                 return forbidden()
             raw_date = str(form.get("date") or "")
-            ids = [i for i in form.getlist("items") if isinstance(i, str)]
-            names = str(form.get("names") or "")[:600]
+            ids, names = self._chosen(form)
         finally:
             await form.close()
         context = await self.pages.user_context(request)
@@ -608,35 +627,39 @@ so the next picks know what you wore.</p>
         if wearable:
             form = f"""<form method="post" action="/with">
 {self._csrf(token)}
-<label for="with-items">Items you have with you</label>
-<select id="with-items" name="items" multiple size="10" aria-describedby="with-hint">
-{self._item_options(wearable, selected if isinstance(selected, list) else [])}
-</select>
-<p class="muted" id="with-hint">Hold Ctrl (or Cmd) to choose several.</p>
-<label for="with-names">Or type item names or IDs</label>
-<textarea id="with-names" name="names" maxlength="600"
- placeholder="e.g. oxford, chinos, SHO-001">{_e(str(values.get("names") or ""))}</textarea>
+<p class="legend" id="with-label">Items you have with you</p>
+<div role="group" aria-labelledby="with-label">
+{self._picker("with", wearable, selected if isinstance(selected, list) else [])}</div>
+<label for="with-items">Or type item names or IDs</label>
+<input id="with-items" name="names" type="text" maxlength="600"
+ placeholder="e.g. oxford, chinos, SHO-001" value="{_e(str(values.get("names") or ""))}">
+<div class="fields">
+<div class="field">
 <label for="with-occasion">Occasion (optional)</label>
 <input id="with-occasion" name="occasion" type="text" maxlength="{MAX_OCCASION}"
  value="{_e(str(values.get("occasion") or ""))}" placeholder="e.g. casual coffee">
+</div>
+<div class="field">
 <label for="with-date">Day</label>
 <input id="with-date" name="date" type="date" value="{_e(day)}" min="{today.isoformat()}"
  max="{last.isoformat()}" required>
+</div>
+</div>
 <label class="check" for="with-wear"><input id="with-wear" name="wear" type="checkbox"
  value="yes"> Make it that day's outfit</label>
 <div class="actions"><button type="submit">Pick an outfit from these</button></div>
 </form>"""
         else:
             form = '<p>Your closet is empty. <a href="/closet/add">Add items</a> first.</p>'
-        body = f"""<h1>Pick from items with you</h1>
+        body = f"""<a class="crumb" href="/today">Back to today's outfit</a>
+<h1>Pick from items with you</h1>
 {_error_card(error) if error else ""}
 <section class="card" aria-labelledby="subset">
-<h2 id="subset">What do you have?</h2>
+<div class="card-head"><h2 id="subset">What do you have?</h2>
 <p class="muted">Away from home, or packing light? The pick uses only these items, plus the
-weather and your preferences.</p>
+weather and your preferences.</p></div>
 {form}
 </section>
-<p><a href="/today">Back to today's outfit</a></p>
 """
         return self.pages.render(
             request, "Pick from items with you", body, token=token, status_code=status_code
@@ -650,9 +673,10 @@ weather and your preferences.</p>
         try:
             if self._other_user(request, form):
                 return forbidden()
+            ids, names = self._chosen(form)
             values: dict[str, object] = {
-                "items": [i for i in form.getlist("items") if isinstance(i, str)],
-                "names": str(form.get("names") or "")[:600],
+                "items": ids,
+                "names": names,
                 "occasion": str(form.get("occasion") or ""),
                 "date": str(form.get("date") or ""),
             }
@@ -685,19 +709,16 @@ weather and your preferences.</p>
     ) -> Response:
         sug = pick.suggestion
         parts = [
-            f"<h1{KICKER}>Your outfit from these items</h1>",
-            f'<p class="muted">{_e(_day_text(pick.day))}</p>',
+            '<a class="crumb" href="/with">Choose different items</a><div class="page-head"><div>'
+            f"<h1>Your outfit from these items</h1><p>{day_text(pick.day)}</p></div></div>",
             '<section class="card look" aria-labelledby="with-pick">',
             f'<div class="look-head"><h2 id="with-pick">{_e(sug.summary or "Your outfit")}</h2>',
         ]
-        source = _source_text(sug.source)
-        if source:
-            parts.append(f'<p class="muted">{_e(source)}</p>')
         if pick.weather:
             parts.append(f'<p class="weather"><strong>Weather:</strong> {_e(pick.weather)}</p>')
         parts.append('</div><div class="look-items">')
         if sug.items:
-            parts.append(_item_rows(sug.items, items))
+            parts.append(item_tiles(sug.items, items))
         else:
             parts.append("<p>None of those items is needed in this weather.</p>")
         if sug.bring:
@@ -710,11 +731,14 @@ weather and your preferences.</p>
             parts.append("</ul>")
         for note in pick.notes:
             parts.append(f'<p class="card note" role="note">{_e(note)}</p>')
+        source = _source_text(sug.source)
+        if source:
+            parts.append(f'<p class="source">{_e(source)}</p>')
         parts.append(
             '<p class="muted">Not saved. To make it the day\'s outfit, pick again with "Make it '
             "that day's outfit\" ticked.</p></div></section>"
-            '<p class="actions"><a class="btn secondary" href="/with">Choose different items</a>'
-            ' <a class="btn secondary" href="/today">Back to today\'s outfit</a></p>'
+            '<p class="actions"><a class="btn secondary" href="/today">Back to today\'s outfit</a>'
+            "</p>"
         )
         return self.pages.render(request, "Your outfit from these items", "".join(parts))
 
@@ -734,11 +758,12 @@ weather and your preferences.</p>
             rows = []
             for entry in entries:
                 names = ", ".join(_item_label(i, items) for i in entry.outfit.items) or "No items"
+                pictures = thumbs(entry.outfit.items, items)
                 offline = " · offline rules" if entry.offline else ""
                 rows.append(
                     '<li class="log-row"><div>'
-                    f'<a href="/outfits/{_e(entry.ref)}">{_e(_day_text(entry.day))}</a><br>'
-                    f"{_status_badge(entry.status)}</div><div><p>{_e(names)}</p>"
+                    f'<a href="/outfits/{_e(entry.ref)}">{day_text(entry.day, short=True)}</a><br>'
+                    f"{_status_badge(entry.status)}</div><div>{pictures}<p>{_e(names)}</p>"
                     f'<span class="muted">{_e(entry.origin_label)}{offline}</span></div></li>'
                 )
             listing = f'<ul class="item-list">{"".join(rows)}</ul>'
@@ -748,8 +773,8 @@ weather and your preferences.</p>
                 "start your history.</p>"
             )
         summary = (
-            f"In all: {counts['worn']} worn, {counts['skipped']} skipped, {counts['planned']} "
-            "picked and not logged yet."
+            f"{counts['worn']} worn, {counts['skipped']} skipped, {counts['planned']} picked and "
+            "not logged yet."
         )
         pager = ""
         if result.pages > 1:
@@ -760,16 +785,17 @@ weather and your preferences.</p>
             if result.page < result.pages:
                 links.append(f'<a href="/history?page={result.page + 1}" rel="next">Older</a>')
             pager = f'<nav class="filters" aria-label="History pages">{" ".join(links)}</nav>'
-        body = f"""<h1>Outfit history</h1>
+        body = f"""<div class="page-head"><div><h1>Outfit history</h1><p>{_e(summary)}</p></div>
+<p class="actions"><a class="btn" href="/today/worn">Log what you wore</a></p></div>
 {_notice(request)}
 <section class="card" aria-labelledby="days">
-<h2 id="days">Picks, worn outfits and skipped days</h2>
-<p class="muted">{_e(summary)} Picked outfits count as worn for variety unless skipped.</p>
+<div class="card-head"><h2 id="days">Your days</h2>
+<p class="muted">Picked outfits count as worn for variety unless you skip them.</p></div>
+<div>
 {listing}
 {pager}
+</div>
 </section>
-<p class="actions"><a class="btn secondary" href="/today">Today's outfit</a>
-<a class="btn secondary" href="/today/worn">Log what you wore</a></p>
 """
         return self.pages.render(request, "Outfit history", body)
 
@@ -788,9 +814,10 @@ weather and your preferences.</p>
             token, entry, items, nxt="outfit", today=context.today(), show_repick=False
         )
         body = (
-            f"<h1{KICKER}>Outfit for {_e(_day_text(entry.day))}</h1>{_notice(request)}{card}"
+            '<a class="crumb" href="/history">Back to history</a>'
+            f'<div class="page-head"><div><h1>Outfit for {day_text(entry.day)}</h1></div>'
             f'<p class="actions"><a class="btn secondary" href="{self._day_url(entry.day)}">'
-            'Open this day</a> <a class="btn secondary" href="/history">Back to history</a></p>'
+            f"Open this day</a></p></div>{_notice(request)}{card}"
         )
         return self.pages.render(request, f"Outfit for {entry.day}", body, token=token)
 

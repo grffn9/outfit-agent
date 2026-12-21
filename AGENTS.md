@@ -41,7 +41,7 @@ Google); offline rules take over when none answers.
   verdicts, `links.py` product link checks, `weather.py` Open-Meteo and ZIP lookup,
   `events.py` ICS feeds, `llm.py` CLI and API backends, `render.py` text output, `notify.py` ntfy,
   `schedule.py` printed scheduler commands, `serve.py` phone intake page, `config.py` `.env`
-  settings, `web.py` `outfit web` startup checks and pages, `web_store.py` per-user web storage, keys and
+  settings, `web.py` `outfit web` startup checks and pages, `web_home.py` the home page, `web_store.py` per-user web storage, keys and
   preferences, `web_ai.py` provider catalog, key checks and the per-user model chain,
   `web_profile.py` the optional client for a person's own keys in an AI profile service,
   `web_closet.py` per-user web closet, photos and photo intake, `web_closet_pages.py` the closet

@@ -20,8 +20,8 @@ from starlette.routing import Route
 
 from .csrf import FIELD as CSRF_FIELD
 from .intake import Proposal
-from .items import STATUSES, Item, ItemError, describe
-from .theme import tag
+from .items import STATUSES, Item, ItemError
+from .theme import FORMALITY_WORDS, WARMTH_WORDS, facts, tag
 from .web import (
     SECURITY_HEADERS,
     Pages,
@@ -53,6 +53,15 @@ CATEGORY_LABELS = {
     "shoes": "Shoes",
     "accessory": "Accessory (hat, scarf, belt)",
 }
+CATEGORY_GROUPS = {
+    "top": "Tops",
+    "layer": "Layers",
+    "outerwear": "Outerwear",
+    "bottom": "Bottoms",
+    "dress": "Dresses and one-pieces",
+    "shoes": "Shoes",
+    "accessory": "Accessories",
+}
 WARMTH_LABELS = {
     1: "1: tank top, shorts",
     2: "2: tee, light shirt",
@@ -73,6 +82,7 @@ STATUS_LABELS = {
     "away": "Away (lent out, in storage, at another home)",
     "retired": "Retired (kept for the record, never picked)",
 }
+STATUS_SHORT = {name: label.split(" (")[0] for name, label in STATUS_LABELS.items()}
 TEXT_INPUTS = (
     ("kind", "Kind", "e.g. fleece pullover, chinos"),
     ("pattern", "Pattern", "e.g. solid, striped"),
@@ -234,7 +244,7 @@ def _photo_url(name: str) -> str:
 
 
 def _status_badge(status: str) -> str:
-    return f'<span class="badge status-{_e(status)}">{_e(STATUS_LABELS.get(status, status))}</span>'
+    return f'<span class="badge status-{_e(status)}">{_e(STATUS_SHORT.get(status, status))}</span>'
 
 
 class ClosetPages:
@@ -296,14 +306,15 @@ tags). iPhone HEIC photos need converting to JPEG first.</p>
         all_current = "" if status else ' aria-current="page"'
         filters = [f'<a href="/closet"{all_current}>All ({len(everything)})</a>']
         for name in STATUSES:
+            if not counts[name] and name != status:
+                continue
             current = ' aria-current="page"' if name == status else ""
             filters.append(
                 f'<a href="/closet?status={name}"{current}>'
-                f"{_e(STATUS_LABELS[name].split(' (')[0])} ({counts[name]})</a>"
+                f"{_e(STATUS_SHORT[name])} ({counts[name]})</a>"
             )
         if shown:
-            rows = "".join(self._list_row(entry) for entry in shown)
-            listing = f'<ul class="rack">{rows}</ul>'
+            listing = "".join(self._group(name, shown) for name in CATEGORY_GROUPS)
         elif everything:
             listing = '<p class="empty">Nothing with this status.</p>'
         else:
@@ -312,28 +323,37 @@ tags). iPhone HEIC photos need converting to JPEG first.</p>
                 "item</a> by hand or from a photo.</p>"
             )
         laundry = counts["laundry"]
-        body = f"""<h1>Your closet</h1>
-{_notice(request)}{self._reset_notice(request)}
-<section class="card" aria-labelledby="items">
-<h2 id="items">Items</h2>
-<nav class="filters" aria-label="Filter by status">{" ".join(filters)}</nav>
-{listing}
-<p class="actions"><a class="btn" href="/closet/add">Add item</a></p>
-</section>
-<section class="card" aria-labelledby="laundry-day">
-<h2 id="laundry-day">Laundry day</h2>
-<p>{laundry} item{"" if laundry == 1 else "s"} in the laundry.</p>
+        plural = "" if laundry == 1 else "s"
+        laundry_card = (
+            f"""<section class="card" aria-labelledby="laundry-day">
+<div class="card-head"><h2 id="laundry-day">Laundry day</h2>
+<p class="muted">{laundry} item{plural} in the laundry.</p></div>
 <form method="post" action="/closet/laundry/reset">
 {self._csrf(token)}
-<button type="submit">Mark all laundry clean and available</button>
+<button type="submit" class="secondary">Mark all laundry clean and available</button>
 </form>
-</section>
-<section class="card" aria-labelledby="from-photo">
-<h2 id="from-photo">Add from a photo</h2>
-<p class="muted">Your own AI key reads the photo and proposes the details; you review them before
-anything is saved.</p>
-{self._upload_form(token)}
-</section>
+</section>"""
+            if laundry
+            else ""
+        )
+        filter_nav = (
+            f'<nav class="filters" aria-label="Filter by status">{" ".join(filters)}</nav>'
+            if everything
+            else ""
+        )
+        body = f"""<div class="page-head"><div><h1>Your closet</h1>
+<p>{counts["available"]} of {len(everything)} ready to wear</p></div>
+<p class="actions"><a class="btn" href="/closet/add">Add item</a></p></div>
+{_notice(request)}{self._reset_notice(request)}
+{filter_nav}
+{listing}
+{laundry_card}
+<details class="card">
+<summary><h2>Add from a photo</h2>
+<span class="muted">Your AI key reads the photo and fills in the details for you to check.</span>
+</summary>
+<div class="fold">{self._upload_form(token)}</div>
+</details>
 """
         return self.pages.render(request, "Closet", body, token=token)
 
@@ -348,15 +368,26 @@ anything is saved.</p>
             "laundry back to available.</p>"
         )
 
+    def _group(self, category: str, entries: Sequence[ClosetEntry]) -> str:
+        rows = [self._list_row(e) for e in entries if e.item.category == category]
+        if not rows:
+            return ""
+        return (
+            f'<section aria-labelledby="group-{category}"><h2 class="rack-head" '
+            f'id="group-{category}">{CATEGORY_GROUPS[category]} <span>{len(rows)}</span></h2>'
+            f'<ul class="rack">{"".join(rows)}</ul></section>'
+        )
+
     @staticmethod
     def _list_row(entry: ClosetEntry) -> str:
         item = entry.item
+        badge = "" if item.status == "available" else _status_badge(item.status)
         return (
             f"<li>{tag(item)}"
             f'<a href="/closet/items/{_e(entry.ref)}">{_e(item.name)}</a> '
-            f'<span class="muted">{_e(describe(item))}</span> '
+            f'<span class="muted">{_e(facts(item))}</span> '
             f'<span class="rack-foot"><span class="code">{_e(item.id)}</span> '
-            f"{_status_badge(item.status)}</span></li>"
+            f"{badge}</span></li>"
         )
 
     # ---- add by hand ---------------------------------------------------------------------------
@@ -370,24 +401,24 @@ anything is saved.</p>
         status_code: int = 200,
     ) -> Response:
         token = self._token(request)
-        body = f"""<h1>Add an item</h1>
+        body = f"""<a class="crumb" href="/closet">Back to closet</a>
+<h1>Add an item</h1>
 {_notice(request)}{_error_card(error) if error else ""}
 <section class="card" aria-labelledby="manual">
-<h2 id="manual">Add by hand</h2>
-<p class="muted">Works without any AI key.</p>
+<div class="card-head"><h2 id="manual">Add by hand</h2>
+<p class="muted">Works without any AI key.</p></div>
 <form method="post" action="/closet/items">
 {self._csrf(token)}
 {_item_inputs(values or _values(), category=True)}
 <div class="actions">
 <button type="submit">Add item</button>
-<a class="btn secondary" href="/closet">Back to closet</a>
 </div>
 </form>
 </section>
 <section class="card" aria-labelledby="from-photo">
-<h2 id="from-photo">Add from a photo</h2>
+<div class="card-head"><h2 id="from-photo">Add from a photo</h2>
 <p class="muted">Your own AI key reads the photo and proposes the details; you review them before
-anything is saved.</p>
+anything is saved.</p></div>
 {self._upload_form(token)}
 </section>
 """
@@ -588,15 +619,30 @@ anything is saved.</p>
             for n, name in enumerate(item.photos, 1)
         ) or tag(item)
         notes = f"<p>{_e(item.notes)}</p>" if item.notes else '<p class="muted">No notes yet.</p>'
-        body = f"""<h1>{_e(item.name)}</h1>
+        rows = (
+            ("Category", CATEGORY_LABELS.get(item.category, item.category).split(" (")[0]),
+            ("Kind", item.kind),
+            ("Colors", ", ".join(item.colors)),
+            ("Pattern", item.pattern),
+            ("Material", item.material),
+            ("Brand", item.brand),
+            ("Size", item.size),
+            ("Warmth", WARMTH_WORDS.get(item.warmth, "")),
+            ("Formality", FORMALITY_WORDS.get(item.formality, "")),
+            ("Waterproof", "Yes" if item.waterproof else ""),
+            ("Care", item.care),
+        )
+        details = "".join(
+            f"<div><dt>{label}</dt><dd>{_e(value)}</dd></div>" for label, value in rows if value
+        )
+        body = f"""<a class="crumb" href="/closet">Back to closet</a>
+<div class="page-head"><div><h1>{_e(item.name)}</h1>
+<p><span class="code">{_e(item.id)}</span> {_status_badge(item.status)}</p></div></div>
 {_notice(request)}{_error_card(error) if error else ""}
 <section class="card" aria-labelledby="about">
-<h2 id="about">{_e(item.id)} {_status_badge(item.status)}</h2>
-<div class="previews">{photos}</div>
-<dl class="facts">
-<div><dt>Category</dt><dd>{_e(CATEGORY_LABELS.get(item.category, item.category))}</dd></div>
-<div><dt>Details</dt><dd>{_e(describe(item))}</dd></div>
-</dl>
+<div class="card-head"><h2 id="about">About this item</h2>
+<div class="previews">{photos}</div></div>
+<dl class="facts">{details}</dl>
 <h3>Notes</h3>
 {notes}
 <form method="post" action="{base}/note">
@@ -616,19 +662,17 @@ anything is saved.</p>
 <div class="actions"><button type="submit">Update status</button></div>
 </form>
 </section>
-<section class="card" aria-labelledby="edit">
-<h2 id="edit">Edit details</h2>
-<p class="muted">Category can't change, because it is part of the item's ID; add the item again
-under the right category and retire this one instead.</p>
-<form method="post" action="{base}">
+<details class="card"{" open" if values else ""}>
+<summary><h2>Edit details</h2>
+<span class="muted">Everything except the category, which is part of the item's ID.</span></summary>
+<div class="fold"><form method="post" action="{base}">
 {self._csrf(token)}
 {_item_inputs(values or _values(item), category=False, prefix="edit")}
-<div class="actions">
-<button type="submit">Save changes</button>
-<a class="btn secondary" href="/closet">Back to closet</a>
-</div>
+<div class="actions"><button type="submit">Save changes</button></div>
 </form>
-</section>
+<p class="muted">Wrong category? Add the item again under the right one and retire this one.</p>
+</div>
+</details>
 """
         return self.pages.render(request, item.name, body, token=token, status_code=status_code)
 
