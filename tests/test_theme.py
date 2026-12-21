@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 
 import pytest
 from starlette.testclient import TestClient
@@ -49,8 +50,9 @@ def test_text_colors_are_readable_in_both_modes(mode):
     for name in ("ink", "muted", "accent", "accent-strong", "ok", "warn", "err"):
         for ground in ("page", "surface"):
             assert contrast(colors[name], colors[ground]) >= 4.5, (name, ground)
-    for fill in ("accent", "accent-strong"):
-        assert contrast(colors["on-accent"], colors[fill]) >= 4.5
+    for kind in ("accent", "action"):  # filled buttons
+        for fill in (kind, f"{kind}-strong"):
+            assert contrast(colors[f"on-{kind}"], colors[fill]) >= 4.5
     for ground in ("page", "surface"):  # control borders
         assert contrast(colors["field"], colors[ground]) >= 3
 
@@ -98,6 +100,31 @@ def test_tag_never_echoes_an_unknown_color():
     item = Item(id="TOP-001", name="Shirt", category="top", colors=['"><script>'])
     assert "script" not in theme.tag(item)
     assert "tag-none" in theme.tag(item) and "tag-none" in theme.tag(None)
+
+
+def test_facts_describe_an_item_in_words():
+    item = Item(id="TOP-001", name="Tee", category="top", colors=["navy", "white"], warmth=1)
+    item.material = "cotton"
+    assert theme.facts(item) == "Navy, white · Cotton · Very light · Casual"
+
+
+def test_tiles_escape_names_and_mark_items_that_are_gone():
+    item = Item(id="TOP-001", name="<b>Tee</b>", category="top")
+    tiles = theme.item_tiles(["TOP-001", "TOP-009"], {"TOP-001": item})
+    assert "&lt;b&gt;Tee" in tiles and "<b>" not in tiles
+    assert "TOP-009 (no longer in closet)" in tiles
+
+
+def test_day_text_keeps_the_iso_date_for_machines():
+    text = theme.day_text(date(2026, 12, 5))
+    assert text == '<time datetime="2026-12-05">Saturday, December 5, 2026</time>'
+    assert ">Sat, Dec 5, 2026<" in theme.day_text(date(2026, 12, 5), short=True)
+
+
+def test_icon_is_served_and_linked(client):
+    assert 'href="/static/icon.svg"' in client.get("/history").text
+    res = client.get("/static/icon.svg")
+    assert res.status_code == 200 and res.headers["content-type"].startswith("image/svg+xml")
 
 
 def test_fonts_are_served_and_nothing_else_is(client):
