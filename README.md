@@ -315,10 +315,17 @@ Each search is billed by the provider on top of the tokens (`outfit shop` allows
 Anthropic's web search must be turned on for your organization in the Claude Console. Without a
 backend that can search, you get store searches.
 
-**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia and the euro
-area each have their own store list and currency (`$`, `£`, `€`). Typical prices are converted
-roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
-own search page couldn't be checked, the search link is a web search of just that store's site.
+**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia, New Zealand,
+the euro area, Switzerland, Sweden, Norway, Denmark, Japan, India and Mexico each have their own
+store list and currency. Typical prices are converted roughly from US prices. Elsewhere it warns
+and uses the US stores and dollars. Most stores link to their own search page, opened in a browser
+to check it shows results (December 2026). Where that couldn't be confirmed, and in the euro area,
+where each country has its own page, the search link is a web search of just that store's site.
+
+You can type prices the way local tags write them: `€49,90`, `CHF 1'299.90`, `1 299,90 kr`,
+`299:-`, `4,990円`, `₹1,29,990` or `$899 MXN`. Amounts are shown with a comma between thousands
+and a point before cents everywhere. If a size sits next to the price (`jeans size 38 kr 299`), it
+asks for the price rather than guess.
 
 ### In a browser (early)
 

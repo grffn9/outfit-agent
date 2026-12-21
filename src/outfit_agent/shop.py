@@ -1,8 +1,9 @@
 """Going shopping: spend a budget well, in stores or online, given the closet you have.
 
-Amounts are whole cents (or pence) of the user's currency. Each market (the US, Canada, the UK,
-Australia, the euro area) has its own stores; typical prices are kept in US dollars and scaled
-to the local currency, so the offline rules can choose the best quality a budget can reach.
+Amounts are whole hundredths (cents, pence, öre) of the user's currency, even where prices have
+no cents (yen). Each market in MARKETS has its own stores and way of writing prices; typical
+prices are kept in US dollars and scaled to the local currency, so the offline rules can choose
+the best quality a budget can reach.
 Live prices and product pages come from a model with web search.
 """
 
@@ -14,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -27,7 +29,12 @@ MODES = ("in-person", "online")
 MAX_PICKS = 8
 _AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"  # 1,200.50
 _COMMA_AMOUNT = r"(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?"  # 1.200,50, as in the euro area
-_SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€])"  # $, £, €, C$, A$, CA$, AU$
+_LAKH_AMOUNT = r"\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d{1,2})?"  # 1,29,990, as in India
+_WHOLE_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.0{1,2})?"  # 4,990, as in Japan
+_CENTS = r"(?:[.,]\d{1,2})?"
+_SPACE = "[ \u00a0\u202f]"  # plain, no-break and narrow no-break
+_DASH = r"[.,:/][-–—]"  # stands for no cents on a tag: 299:-  299,-  49.–  1,299/-
+_SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€¥￥₹])"  # $, £, €, ¥, ₹, C$, A$, CA$, AU$
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
 _MORE_CATEGORY_WORDS = {
     "parka": "outerwear", "blazer": "outerwear", "windbreaker": "outerwear", "anorak": "outerwear",
@@ -65,49 +72,92 @@ class Currency:
     symbol: str
     name: str
     decimal_comma: bool = False  # prices are also written 1.299,90, as in the euro area
+    spaces: bool = False  # and 1 299,90, as in the Nordics
+    apostrophes: bool = False  # and 1'299.90, as in Switzerland
+    lakhs: bool = False  # and 1,29,990, as in India
+    whole: bool = False  # prices have no cents, as in Japan
+    marks: str = ""  # regex of what is also written before or after an amount: kr, CHF, 円
 
     @property
     def decimal(self) -> str:
         """The mark before the cents in the market's own style."""
-        return "," if self.decimal_comma else "."
+        return "," if self.decimal_comma and not self.apostrophes else "."
 
     @property
     def example(self) -> str:
-        """An amount with cents, written the way the market writes it."""
-        return f"49{self.decimal}90"
+        """An amount written the way the market writes it, with cents if it has them."""
+        return "4990" if self.whole else f"49{self.decimal}90"
 
 
 USD = Currency("USD", "$", "US dollars")
 
 
-def _amount(decimal_comma: bool) -> str:
-    return rf"(?:{_AMOUNT}|{_COMMA_AMOUNT})" if decimal_comma else _AMOUNT
+def _amount(currency: Currency, *, after_text: bool = False) -> str:
+    """The ways the currency's market writes an amount, its own grouping first."""
+    if currency.whole:
+        return _WHOLE_AMOUNT
+    styles = [_AMOUNT]
+    if currency.decimal_comma:
+        styles.append(_COMMA_AMOUNT)
+    if currency.lakhs:
+        styles.insert(0, _LAKH_AMOUNT)
+    if currency.apostrophes:
+        styles.insert(0, rf"\d{{1,3}}(?:['’]\d{{3}})+{_CENTS}")
+    if currency.spaces:
+        # In free text '38 299 kr' may be a size and a price, so only one digit may lead there.
+        lead = r"\d" if after_text else r"\d{1,3}"
+        styles.insert(0, rf"{lead}(?:{_SPACE}\d{{3}})+{_CENTS}")
+    return f"(?:{'|'.join(styles)})"
 
 
-def _price_pattern(decimal_comma: bool) -> re.Pattern[str]:
+@lru_cache
+def _price_pattern(currency: Currency) -> re.Pattern[str]:
     # An amount never stops just before a digit or a separator and a digit, so '€1.299,00'
     # is read whole (or not at all) rather than as '€1'.
-    amount = rf"({_amount(decimal_comma)})(?!\d|[.,]\d)"
+    end = r"(?!\d|[.,]\d"
+    if currency.apostrophes:
+        end += r"|['’]\d"
+    if currency.spaces:
+        end += rf"|{_SPACE}\d{{3}}(?!\d)"
+    before, after = (rf"({_amount(currency, after_text=t)}){end})" for t in (False, True))
+    if not currency.marks:
+        return re.compile(
+            rf"{_SYMBOL}\s*{before}|(?<![\d.,])\b{after}\s*(?:(?:{_CURRENCY_WORDS})\b|€|£)", re.I
+        )
+    mark = rf"(?:{currency.marks})"
+    last = rf"(?:{mark}|{_CURRENCY_WORDS})(?![a-z])"
+    start = r"(?<![a-z\d.,'’])" + (rf"(?<!\d{_SPACE})" if currency.spaces else "")
     return re.compile(
-        rf"{_SYMBOL}\s*{amount}|(?<![\d.,])\b{amount}\s*(?:(?:{_CURRENCY_WORDS})\b|€|£)", re.I
+        rf"(?:(?<![a-z]){mark}\s*{_SYMBOL}?|{_SYMBOL})\s*{before}(?:{_DASH}(?!\d))?(?:\s*{last})?"
+        rf"|{start}{after}(?:{_DASH}(?!\d)(?:\s*{last})?|\s*{last})",
+        re.I,
     )
 
 
-_PRICE_IN_TEXT = {comma: _price_pattern(comma) for comma in (False, True)}
+def _prices(text: str, currency: Currency) -> list[re.Match[str]]:
+    """The prices written in free text. None when a mark has a number on both sides
+    ('size 38 kr 299'), since either could be the price."""
+    if currency.marks and re.search(rf"\d\s*(?:{currency.marks})\s*{_SYMBOL}?\s*\d", text, re.I):
+        return []
+    return list(_price_pattern(currency).finditer(text))
 
 
 def _cents(amount: str) -> int:
-    """Whole cents of a matched amount, in whichever of the two styles it is written."""
-    if not re.fullmatch(_AMOUNT, amount):  # only the euro area's 1.299,90 is left
+    """Whole cents of a matched amount, in whichever style it is written."""
+    amount = re.sub(r"[\s'’]", "", amount)
+    if not re.fullmatch(f"{_AMOUNT}|{_LAKH_AMOUNT}", amount):  # only a decimal comma is left
         amount = amount.replace(".", "").replace(",", ".")
     return int(Decimal(amount.replace(",", "")) * 100)
 
 
 def parse_money(text: object, currency: Currency = USD) -> int:
     """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted.
-    Where the currency writes a decimal comma, '€1.200,50' and '49,90' are read too."""
-    amount = _amount(currency.decimal_comma)
-    match = re.fullmatch(rf"{_SYMBOL}?\s*({amount})", str(text).strip(), re.I)
+    The currency's own styles ('€1.200,50', '1 299:-', "CHF 1'299.90", '4,990円') are read too."""
+    pattern = rf"{_SYMBOL}?\s*({_amount(currency)})"
+    if currency.marks:
+        mark = rf"(?:{currency.marks})?"
+        pattern = rf"{mark}\s*{pattern}(?:{_DASH})?\s*{mark}"
+    match = re.fullmatch(pattern, str(text).strip(), re.I)
     cents = _cents(match.group(1)) if match else 0
     if cents <= 0:
         raise ShopError(f"enter an amount like 200 or {currency.example}, got '{text}'")
@@ -121,18 +171,18 @@ def money(cents: int, currency: Currency = USD) -> str:
 
 def price_in_text(text: str, currency: Currency = USD) -> int | None:
     """The last price written with a currency sign or word ('$68', '24 quid') in free text."""
-    pattern = _PRICE_IN_TEXT[currency.decimal_comma]
-    found = [m.group(1) or m.group(2) for m in pattern.finditer(text)]
-    for amount in reversed(found):
+    for match in reversed(_prices(text, currency)):
         try:
-            return parse_money(amount, currency)
+            return parse_money(match.group(1) or match.group(2), currency)
         except ShopError:
             continue
     return None
 
 
 def without_price(text: str, currency: Currency = USD) -> str:
-    return _clean(_PRICE_IN_TEXT[currency.decimal_comma].sub(" ", text)).strip(" ,-:")
+    for match in reversed(_prices(text, currency)):
+        text = f"{text[: match.start()]} {text[match.end() :]}"
+    return _clean(text).strip(" ,-:")
 
 
 # ---- stores ------------------------------------------------------------------------------
@@ -157,7 +207,8 @@ class Store:
         return ""
 
 
-# For stores whose own search page couldn't be checked: store sites block scripted visits.
+# For stores with no `search`: their own search page couldn't be confirmed in a browser. The
+# `search` URLs below were each opened in one and showed matching products (December 2026).
 SITE_SEARCH = "https://duckduckgo.com/?q={q}"
 
 # Listed best-known first within a tier: ties in best_store go to the earlier store.
@@ -206,14 +257,35 @@ STORES = (
           quality=4),
 )  # fmt: skip
 
-_HM = Store("H&M", "hm.com", tier=1, quality=2, aliases=("h and m",))
-_UNIQLO = Store("Uniqlo", "uniqlo.com", tier=2, quality=4, carries=_NO_SHOES)
-_ZARA = Store("Zara", "zara.com", tier=2, quality=3)
+
+def _hm(locale: str = "") -> Store:
+    search = f"https://www2.hm.com/{locale}/search-results.html?q={{q}}" if locale else ""
+    return Store("H&M", "hm.com", search, tier=1, quality=2, aliases=("h and m",))
+
+
+def _uniqlo(locale: str = "") -> Store:
+    search = f"https://www.uniqlo.com/{locale}/search?q={{q}}" if locale else ""
+    return Store("Uniqlo", "uniqlo.com", search, tier=2, quality=4, carries=_NO_SHOES)
+
+
+def _zara(locale: str = "") -> Store:
+    search = f"https://www.zara.com/{locale}/search?searchTerm={{q}}" if locale else ""
+    return Store("Zara", "zara.com", search, tier=2, quality=3)
+
+
+def _zalando(domain: str) -> Store:
+    return Store("Zalando", domain, f"https://www.{domain}/katalog/?q={{q}}", tier=2, quality=3)
+
+
+def _cotton_on(country: str) -> Store:
+    search = f"https://cottonon.com/{country}/search/?q={{q}}"
+    return Store("Cotton On", "cottonon.com", search, tier=1, quality=2)
 
 
 @dataclass(frozen=True)
 class Market:
-    """Where the user shops: its stores, currency, and what a US dollar of typical price is."""
+    """Where the user shops: its stores, currency, and what a US dollar of typical price is.
+    The rate is what stores there charge, which isn't always the exchange rate."""
 
     name: str
     currency: Currency
@@ -228,11 +300,24 @@ MARKETS = {
         Currency("CAD", "$", "Canadian dollars"),
         1.4,
         (
-            Store("Old Navy", "oldnavy.gapcanada.ca", tier=1, quality=2),
-            _HM,
-            Store("Mark's", "marks.com", tier=1, quality=3, aliases=("marks work wearhouse",)),
-            _UNIQLO,
-            Store("Roots", "roots.com", tier=2, quality=4),
+            Store(
+                "Old Navy",
+                "oldnavy.gapcanada.ca",
+                "https://oldnavy.gapcanada.ca/browse/search.do?searchText={q}",
+                tier=1,
+                quality=2,
+            ),
+            _hm("en_ca"),
+            Store(
+                "Mark's",
+                "marks.com",
+                "https://www.marks.com/en/search-results.html?q={q}",
+                tier=1,
+                quality=3,
+                aliases=("marks work wearhouse",),
+            ),
+            _uniqlo("ca/en"),
+            Store("Roots", "roots.com", "https://www.roots.com/ca/en/search?q={q}", quality=4),
             Store("Simons", "simons.ca", tier=2, quality=3),
             Store("L.L.Bean", "llbean.com", tier=3, quality=5),
         ),
@@ -242,9 +327,15 @@ MARKETS = {
         Currency("GBP", "£", "pounds sterling"),
         0.8,
         (
-            Store("Primark", "primark.com", tier=1, quality=2),
-            _HM,
-            _UNIQLO,
+            Store(
+                "Primark",
+                "primark.com",
+                "https://www.primark.com/en-gb/search?q={q}",
+                tier=1,
+                quality=2,
+            ),
+            _hm("en_gb"),
+            _uniqlo("uk/en"),
             Store(
                 "Marks & Spencer",
                 "marksandspencer.com",
@@ -253,8 +344,14 @@ MARKETS = {
                 quality=4,
                 aliases=("m and s", "m&s", "marks and spencer"),
             ),
-            Store("Next", "next.co.uk", tier=2, quality=3),
-            Store("John Lewis", "johnlewis.com", tier=3, quality=4),
+            Store("Next", "next.co.uk", "https://www.next.co.uk/search?w={q}", tier=2, quality=3),
+            Store(
+                "John Lewis",
+                "johnlewis.com",
+                "https://www.johnlewis.com/search?search-term={q}",
+                tier=3,
+                quality=4,
+            ),
         ),
     ),
     "AU": Market(
@@ -263,24 +360,226 @@ MARKETS = {
         1.5,
         (
             Store("Kmart", "kmart.com.au", tier=1, quality=2),
-            Store("Cotton On", "cottonon.com", tier=1, quality=2),
-            _UNIQLO,
+            _cotton_on("AU"),
+            _uniqlo("au/en"),
             Store("Myer", "myer.com.au", tier=2, quality=3),
             Store("Country Road", "countryroad.com.au", tier=3, quality=4),
             Store("David Jones", "davidjones.com", tier=3, quality=4),
         ),
     ),
+    # No searches here: these stores have one per country, and this list serves them all.
     "EU": Market(
         "the euro area",
         Currency("EUR", "€", "euros", decimal_comma=True),
         0.9,
         (
             Store("Primark", "primark.com", tier=1, quality=2),
-            _HM,
-            _ZARA,
+            _hm(),
+            _zara(),
             Store("Mango", "mango.com", tier=2, quality=3),
-            _UNIQLO,
+            _uniqlo(),
             Store("COS", "cos.com", tier=3, quality=4),
+        ),
+    ),
+    "CH": Market(
+        "Switzerland",
+        Currency(
+            "CHF",
+            "CHF ",
+            "Swiss francs",
+            decimal_comma=True,
+            apostrophes=True,
+            marks=r"chf|sfr\.?|fr\.?|francs?|franken",
+        ),
+        0.8,
+        (
+            _hm("de_ch"),
+            Store(
+                "C&A",
+                "c-and-a.com",
+                "https://www.c-and-a.com/ch/de/shop/search?q={q}",
+                tier=1,
+                quality=2,
+                aliases=("c and a",),
+            ),
+            _zalando("zalando.ch"),
+            _zara("ch/de"),
+            Store("Manor", "manor.ch", tier=2, quality=3),
+            Store("Globus", "globus.ch", tier=3, quality=4),
+        ),
+    ),
+    "SE": Market(
+        "Sweden",
+        Currency(
+            "SEK",
+            "kr ",
+            "Swedish kronor",
+            decimal_comma=True,
+            spaces=True,
+            marks=r"kr\.?|sek|kronor",
+        ),
+        10.0,
+        (
+            _hm("sv_se"),
+            Store("Lindex", "lindex.com", tier=1, quality=3),
+            _uniqlo("se/sv"),
+            _zalando("zalando.se"),
+            _zara("se/sv"),
+            Store(
+                "Åhléns",
+                "ahlens.se",
+                "https://www.ahlens.se/sok?q={q}",
+                tier=2,
+                quality=3,
+                aliases=("ahlens",),
+            ),
+            Store("COS", "cos.com", tier=3, quality=4),
+        ),
+    ),
+    "NO": Market(
+        "Norway",
+        Currency(
+            "NOK",
+            "kr ",
+            "Norwegian kroner",
+            decimal_comma=True,
+            spaces=True,
+            marks=r"kr\.?|nok|kroner",
+        ),
+        10.0,
+        (
+            _hm("no_no"),
+            Store("Cubus", "cubus.com", tier=1, quality=2),
+            Store("Lindex", "lindex.com", tier=1, quality=3),
+            _zalando("zalando.no"),
+            _zara("no/no"),
+            Store("Dressmann", "dressmann.com", tier=2, quality=3, carries=_NO_SHOES - {"dress"}),
+            Store("COS", "cos.com", tier=3, quality=4),
+        ),
+    ),
+    "DK": Market(
+        "Denmark",
+        Currency(
+            "DKK",
+            "kr ",
+            "Danish kroner",
+            decimal_comma=True,
+            spaces=True,
+            marks=r"kr\.?|dkk|kroner",
+        ),
+        6.5,
+        (
+            _hm("da_dk"),
+            _uniqlo("dk/en"),
+            _zalando("zalando.dk"),
+            _zara(),
+            Store(
+                "Magasin",
+                "magasin.dk",
+                "https://www.magasin.dk/soeg/?q={q}",
+                tier=3,
+                quality=4,
+                aliases=("magasin du nord",),
+            ),
+            Store("COS", "cos.com", tier=3, quality=4),
+        ),
+    ),
+    "JP": Market(
+        "Japan",
+        Currency("JPY", "¥", "Japanese yen", whole=True, marks=r"円|yen|jpy"),
+        110.0,
+        (
+            Store(
+                "GU",
+                "gu-global.com",
+                "https://www.gu-global.com/jp/ja/search?q={q}",
+                tier=1,
+                quality=2,
+            ),
+            _hm("ja_jp"),
+            _uniqlo("jp/ja"),
+            Store("MUJI", "muji.com", tier=2, quality=4),
+            _zara("jp/ja"),
+            Store(
+                "ZOZOTOWN",
+                "zozo.jp",
+                "https://zozo.jp/search/?p_keyv={q}",
+                tier=2,
+                quality=3,
+                aliases=("zozo",),
+            ),
+            Store("BEAMS", "beams.co.jp", tier=3, quality=4),
+        ),
+    ),
+    "IN": Market(
+        "India",
+        Currency("INR", "₹", "Indian rupees", lakhs=True, marks=r"rs\.?|inr|rupees?"),
+        55.0,
+        (
+            Store(
+                "Westside",
+                "westside.com",
+                "https://www.westside.com/search?q={q}",
+                tier=1,
+                quality=3,
+            ),
+            _hm("en_in"),
+            Store(
+                "Myntra",
+                "myntra.com",
+                "https://www.myntra.com/{q}?rawQuery={q}",
+                tier=2,
+                quality=3,
+            ),
+            Store("AJIO", "ajio.com", "https://www.ajio.com/search/?text={q}", tier=2, quality=3),
+            _uniqlo("in/en"),
+            _zara("in/en"),
+            Store(
+                "Marks & Spencer",
+                "marksandspencer.in",
+                "https://www.marksandspencer.in/search?q={q}",
+                tier=3,
+                quality=4,
+                aliases=("m and s", "m&s", "marks and spencer"),
+            ),
+        ),
+    ),
+    "MX": Market(
+        "Mexico",
+        Currency("MXN", "$", "Mexican pesos", marks=r"mxn|pesos?"),
+        18.0,
+        (
+            _hm("es_mx"),
+            Store("Suburbia", "suburbia.com.mx", tier=1, quality=2),
+            Store("Coppel", "coppel.com", tier=1, quality=2),
+            _zara("mx/es"),
+            Store(
+                "Liverpool",
+                "liverpool.com.mx",
+                "https://www.liverpool.com.mx/tienda?s={q}",
+                tier=2,
+                quality=4,
+            ),
+            Store("El Palacio de Hierro", "elpalaciodehierro.com", tier=3, quality=4),
+        ),
+    ),
+    "NZ": Market(
+        "New Zealand",
+        Currency("NZD", "$", "New Zealand dollars", marks="nzd"),
+        1.7,
+        (
+            Store(
+                "Kmart",
+                "kmart.co.nz",
+                "https://www.kmart.co.nz/search/?searchTerm={q}",
+                tier=1,
+                quality=2,
+            ),
+            _cotton_on("NZ"),
+            Store("The Warehouse", "thewarehouse.co.nz", tier=1, quality=2),
+            _zara("nz/en"),
+            Store("Farmers", "farmers.co.nz", tier=2, quality=3),
+            Store("Kathmandu", "kathmandu.co.nz", tier=3, quality=4),
         ),
     ),
 }
