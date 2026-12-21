@@ -23,7 +23,7 @@
     --line: #2b3035; --field: #757d84;
     --action: #eef0f1; --action-strong: #c9ced2; --on-action: #14171a;
     --accent: #aebbf6; --accent-strong: #cbd4fb; --on-accent: #14171a;
-    --ok: #74cb9d; --warn: #e8b461; --err: #f79389;
+    --ok: #74cb9d; --warn: #e5ae55; --err: #f79389;
     --shadow: 0 1px 2px rgb(0 0 0 / .3); --shadow-menu: 0 12px 32px rgb(0 0 0 / .5);
   }
 }
