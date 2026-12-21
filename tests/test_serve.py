@@ -5,6 +5,7 @@ import io
 import re
 import socket
 import ssl
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from urllib.parse import urlencode
 
 import pytest
 
+from outfit_agent import serve
 from outfit_agent.db import Closet
 from outfit_agent.llm import LLMError
 from outfit_agent.serve import (
@@ -30,6 +32,7 @@ from outfit_agent.serve import (
     load_https,
     read_certificate,
     tls_context,
+    windows_network_category,
     wrap_connection,
 )
 from tests.conftest import CLOSET, FakeChain, make_certificate
@@ -724,3 +727,91 @@ def test_reading_a_certificate_that_is_not_one_names_no_contents(tmp_path):
     with pytest.raises(ServeError) as err:
         read_certificate(junk, key)
     assert "c2VjcmV0" not in str(err.value) and "OUTFIT_SERVE_CERT" in str(err.value)
+
+
+# ---- Public Windows networks -------------------------------------------------------------
+
+
+@pytest.fixture
+def start(build, monkeypatch, capsys):
+    """`run()` with a server that binds nothing: what was printed by the time it serves."""
+
+    def go(category, host="192.168.1.20", platform="win32"):
+        printed = []
+
+        class FakeServer:
+            server_port = 8787
+
+            def __init__(self, address, handler):
+                pass
+
+            def serve_forever(self):
+                printed.append(capsys.readouterr())
+
+            def server_close(self):
+                pass
+
+        monkeypatch.setattr(serve, "_Server", FakeServer)
+        serve.run(build(), host, 8787, network_category=category, platform=platform)
+        [before_serving] = printed
+        assert f"Open http://{host}:8787" in before_serving.out
+        return before_serving.err
+
+    return go
+
+
+def test_a_public_windows_network_prints_a_hint_before_serving(start):
+    asked = []
+    err = start(lambda host: asked.append(host) or "Public")
+    assert asked == ["192.168.1.20"]
+    assert err.count("\n") == 1 and err.startswith("outfit serve: warning:")
+    assert "Public" in err and "README.md" in err and "firewall" in err
+
+
+@pytest.mark.parametrize("category", ["Private", "DomainAuthenticated", ""])
+def test_other_windows_networks_print_no_hint(start, category):
+    assert start(lambda host: category) == ""
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("no powershell"), subprocess.TimeoutExpired("powershell", 5)]
+)
+def test_a_failed_or_slow_network_lookup_still_serves_without_a_hint(start, error):
+    def fail(host):
+        raise error
+
+    assert start(fail) == ""
+
+
+@pytest.mark.parametrize(
+    "where", [{"platform": "darwin"}, {"platform": "linux"}, {"host": "127.0.0.1"}]
+)
+def test_other_systems_and_loopback_skip_the_network_lookup(start, where):
+    asked = []
+    assert start(lambda host: asked.append(host) or "Public", **where) == ""
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "output, category",
+    [("0\n", "Public"), ("1\n", "Private"), ("2\n", "DomainAuthenticated"), ("1\n0\n", "Public")],
+)
+def test_the_windows_lookup_reads_the_category_for_the_host(output, category):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+    assert windows_network_category("192.168.1.20", run=fake_run) == category
+    [(cmd, kwargs)] = calls
+    assert "192.168.1.20" in cmd[-1] and 0 < kwargs["timeout"] <= 10
+
+
+@pytest.mark.parametrize("code, output", [(1, ""), (0, ""), (0, "nonsense\n")])
+def test_the_windows_lookup_fails_when_it_finds_no_category(code, output):
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, code, stdout=output, stderr="")
+
+    with pytest.raises(OSError):
+        windows_network_category("192.168.1.20", run=fake_run)
