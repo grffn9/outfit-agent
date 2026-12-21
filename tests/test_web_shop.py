@@ -383,6 +383,16 @@ def test_euro_area_budgets_and_prices_take_decimal_commas(client, rsa_key, data_
     assert res.status_code == 303
 
 
+def test_a_newer_market_plans_and_judges_in_its_own_currency(client, rsa_key, data_dir, providers):
+    _seed(data_dir, country="SE")
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice, budget="1 500 kr", stores="Ahlens"))
+    providers.answer = BUY
+    res = _judge(client, alice, url, "Merino crewneck 499,50 kr", "")
+    page = client.get(res.headers["location"], headers=alice).text
+    assert "Åhléns" in page and "Buying it leaves 1,000.50 kr of 1,500 kr" in page
+
+
 def test_bad_start_input_is_shown_on_the_form(client, rsa_key, data_dir):
     _seed(data_dir)
     alice = as_user(rsa_key)

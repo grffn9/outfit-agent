@@ -27,8 +27,8 @@ from .shop import (
     US_MARKET,
     ShopError,
     ShopRequest,
+    custom_market,
     judge_find,
-    market_for,
     parse_money,
     parse_stores,
     parse_wants,
@@ -507,10 +507,13 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     if mode == "in-person" and args.suggest is not None:
         raise CLIError("--suggest and --no-suggest are only for online shopping")
     style = clean_style(args.style)
-    market = market_for(cfg.country)
+    market = custom_market(cfg.country, cfg.shop_stores, cfg.shop_currency)
     if market is None:
         market = US_MARKET
-        warn(f"no store list for {cfg.country} yet; using US stores and US dollars")
+        warn(
+            f"no store list for {cfg.country} yet; using US stores and US dollars. "
+            "Set OUTFIT_STORES and OUTFIT_CURRENCY in .env to use your own"
+        )
     budget = parse_money(
         args.budget or _ask_text("How much do you want to spend? "), market.currency
     )

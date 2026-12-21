@@ -315,10 +315,23 @@ Each search is billed by the provider on top of the tokens (`outfit shop` allows
 Anthropic's web search must be turned on for your organization in the Claude Console. Without a
 backend that can search, you get store searches.
 
-**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia and the euro
-area each have their own store list and currency (`$`, `£`, `€`). Typical prices are converted
-roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
-own search page couldn't be checked, the search link is a web search of just that store's site.
+**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia, New Zealand,
+Switzerland, Sweden, Norway, Denmark, Japan, India, Mexico and the euro area each have their own
+store list and currency. Typical prices are converted roughly from US prices at November 2026
+exchange rates. Elsewhere it warns and uses the US stores and dollars. Where a store's own search
+page couldn't be checked, the search link is a web search of just that store's site.
+
+To shop anywhere else, or in stores of your choice, set them in `.env`:
+
+```env
+OUTFIT_STORES=Reserved=reserved.com budget, Uniqlo
+OUTFIT_CURRENCY=PLN 3.8
+```
+
+`OUTFIT_STORES` takes store names it knows, or `Name=website` with `budget`, `mid` (the default)
+or `premium` after it. `OUTFIT_CURRENCY` is a currency code and about how many of it make a US
+dollar, which you can leave out for the currencies above. Either one works alone. They apply to
+`outfit shop`; the browser version uses the country in your settings.
 
 ### In a browser (early)
 
@@ -521,7 +534,8 @@ matches, they say so and pick without it.
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
-`OUTFIT_CLOCK` (`12` or `24`, default `12`),
+`OUTFIT_CLOCK` (`12` or `24`, default `12`), `OUTFIT_STORES` and `OUTFIT_CURRENCY` (your own
+stores and currency for `outfit shop`),
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs

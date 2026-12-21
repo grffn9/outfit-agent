@@ -159,7 +159,7 @@ def parse_budget(value: object, currency: Currency = USD) -> int:
     try:
         cents = parse_money(text, currency)
     except ShopError:
-        example = f"149{currency.decimal}50"
+        example = "14950" if currency.whole else f"149{currency.decimal}50"
         raise ShopInputError(
             f"Enter the budget as an amount, like 200 or {example}, not '{text[:40]}'.", "budget"
         ) from None

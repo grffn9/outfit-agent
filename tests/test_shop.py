@@ -805,9 +805,142 @@ def test_online_shopping_outside_the_us_uses_local_stores_and_currency(
 
 
 def test_a_country_without_a_store_list_says_so(home, capsys, monkeypatch):
-    monkeypatch.setenv("OUTFIT_COUNTRY", "JP")
+    monkeypatch.setenv("OUTFIT_COUNTRY", "PL")
     code, out, err, _ = run(capsys, monkeypatch, ONLINE)
-    assert code == 0 and "no store list for JP" in err and "$150" in out
+    assert code == 0 and "no store list for PL" in err and "$150" in out
+    assert "OUTFIT_STORES and OUTFIT_CURRENCY" in err
+
+
+# ---- more markets ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("country", "budget", "shown", "store", "code"),
+    [("CH", "150", "CHF 150", "Manor", "CHF"), ("SE", "1 500", "1,500 kr", "Åhléns", "SEK"),
+     ("NO", "1500", "1,500 kr", "Cubus", "NOK"), ("DK", "1.500", "1,500 kr", "Magasin", "DKK"),
+     ("JP", "25000", "¥25,000", "GU", "JPY"), ("IN", "15,000", "₹15,000", "Westside", "INR"),
+     ("MX", "3000", "$3,000", "Liverpool", "MXN"), ("NZ", "300", "$300", "Farmers", "NZD")],
+)  # fmt: skip
+def test_each_newer_market_shops_its_own_stores_in_its_own_currency(
+    home, capsys, monkeypatch, country, budget, shown, store, code
+):
+    monkeypatch.setenv("OUTFIT_COUNTRY", country)
+    argv = ["online", "--budget", budget, "--want", "jeans", "--no-llm", "--no-suggest"]
+    status, out, err, _ = run(capsys, monkeypatch, argv)
+    assert status == 0 and err == ""
+    assert f"# Shopping online: {shown} budget" in out
+    market = shop.market_for(country)
+    assert market.currency.code == code
+    assert store in [s.name for s in market.stores]
+    assert {s.tier for s in market.stores} == {1, 2, 3}
+    (pick,) = shop.rules_plan(
+        shop.ShopRequest(
+            mode="online",
+            budget=shop.parse_money(budget, market.currency),
+            items=[],
+            day=date(2026, 12, 21),
+            stores=list(market.stores),
+            wants=shop.parse_wants("jeans"),
+            market=market,
+        )
+    ).picks
+    assert pick.store in [s.name for s in market.stores]
+    assert pick.url.startswith("https://duckduckgo.com/?q=site%3A")  # none is confirmed yet
+
+
+@pytest.mark.parametrize(
+    ("country", "text", "cents"),
+    [("CH", "wool coat CHF 1'299.90", 129990), ("CH", "coat 1’299 Fr.", 129900),
+     ("CH", "Levi's 501 CHF 89", 8900), ("CH", "scarf 49.90 CHF", 4990),
+     ("SE", "coat 1 299 kr", 129900), ("SE", "scarf 299:-", 29900), ("SE", "jeans 501", None),
+     ("SE", "jeans size 32 299 kr", 29900), ("SE", "jeans 501 kr. 599", 59900),
+     ("NO", "scarf 249,90 kr", 24990),
+     ("NO", "scarf kr 299,-", 29900), ("DK", "coat 1.299,00 kr.", 129900),
+     ("JP", "tee ¥1,990", 199000), ("JP", "tee 1,990円", 199000), ("JP", "tee 990 yen", 99000),
+     ("IN", "kurta ₹1,299", 129900), ("IN", "coat Rs. 1,20,000", 12000000),
+     ("IN", "trousers 501", None), ("MX", "jeans 899 pesos", 89900),
+     ("MX", "jeans $1,299.00", 129900), ("NZ", "jacket NZ$180", 18000)],
+)  # fmt: skip
+def test_price_in_text_reads_each_newer_markets_own_style(country, text, cents):
+    currency = shop.market_for(country).currency
+    assert shop.price_in_text(text, currency) == cents
+
+
+@pytest.mark.parametrize(
+    ("country", "text", "cents"),
+    [("CH", "1'299.90", 129990), ("CH", "CHF 200", 20000), ("SE", "10 000", 1000000),
+     ("SE", "499,50 kr", 49950), ("DK", "1.299,00", 129900), ("JP", "10,000円", 1000000),
+     ("IN", "1,20,000", 12000000), ("MX", "1,299.50", 129950)],
+)  # fmt: skip
+def test_budgets_are_read_in_each_newer_markets_own_style(country, text, cents):
+    assert shop.parse_money(text, shop.market_for(country).currency) == cents
+
+
+def test_newer_currencies_are_written_the_local_way():
+    def written(country, cents):
+        return shop.money(cents, shop.market_for(country).currency)
+
+    assert written("CH", 4990) == "CHF 49.90"
+    assert written("SE", 129900) == "1,299 kr"
+    assert written("JP", 333350) == "¥3,333"  # no cents in yen
+    with pytest.raises(shop.ShopError, match="like 200 or 4990"):
+        shop.parse_money("abc", shop.market_for("JP").currency)
+
+
+def test_typical_prices_round_to_what_the_currency_uses():
+    yen, kronor = shop.market_for("JP").rate, shop.market_for("SE").rate
+    assert shop.typical_price(shop.Store("", tier=1), "top", yen) == 2_400_00
+    assert shop.typical_price(shop.Store("", tier=1), "top", kronor) == 150_00
+
+
+def test_store_names_match_without_their_accents_and_others_stay_apart():
+    sweden = shop.market_for("SE")
+    assert shop.find_store("ahlens", sweden).domain == "ahlens.se"
+    assert shop.find_store("無印良品").domain == ""  # unknown, not another store by accident
+
+
+# ---- OUTFIT_STORES and OUTFIT_CURRENCY ---------------------------------------------------
+
+
+def test_env_stores_and_currency_cover_a_country_without_a_list(home, capsys, monkeypatch):
+    monkeypatch.setenv("OUTFIT_COUNTRY", "PL")
+    monkeypatch.setenv("OUTFIT_STORES", "Reserved=www.reserved.com budget, Uniqlo")
+    monkeypatch.setenv("OUTFIT_CURRENCY", "PLN 3.8")
+    argv = ["online", "--budget", "149,50", "--want", "jeans", "--no-llm", "--no-suggest"]
+    code, out, err, _ = run(capsys, monkeypatch, argv)
+    assert code == 0 and err == ""
+    assert "# Shopping online: PLN 149.50 budget" in out
+    assert "Reserved" in out and "site%3Areserved.com" in out
+    market = shop.custom_market("PL", "Reserved=reserved.com budget, Uniqlo", "PLN 3.8")
+    assert [(s.name, s.domain, s.tier) for s in market.stores] == [
+        ("Reserved", "reserved.com", 1),
+        ("Uniqlo", "uniqlo.com", 2),
+    ]
+    assert market.stores[1].search == ""  # not the US search page
+    assert market.rate == 3.8 and "PL" in market.name
+
+
+def test_env_stores_or_currency_alone_keep_the_countrys_other_half():
+    britain = shop.market_for("GB")
+    stores = shop.custom_market("GB", stores="Seasalt=seasaltcornwall.com premium, M&S")
+    assert stores.currency == britain.currency and stores.rate == britain.rate
+    assert [s.name for s in stores.stores] == ["Seasalt", "Marks & Spencer"]
+    assert stores.stores[1] in britain.stores
+    euros = shop.custom_market("GB", currency="eur")
+    assert euros.stores == britain.stores and euros.currency.symbol == "€" and euros.rate == 0.9
+    assert shop.custom_market("GB") is britain
+    assert shop.custom_market("PL") is None
+
+
+@pytest.mark.parametrize(
+    ("stores", "currency", "message"),
+    [("Reserved", "", "needs a website for Reserved"), ("Reserved=not a site", "", "look like"),
+     ("Reserved=https://reserved.com", "", "look like"), ("=reserved.com", "", "look like"),
+     ("", "PLN", "like PLN 3.8"), ("", "PLN 0", "like PLN 3.8"), ("", "zloty", "like PLN 3.8")],
+)  # fmt: skip
+def test_env_market_settings_say_what_is_wrong(stores, currency, message):
+    with pytest.raises(shop.ShopError, match=message):
+        shop.custom_market("PL", stores, currency)
 
 
 def test_online_shopping_in_the_us_has_no_country_warning(home, capsys, monkeypatch):

@@ -1,7 +1,7 @@
 """Going shopping: spend a budget well, in stores or online, given the closet you have.
 
-Amounts are whole cents (or pence) of the user's currency. Each market (the US, Canada, the UK,
-Australia, the euro area) has its own stores; typical prices are kept in US dollars and scaled
+Amounts are whole cents (or pence) of the user's currency. Each market in MARKETS has its own
+stores, and `custom_market` builds one from .env; typical prices are kept in US dollars and scaled
 to the local currency, so the offline rules can choose the best quality a budget can reach.
 Live prices and product pages come from a model with web search.
 """
@@ -9,11 +9,13 @@ Live prices and product pages come from a model with web search.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -27,6 +29,13 @@ MODES = ("in-person", "online")
 MAX_PICKS = 8
 _AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"  # 1,200.50
 _COMMA_AMOUNT = r"(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?"  # 1.200,50, as in the euro area
+# Thousands as only some markets write them: 1'299 (Switzerland), 1 299 (Sweden, Norway) and
+# 1,20,000 (India).
+_APOSTROPHES = r"\d{1,3}(?:['\u2019]\d{3})+(?:\.\d{1,2})?"
+_SPACES = r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:,\d{1,2})?"
+# In free text only 1 299 is read as one amount: "size 32 299 kr" is a size and a price.
+_SPACES_IN_TEXT = r"\d[ \u00a0\u202f]\d{3}(?:,\d{1,2})?"
+_LAKHS = r"\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d{1,2})?"
 _SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€])"  # $, £, €, C$, A$, CA$, AU$
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
 _MORE_CATEGORY_WORDS = {
@@ -65,6 +74,10 @@ class Currency:
     symbol: str
     name: str
     decimal_comma: bool = False  # prices are also written 1.299,90, as in the euro area
+    marks: str = ""  # a pattern for other ways to write it around an amount, like 'kr' or 'CHF'
+    grouping: str = ""  # a pattern for amounts with this market's own thousands separator
+    after: bool = False  # the symbol follows the amount: 299 kr
+    whole: bool = False  # has no cents in use, like the yen
 
     @property
     def decimal(self) -> str:
@@ -74,30 +87,47 @@ class Currency:
     @property
     def example(self) -> str:
         """An amount with cents, written the way the market writes it."""
-        return f"49{self.decimal}90"
+        return "4990" if self.whole else f"49{self.decimal}90"
 
 
 USD = Currency("USD", "$", "US dollars")
 
 
-def _amount(decimal_comma: bool) -> str:
-    return rf"(?:{_AMOUNT}|{_COMMA_AMOUNT})" if decimal_comma else _AMOUNT
+def _amount(currency: Currency) -> str:
+    styles = [currency.grouping] if currency.grouping else []
+    styles += [_AMOUNT, _COMMA_AMOUNT] if currency.decimal_comma else [_AMOUNT]
+    return rf"(?:{'|'.join(styles)})"
 
 
-def _price_pattern(decimal_comma: bool) -> re.Pattern[str]:
+def _signs(currency: Currency) -> tuple[str, str]:
+    """Patterns for what may stand before and after an amount. A market's own marks are never the
+    end or start of a longer word, so 'trousers 501' holds no rupees ('Rs 501'), and belong to an
+    amount that follows them: 'jeans 501 CHF 89' costs 89."""
+    before, after = _SYMBOL, rf"(?:{_CURRENCY_WORDS})\b|€|£"
+    if currency.marks:
+        before = rf"(?:{_SYMBOL}|(?<!\w)(?:{currency.marks}))"
+        after = rf"{after}|(?:{currency.marks})(?!\w|[.\s]*\d)"
+    return before, rf"(?:{after})"
+
+
+@cache
+def _price_in_text(currency: Currency) -> re.Pattern[str]:
     # An amount never stops just before a digit or a separator and a digit, so '€1.299,00'
     # is read whole (or not at all) rather than as '€1'.
-    amount = rf"({_amount(decimal_comma)})(?!\d|[.,]\d)"
-    return re.compile(
-        rf"{_SYMBOL}\s*{amount}|(?<![\d.,])\b{amount}\s*(?:(?:{_CURRENCY_WORDS})\b|€|£)", re.I
-    )
-
-
-_PRICE_IN_TEXT = {comma: _price_pattern(comma) for comma in (False, True)}
+    styles = _amount(currency).replace(_SPACES, _SPACES_IN_TEXT)
+    amount = rf"({styles})(?!\d|[.,]\d)"
+    before, after = _signs(currency)
+    # Nor does it start inside one: "299" in "1'299 CHF".
+    inside = r"\d.," + ("'\u2019" if currency.grouping == _APOSTROPHES else "")
+    start = rf"(?<![{inside}])\b"
+    return re.compile(rf"{before}\s*{amount}|{start}{amount}\s*{after}", re.I)
 
 
 def _cents(amount: str) -> int:
-    """Whole cents of a matched amount, in whichever of the two styles it is written."""
+    """Whole cents of a matched amount, in whichever style it is written."""
+    amount = re.sub(r"[\s'’]", "", amount)
+    if re.fullmatch(_LAKHS, amount):
+        amount = amount.replace(",", "")
     if not re.fullmatch(_AMOUNT, amount):  # only the euro area's 1.299,90 is left
         amount = amount.replace(".", "").replace(",", ".")
     return int(Decimal(amount.replace(",", "")) * 100)
@@ -105,9 +135,11 @@ def _cents(amount: str) -> int:
 
 def parse_money(text: object, currency: Currency = USD) -> int:
     """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted.
-    Where the currency writes a decimal comma, '€1.200,50' and '49,90' are read too."""
-    amount = _amount(currency.decimal_comma)
-    match = re.fullmatch(rf"{_SYMBOL}?\s*({amount})", str(text).strip(), re.I)
+    Where the currency writes a decimal comma, '€1.200,50' and '49,90' are read too, and where
+    it has marks of its own they may come before or after: 'CHF 49.90', '299 kr'."""
+    before, after = _signs(currency)
+    trailing = rf"(?:\s*{after})?" if currency.marks else ""
+    match = re.fullmatch(rf"{before}?\s*({_amount(currency)}){trailing}", str(text).strip(), re.I)
     cents = _cents(match.group(1)) if match else 0
     if cents <= 0:
         raise ShopError(f"enter an amount like 200 or {currency.example}, got '{text}'")
@@ -116,12 +148,13 @@ def parse_money(text: object, currency: Currency = USD) -> int:
 
 def money(cents: int, currency: Currency = USD) -> str:
     whole, part = divmod(cents, 100)
-    return f"{currency.symbol}{whole:,}" + (f".{part:02d}" if part else "")
+    amount = f"{whole:,}" + (f".{part:02d}" if part and not currency.whole else "")
+    return f"{amount} {currency.symbol}" if currency.after else f"{currency.symbol}{amount}"
 
 
 def price_in_text(text: str, currency: Currency = USD) -> int | None:
     """The last price written with a currency sign or word ('$68', '24 quid') in free text."""
-    pattern = _PRICE_IN_TEXT[currency.decimal_comma]
+    pattern = _price_in_text(currency)
     found = [m.group(1) or m.group(2) for m in pattern.finditer(text)]
     for amount in reversed(found):
         try:
@@ -132,7 +165,7 @@ def price_in_text(text: str, currency: Currency = USD) -> int | None:
 
 
 def without_price(text: str, currency: Currency = USD) -> str:
-    return _clean(_PRICE_IN_TEXT[currency.decimal_comma].sub(" ", text)).strip(" ,-:")
+    return _clean(_price_in_text(currency).sub(" ", text)).strip(" ,-:")
 
 
 # ---- stores ------------------------------------------------------------------------------
@@ -209,6 +242,11 @@ STORES = (
 _HM = Store("H&M", "hm.com", tier=1, quality=2, aliases=("h and m",))
 _UNIQLO = Store("Uniqlo", "uniqlo.com", tier=2, quality=4, carries=_NO_SHOES)
 _ZARA = Store("Zara", "zara.com", tier=2, quality=3)
+_COS = Store("COS", "cos.com", tier=3, quality=4)
+_LINDEX = Store("Lindex", "lindex.com", tier=1, quality=3)
+_KAPPAHL = Store("KappAhl", "kappahl.com", tier=2, quality=3)
+_CUBUS = Store("Cubus", "cubus.com", tier=1, quality=2)
+_COTTON_ON = Store("Cotton On", "cottonon.com", tier=1, quality=2)
 
 
 @dataclass(frozen=True)
@@ -222,6 +260,8 @@ class Market:
 
 
 US_MARKET = Market("the United States", USD, 1.0, STORES)
+# Rates are rounded from the Federal Reserve's G.5 release of December 8, 2026: averages for
+# November 2026, https://www.federalreserve.gov/releases/g5/current/
 MARKETS = {
     "CA": Market(
         "Canada",
@@ -263,7 +303,7 @@ MARKETS = {
         1.5,
         (
             Store("Kmart", "kmart.com.au", tier=1, quality=2),
-            Store("Cotton On", "cottonon.com", tier=1, quality=2),
+            _COTTON_ON,
             _UNIQLO,
             Store("Myer", "myer.com.au", tier=2, quality=3),
             Store("Country Road", "countryroad.com.au", tier=3, quality=4),
@@ -280,10 +320,129 @@ MARKETS = {
             _ZARA,
             Store("Mango", "mango.com", tier=2, quality=3),
             _UNIQLO,
-            Store("COS", "cos.com", tier=3, quality=4),
+            _COS,
         ),
     ),
-}
+    "CH": Market(
+        "Switzerland",
+        Currency("CHF", "CHF ", "Swiss francs", marks=r"CHF|SFr\.?|Fr\.|francs?|franken",
+                 grouping=_APOSTROPHES),
+        0.83,
+        (
+            Store("C&A", "c-and-a.com", tier=1, quality=2, aliases=("c and a",)),
+            _HM,
+            _ZARA,
+            Store("Manor", "manor.ch", tier=2, quality=3),
+            Store("PKZ", "pkz.ch", tier=3, quality=4),
+        ),
+    ),
+    "SE": Market(
+        "Sweden",
+        Currency("SEK", "kr", "Swedish kronor", decimal_comma=True, after=True,
+                 marks=r"SEK|kr\.?|kronor|:-", grouping=_SPACES),
+        10,
+        (
+            _HM,
+            _LINDEX,
+            _KAPPAHL,
+            Store("Åhléns", "ahlens.se", tier=2, quality=3),
+            _UNIQLO,
+            _COS,
+        ),
+    ),
+    "NO": Market(
+        "Norway",
+        Currency("NOK", "kr", "Norwegian kroner", decimal_comma=True, after=True,
+                 marks=r"NOK|kr\.?|kroner|,-", grouping=_SPACES),
+        9.6,
+        (
+            _HM,
+            _CUBUS,
+            _LINDEX,
+            _KAPPAHL,
+            Store("Dressmann", "dressmann.com", tier=2, quality=3),
+            _ZARA,
+            _COS,
+        ),
+    ),
+    "DK": Market(
+        "Denmark",
+        Currency("DKK", "kr", "Danish kroner", decimal_comma=True, after=True,
+                 marks=r"DKK|kr\.?|kroner|,-"),
+        6.8,
+        (
+            _HM,
+            _ZARA,
+            Store("Mango", "mango.com", tier=2, quality=3),
+            _UNIQLO,
+            _COS,
+            Store("Magasin", "magasin.dk", tier=3, quality=4, aliases=("magasin du nord",)),
+        ),
+    ),
+    "JP": Market(
+        "Japan",
+        Currency("JPY", "¥", "Japanese yen", marks="JPY|yen|[¥￥円]", whole=True),
+        159,
+        (
+            Store("GU", "gu-global.com", tier=1, quality=3),
+            _HM,
+            _UNIQLO,
+            Store("MUJI", "muji.com", tier=2, quality=4),
+            _ZARA,
+            Store("BEAMS", "beams.co.jp", tier=3, quality=4),
+        ),
+    ),
+    "IN": Market(
+        "India",
+        Currency("INR", "₹", "Indian rupees", marks=r"INR|Rs\.?|rupees?|₹", grouping=_LAKHS),
+        94,
+        (
+            Store("Westside", "westside.com", tier=1, quality=3),
+            _HM,
+            _UNIQLO,
+            _ZARA,
+            Store("Myntra", "myntra.com", tier=2, quality=3),
+            Store("Fabindia", "fabindia.com", tier=3, quality=4),
+            Store(
+                "Marks & Spencer",
+                "marksandspencer.in",
+                tier=3,
+                quality=4,
+                aliases=("m and s", "m&s", "marks and spencer"),
+            ),
+        ),
+    ),
+    "MX": Market(
+        "Mexico",
+        Currency("MXN", "$", "Mexican pesos", marks="MXN|pesos?"),
+        19,
+        (
+            Store("Suburbia", "suburbia.com.mx", tier=1, quality=2),
+            _HM,
+            _ZARA,
+            Store("Liverpool", "liverpool.com.mx", tier=2, quality=3),
+            Store(
+                "El Palacio de Hierro",
+                "elpalaciodehierro.com",
+                tier=3,
+                quality=4,
+                aliases=("palacio de hierro",),
+            ),
+        ),
+    ),
+    "NZ": Market(
+        "New Zealand",
+        Currency("NZD", "$", "New Zealand dollars", marks="NZD"),
+        1.8,
+        (
+            Store("Kmart", "kmart.co.nz", tier=1, quality=2),
+            _COTTON_ON,
+            Store("Glassons", "glassons.com", tier=1, quality=2),
+            Store("Farmers", "farmers.co.nz", tier=2, quality=3),
+            Store("Kathmandu", "kathmandu.co.nz", tier=3, quality=4, carries=_ALL - {"dress"}),
+        ),
+    ),
+}  # fmt: skip
 EURO_COUNTRIES = frozenset(
     "AT BE CY DE EE ES FI FR GR HR IE IT LT LU LV MT NL PT SI SK".split()
 )  # fmt: skip
@@ -299,8 +458,68 @@ def market_for(country: str) -> Market | None:
     return MARKETS.get("EU" if code in EURO_COUNTRIES else code)
 
 
+# ---- a market from .env ------------------------------------------------------------------
+
+_CURRENCIES = {m.currency.code: m for m in (US_MARKET, *MARKETS.values())}
+_TIER_WORDS = {"budget": 1, "mid": 2, "premium": 3}
+_DOMAIN = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}"
+
+
+def _custom_currency(text: str) -> tuple[Currency, float]:
+    """OUTFIT_CURRENCY: a code, and about how many of it make a US dollar unless we know."""
+    match = re.fullmatch(r"([A-Z]{3})(?:\s+(\d+(?:\.\d+)?))?", text.strip(), re.I)
+    code = match.group(1).upper() if match else ""
+    rate = float(match.group(2) or 0) if match else 0.0
+    known = _CURRENCIES.get(code)
+    if known:
+        return known.currency, rate or known.rate
+    if not rate:
+        raise ShopError(
+            "OUTFIT_CURRENCY should be a currency code and about how many of it make a US "
+            f"dollar, like PLN 3.8, got '{text}'"
+        )
+    # Both 1,299.90 and 1.299,90 are read, since we don't know which one the country writes.
+    return Currency(code, f"{code} ", code, decimal_comma=True, marks=code), rate
+
+
+def _custom_store(text: str, market: Market | None) -> Store:
+    """One of OUTFIT_STORES: 'Uniqlo' (a store we know), or 'Reserved=reserved.com budget'."""
+    name, equals, rest = text.partition("=")
+    name = _clean(name)
+    if not equals:
+        store = find_store(name, market or US_MARKET)
+        if market is None or store not in market.stores:
+            store = replace(store, search="")  # another country's search page
+        if not store.domain:
+            raise ShopError(f"OUTFIT_STORES needs a website for {name}, like {name}=example.com")
+        return store
+    match = re.fullmatch(rf"({_DOMAIN})(?:\s+({'|'.join(_TIER_WORDS)}))?", _clean(rest).lower())
+    if not name or not match:
+        raise ShopError(
+            "OUTFIT_STORES entries should look like Name=example.com, with budget, mid or premium "
+            f"after it if you like, got '{_clean(text)}'"
+        )
+    tier = _TIER_WORDS[match.group(2) or "mid"]
+    return Store(name, match.group(1).removeprefix("www."), tier=tier, quality=tier + 1)
+
+
+def custom_market(country: str, stores: str = "", currency: str = "") -> Market | None:
+    """`market_for`, with the stores and currency from .env in place of the built-in ones."""
+    market = market_for(country)
+    if not stores.strip() and not currency.strip():
+        return market
+    base = market or US_MARKET
+    name = market.name if market else f"the country with code {country}"
+    money_unit, rate = (
+        _custom_currency(currency) if currency.strip() else (base.currency, base.rate)
+    )
+    named = [_custom_store(s, market) for s in re.split(r"[,;\n]", stores) if s.strip()]
+    return Market(name, money_unit, rate, tuple({s.name: s for s in named}.values()) or base.stores)
+
+
 def _store_key(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """A name without case, accents, spaces or punctuation: 'Åhléns' and 'ahlens' are the same."""
+    return re.sub(r"[\W_]", "", unicodedata.normalize("NFKD", name).lower())
 
 
 def _by_key(stores: tuple[Store, ...]) -> dict[str, Store]:
@@ -324,9 +543,11 @@ def parse_stores(text: str, market: Market = US_MARKET) -> list[Store]:
 
 
 def typical_price(store: Store, category: str, rate: float = 1.0) -> int:
-    """What a piece usually costs at this kind of store, rounded to 5 in the local currency."""
+    """What a piece usually costs at this kind of store, rounded to 5 in the local currency
+    (to 50 or 100 where that is small change, as in kronor or yen)."""
     dollars = TYPICAL[category][store.tier - 1]
-    return max(5, round(dollars * rate / 5) * 5) * 100
+    step = 5 if rate < 5 else 50 if rate < 50 else 100
+    return max(step, round(dollars * rate / step) * step) * 100
 
 
 def best_store(category: str, share: int, stores: list[Store], rate: float = 1.0) -> Store | None:
