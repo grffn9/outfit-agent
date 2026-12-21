@@ -150,9 +150,10 @@ class ShopPages:
         wants_attr, wants_err = self._field_error(error, "wants")
         style_attr, style_err = self._field_error(error, "style")
         return f"""<section class="card" aria-labelledby="in-person">
-<h2 id="in-person">Shop in person</h2>
+<div class="card-head"><h2 id="in-person">Shop in person</h2>
 <p class="muted">Name the stores you're going to and your budget. You get a plan for what your
 closet is missing (or what you ask for) at those stores, then a verdict on each thing you find.</p>
+</div>
 <form method="post" action="/shop/sessions">
 {self._csrf(token)}
 <input type="hidden" name="mode" value="in-person">
@@ -185,10 +186,10 @@ closet is missing (or what you ask for) at those stores, then a verdict on each 
         style_attr, style_err = self._field_error(error, "style")
         checked = " checked" if values.get("suggest", "1") else ""
         return f"""<section class="card" aria-labelledby="online">
-<h2 id="online">Shop online</h2>
+<div class="card-head"><h2 id="online">Shop online</h2>
 <p class="muted">Say what you want and your budget. You get picks from stores that sell where you
 live, matched to your style and closet. Product links are checked: a dead page is swapped for the
-store's own search, and a link to any other site is never shown.</p>
+store's own search, and a link to any other site is never shown.</p></div>
 <form method="post" action="/shop/sessions">
 {self._csrf(token)}
 <input type="hidden" name="mode" value="online">
@@ -216,10 +217,10 @@ store's own search, and a link to any other site is never shown.</p>
         price_attr, price_err = self._field_error(error, "price")
         photo_attr, photo_err = self._field_error(error, "photo")
         return f"""<section class="card" aria-labelledby="judge">
-<h2 id="judge">Found something?</h2>
+<div class="card-head"><h2 id="judge">Found something?</h2>
 <p class="muted">Describe it with its price, add a photo of it or its tag, or both. You get a
 verdict that weighs your closet, your style and the {_e(session.money(session.remaining))} you
-have left.</p>
+have left.</p></div>
 <form method="post" action="/shop/sessions/{_e(session.ref)}/finds"
  enctype="multipart/form-data">
 {self._csrf(token)}
@@ -309,6 +310,7 @@ have left.</p>
 
     @staticmethod
     def _budget_card(session: Session) -> str:
+        used = session.spent if session.mode == "in-person" else session.plan.total
         if session.mode == "in-person":
             line = (
                 f"Spent {session.money(session.spent)} of {session.money(session.budget)}, "
@@ -323,7 +325,9 @@ have left.</p>
             )
         return (
             '<section class="card" aria-labelledby="budget">'
-            f'<h2 id="budget">Budget</h2><p class="figure" role="status">{_e(line)}</p></section>'
+            f'<h2 id="budget">Budget</h2><p class="figure" role="status">{_e(line)}</p>'
+            f'<progress class="meter" max="{session.budget:.2f}" value="{used:.2f}" '
+            'aria-label="Budget used"></progress></section>'
         )
 
     @staticmethod
@@ -410,11 +414,13 @@ have left.</p>
 
     def _delete_form(self, token: str, session: Session) -> str:
         return (
-            '<section class="card" aria-labelledby="done"><h2 id="done">Done with this?</h2>'
+            '<details class="card"><summary><h2>Delete this session</h2>'
+            '<span class="muted">Removes its plan and finds for good.</span></summary>'
+            '<div class="fold">'
             f'<form method="post" action="/shop/sessions/{_e(session.ref)}/delete">'
             f"{self._csrf(token)}"
             '<button type="submit" class="danger">Delete this shopping session</button></form>'
-            "</section>"
+            "</div></details>"
         )
 
     def _render_session(
@@ -428,7 +434,11 @@ have left.</p>
         status_code: int = 200,
     ) -> Response:
         token = self._token(request)
-        parts = [f"<h1>{_e(_session_title(session))}</h1>", _notice(request)]
+        parts = [
+            '<a class="crumb" href="/shop">All shopping sessions</a>',
+            f"<h1>{_e(_session_title(session))}</h1>",
+            _notice(request),
+        ]
         if error is not None and not error.field:
             parts.append(_error_card(error.message))
         shown = ""
@@ -445,7 +455,6 @@ have left.</p>
         if session.mode == "in-person":
             parts.append(self._finds_card(token, session, items, shown))
         parts.append(self._delete_form(token, session))
-        parts.append('<p><a href="/shop">All shopping sessions</a></p>')
         return self.pages.render(
             request, _session_title(session), "".join(parts), token, status_code
         )
@@ -483,14 +492,11 @@ have left.</p>
         context = await run_in_threadpool(shopping.context)
         values = values or {"style": context.style}
         sessions = await run_in_threadpool(shopping.sessions)
-        body = f"""<h1>Shopping</h1>
+        body = f"""<div class="page-head"><div><h1>Shopping</h1>
+<p>Spend on what your closet is missing.</p></div>
+<p class="actions"><a class="btn secondary" href="/shop/online">Shop online</a></p></div>
 {_notice(request)}{_error_card(error.message) if error and not error.field else ""}
 {self._in_person_form(token, values, error)}
-<section class="card" aria-labelledby="online-link">
-<h2 id="online-link">Buying online instead?</h2>
-<p>Get picks with checked product links from stores that sell where you live.</p>
-<p><a class="btn secondary" href="/shop/online">Shop online</a></p>
-</section>
 <section class="card" aria-labelledby="sessions">
 <h2 id="sessions">Your shopping sessions</h2>
 {self._session_rows(sessions)}
@@ -508,10 +514,10 @@ have left.</p>
         token = self._token(request)
         context = await run_in_threadpool(shopping.context)
         values = values or {"style": context.style, "suggest": "1"}
-        body = f"""<h1>Shop online</h1>
+        body = f"""<a class="crumb" href="/shop">Shop in person, or see your sessions</a>
+<h1>Shop online</h1>
 {_error_card(error.message) if error and not error.field else ""}
-{self._online_form(token, values, error)}
-<p><a href="/shop">Shop in person, or see your shopping sessions</a></p>"""
+{self._online_form(token, values, error)}"""
         return self.pages.render(request, "Shop online", body, token, status_code)
 
     # ---- routes ------------------------------------------------------------------------------

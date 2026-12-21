@@ -75,8 +75,8 @@ CSS = (
 * { box-sizing: border-box; }
 body { margin: 0; font: var(--t-md)/1.5 var(--sans); color: var(--ink); background: var(--page); }
 main { max-width: 34rem; margin: 0 auto; padding: var(--s4); }
-h1 { margin: var(--s2) 0 var(--s6); padding-bottom: var(--s3); font-size: var(--t-lg);
-  line-height: 1.15; border-bottom: 1px solid var(--ink); }
+h1 { margin: var(--s2) 0 var(--s6); font-size: var(--t-2xl);
+  line-height: 1.1; letter-spacing: -.025em; }
 a { color: var(--accent); text-underline-offset: .2em; }
 label { display: block; margin: var(--s3) 0 var(--s1); font-size: var(--t-sm); font-weight: 600; }
 input, select, textarea, button { width: 100%; min-height: var(--tap); font: inherit;
@@ -89,11 +89,11 @@ input[type=checkbox] { width: 1.25rem; height: 1.25rem; min-height: 0; margin: 0
 label.check { display: flex; align-items: center; min-height: var(--tap); }
 button { margin-top: var(--s3); cursor: pointer; background: transparent; font-weight: 600; }
 button:hover { border-color: var(--accent); color: var(--accent); }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-button.primary:hover { background: var(--accent-strong); }
+button.primary { background: var(--action); border-color: var(--action); color: var(--on-action); }
+button.primary:hover { background: var(--action-strong); }
 .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
 .note { padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line);
-  margin: var(--s3) 0; }
+  border-radius: var(--radius); margin: var(--s3) 0; }
 .error { border-color: var(--err); }
 .muted { color: var(--muted); font-size: var(--t-sm); }
 progress { width: 100%; accent-color: var(--accent); }
