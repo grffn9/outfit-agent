@@ -268,7 +268,10 @@ forecast; trips further out use typical weather from past years.</p></div>
             iso = day.isoformat()
             entry = planned.get(iso)
             wx = trip.weather_on(iso)
-            parts = [f'<li class="day-row"><div><strong>{day_text(day, short=True)}</strong>']
+            parts = [
+                f'<li class="day-row"><div><strong>{day_text(day, short=True)}</strong>'
+                f'<br><span class="code">{iso}</span>'
+            ]
             if wx is not None:
                 parts.append(f'<br><span class="muted">{_e(wx.line())}</span>')
             parts.append("</div><div>")

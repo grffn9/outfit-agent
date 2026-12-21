@@ -773,8 +773,8 @@ weather and your preferences.</p></div>
                 "start your history.</p>"
             )
         summary = (
-            f"{counts['worn']} worn, {counts['skipped']} skipped, {counts['planned']} picked and "
-            "not logged yet."
+            f"In all: {counts['worn']} worn, {counts['skipped']} skipped, {counts['planned']} "
+            "picked and not logged yet."
         )
         pager = ""
         if result.pages > 1:
