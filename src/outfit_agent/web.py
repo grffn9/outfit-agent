@@ -44,7 +44,7 @@ from .config import project_root
 from .csrf import FIELD as CSRF_FIELD
 from .csrf import CSRFGuard, CSRFTokens
 from .secrets_box import SecretBox, SecretRedactingFilter
-from .theme import APP_CSS, APP_CSS_VERSION, FONTS, PLAIN_CSS, STATIC
+from .theme import APP_CSS, APP_CSS_VERSION, FONTS, MARK, PLAIN_CSS, STATIC
 from .web_ai import (
     HttpGetFn,
     ProviderCatalog,
@@ -90,7 +90,8 @@ NOT_FOUND_HTML = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width, initial-scale=1">'
     f"<title>Not Found</title><style>{PLAIN_CSS}</style></head><body><h1>Not Found</h1>"
-    "<p>The requested resource was not found.</p></body></html>"
+    "<p>The requested resource was not found. It may have been deleted, or the link may be "
+    'incomplete.</p><p><a href="/">Go to the home page</a></p></body></html>'
 ).encode()
 # The four main links, then everything behind "More". Pages under a link's path light it up.
 MAIN_LINKS = (("/today", "Today"), ("/closet", "Closet"), ("/shop", "Shop"), ("/trips", "Trips"))
@@ -103,6 +104,16 @@ MORE_LINKS = (
     ("/keys", "AI keys"),
 )
 REPORT_BUG_URL = "https://apps.griffinmunhall.com/report?app=outfit-agent"
+# Line icons for the bottom bar on phones, on a 24px grid.
+ICONS = {
+    "/today": "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"
+    "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
+    "/closet": "M10 6.5a2 2 0 1 1 2.8 1.8c-.5.2-.8.7-.8 1.2V11M12 11l8.4 5.2c1 .6.5 2.3-.7 2.3H4.3"
+    "c-1.2 0-1.7-1.7-.7-2.3L12 11Z",
+    "/shop": "M5 8h14l1 12H4L5 8ZM9 10V7a3 3 0 0 1 6 0v3",
+    "/trips": "M4 8h16v12H4V8ZM9 8V5h6v3M9 8v12M15 8v12",
+    "more": "M5 12h.01M12 12h.01M19 12h.01",
+}
 
 
 class WebConfigError(ValueError):
@@ -267,11 +278,20 @@ def _current_link(path: str) -> str:
     return max((h for h in links if path == h or path.startswith(f"{h}/")), key=len, default="")
 
 
+def _icon(name: str) -> str:
+    path = ICONS.get(name)
+    return (
+        f'<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="{path}"/></svg>'
+        if path
+        else ""
+    )
+
+
 def _nav_links(links: tuple[tuple[str, str], ...], here: str) -> str:
     out = []
     for href, label in links:
         current = ' aria-current="true"' if href == here else ""
-        out.append(f'<a href="{href}"{current}>{_e(label)}</a>')
+        out.append(f'<a href="{href}"{current}>{_icon(href)}{_e(label)}</a>')
     return "\n".join(out)
 
 
@@ -347,7 +367,7 @@ class Pages:
         banner = ""
         if self.settings.dev_email:
             banner = (
-                '<p class="card note" role="status">Development mode: Cloudflare Access is off '
+                '<p class="dev" role="status">Development mode: Cloudflare Access is off '
                 "and you are signed in from <code>DEV_AUTH_EMAIL</code>.</p>"
             )
         here = _current_link(request.url.path)
@@ -361,17 +381,19 @@ class Pages:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{_e(token)}">
 <title>{_e(title)} · Outfit Agent</title>
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
 <link rel="stylesheet" href="/static/app.css?v={APP_CSS_VERSION}">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
+{banner}
 <header class="bar">
 <div class="bar-in">
-<a class="brand" href="/">Outfit Agent</a>
+<a class="brand" href="/">{MARK}Outfit Agent</a>
 <nav class="tabs" aria-label="Main">
 {main_links}
 <details class="{more_cls}">
-<summary>More</summary>
+<summary>{_icon("more")}More</summary>
 <div class="more-menu">
 {more_links}
 <span class="who">Signed in as <strong class="email">{_e(identity.label)}</strong></span>
@@ -383,7 +405,7 @@ class Pages:
 </div>
 </header>
 <main id="main">
-{banner}{body}
+{body}
 </main>
 </body>
 </html>
@@ -489,12 +511,12 @@ class Pages:
             keys_block = f'<ol class="key-list">{"".join(cards)}</ol>'
         else:
             keys_block = (
-                '<p class="muted">No personal provider keys saved yet. Add one below to use your '
+                '<p class="empty">No personal provider keys saved yet. Add one below to use your '
                 "own AI provider.</p>"
             )
 
         provider_notes = "".join(
-            f"<li><strong>{_e(p.label)}</strong> (<code>{_e(p.placeholder)}</code>) — "
+            f"<li><strong>{_e(p.label)}</strong> (<code>{_e(p.placeholder)}</code>): "
             + (f"default <code>{_e(p.default_model)}</code>. " if p.default_model else "")
             + (
                 f"Models: {', '.join(_e(m) for m in p.suggested_models)}. "
@@ -506,11 +528,13 @@ class Pages:
             for p in self.catalog.providers
         )
 
-        body = f"""<h1>Personal AI provider keys</h1>
+        body = f"""<h1>AI keys</h1>
+
 {notice_html}{error_html}
 <section class="card" aria-labelledby="saved-keys">
-<h2 id="saved-keys">Saved providers (fallback order)</h2>
-<p class="muted">Keys are encrypted at rest and checked using only your own saved key.</p>
+<div class="card-head"><h2 id="saved-keys">Saved keys</h2>
+<p class="muted">Tried in this order, first to last. Each key is encrypted before it is saved.</p>
+</div>
 {keys_block}
 </section>
 {profile_html}
@@ -535,9 +559,8 @@ class Pages:
 </form>
 </section>
 <section class="card" aria-labelledby="supported-providers">
-<h2 id="supported-providers">Supported key-based providers</h2>
-<p class="muted">Providers, key formats, and default model choices from
-<code>model-backends</code>.</p>
+<div class="card-head"><h2 id="supported-providers">Supported providers</h2>
+<p class="muted">What each key looks like, and the model used unless you choose one.</p></div>
 <ul class="provider-list">{provider_notes}</ul>
 </section>
 """
@@ -588,75 +611,6 @@ here are tried first, then your profile's.</p>
         text, cls = labels.get(status, ("Not tested", ""))
         extra = f" {cls}" if cls else ""
         return f'<span class="badge{extra}">{_e(text)}</span>'
-
-    async def home(self, request: Request) -> Response:
-        identity = identity_of(request)
-        if not identity.is_user:
-            return forbidden()
-        token = self.tokens.issue(identity)
-        context = await self.user_context(request)
-        body = f"""<h1>Welcome to Outfit Agent</h1>
-<section class="card" aria-labelledby="account">
-<h2 id="account">Your account</h2>
-<p>You're signed in through Cloudflare Access as
-<strong class="email">{_e(identity.email)}</strong>.</p>
-</section>
-<section class="card" aria-labelledby="outfits">
-<h2 id="outfits">Your outfits</h2>
-<p>Get the day's outfit from your closet, the weather, your preferences and what you wore
-recently. Once your settings are saved, a pick is ready every morning at your local morning
-time.</p>
-<p class="actions"><a class="btn" href="/today">See today's outfit</a>
-<a class="btn secondary" href="/history">Outfit history</a></p>
-</section>
-<section class="card" aria-labelledby="closet">
-<h2 id="closet">Your closet</h2>
-<p>Add clothes by hand or from a photo, edit them, add notes, and track what's in the laundry
-or away.</p>
-<p class="actions"><a class="btn secondary" href="/closet">Open your closet</a>
-<a class="btn secondary" href="/closet/add">Add an item</a></p>
-</section>
-<section class="card" aria-labelledby="calendars">
-<h2 id="calendars">Your calendars</h2>
-<p>Connect a calendar account read-only, add a private ICS link or upload an <code>.ics</code>
-file, so each pick knows your events.</p>
-<p><a class="btn secondary" href="/calendars">Manage calendars</a></p>
-</section>
-<section class="card" aria-labelledby="prefs">
-<h2 id="prefs">Your settings</h2>
-{self._context_summary(context)}
-<p><a class="btn secondary" href="/settings">Edit settings and preferences</a></p>
-</section>
-<section class="card" aria-labelledby="keys">
-<h2 id="keys">Personal AI keys</h2>
-<p>Add, test, reorder, edit, and remove your encrypted personal LLM provider keys.</p>
-<p><a class="btn secondary" href="/keys">Manage AI provider keys</a></p>
-</section>
-<section class="card" aria-labelledby="shopping">
-<h2 id="shopping">Shopping</h2>
-<p>Plan a trip to the stores around what your closet is missing, get a verdict on each thing you
-find by text or photo against your budget, or get online picks with checked product links.</p>
-<p class="actions"><a class="btn secondary" href="/shop">Go shopping</a>
-<a class="btn secondary" href="/shop/online">Shop online</a></p>
-</section>
-<section class="card" aria-labelledby="trips">
-<h2 id="trips">Trips</h2>
-<p>Plan what to pack for a trip from your closet: a packing list, an outfit to travel in, an
-outfit for each day and what your closet is missing, on the forecast for trips within 16 days
-and typical weather from past years for trips further out.</p>
-<p><a class="btn secondary" href="/trips">Plan a trip</a></p>
-</section>
-<section class="card" aria-labelledby="leave">
-<h2 id="leave">Sign out</h2>
-<p>Ends your Cloudflare Access session and clears this site's Access cookie on this
-browser.</p>
-<form method="post" action="/signout">
-<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
-<button type="submit" class="secondary">Sign out of this browser</button>
-</form>
-</section>
-"""
-        return self.render(request, "Home", body, token)
 
     @staticmethod
     def _context_summary(context: UserContext) -> str:
@@ -729,7 +683,7 @@ browser.</p>
             if saved
             else ""
         )
-        body = f"""<h1>Settings and preferences</h1>
+        body = f"""<h1>Settings</h1>
 {notice_html}{error_html}
 <section class="card" aria-labelledby="current">
 <h2 id="current">Right now</h2>
@@ -831,7 +785,6 @@ browser.</p>
 </fieldset>
 <div class="actions">
 <button type="submit">Save settings</button>
-<a class="btn secondary" href="/">Back to home</a>
 </div>
 </form>
 <section class="card" aria-labelledby="calendar-settings">
@@ -1017,11 +970,13 @@ the server.</p>
             f'<option value="{n}"{" selected" if n == item.position else ""}>#{n}</option>'
             for n in range(1, max(1, len(keys)) + 1)
         )
-        body = f"""<h1>Edit {_e(spec.label)} key</h1>
+        body = f"""<a class="crumb" href="/keys">Back to AI keys</a>
+<h1>Edit {_e(spec.label)} key</h1>
 {error_html}
 <section class="card" aria-labelledby="edit-key">
-<h2 id="edit-key">Key details</h2>
+<div class="card-head"><h2 id="edit-key">Key details</h2>
 <p class="muted">Current key: <code>{_e(item.masked_key)}</code> · Priority #{item.position}</p>
+</div>
 <form method="post" action="/keys/{_e(item.id)}">
 <input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
 <label for="provider">Provider</label>
@@ -1041,7 +996,6 @@ the server.</p>
  placeholder="Leave blank to keep existing encrypted key">
 <div class="actions">
 <button type="submit">Save changes</button>
-<a class="btn secondary" href="/keys">Back to AI keys</a>
 </div>
 </form>
 <div class="actions">
@@ -1207,6 +1161,13 @@ the server.</p>
             headers={**SECURITY_HEADERS, "Cache-Control": "private, max-age=300"},
         )
 
+    async def icon(self, request: Request) -> Response:
+        return FileResponse(
+            STATIC / "icon.svg",
+            media_type="image/svg+xml",
+            headers={**SECURITY_HEADERS, "Cache-Control": "private, max-age=86400"},
+        )
+
     async def font(self, request: Request) -> Response:
         name = request.path_params["name"]
         if name not in FONTS:
@@ -1307,6 +1268,7 @@ def create_app(
     from .web_calendar_pages import CalendarPages
     from .web_calendars import Calendars
     from .web_closet_pages import ClosetPages
+    from .web_home import HomePage
     from .web_outfit_pages import OutfitPages
     from .web_outfits import SHUTDOWN_GRACE, Outfits
     from .web_shop import Shopping
@@ -1368,16 +1330,15 @@ def create_app(
         ),
     )
 
-    trip_pages = TripPages(
-        pages,
-        Trips(
-            storage,
-            resolved_catalog,
-            weather_get=weather_get,
-            llm_post=llm_post,
-            redactor=pages.redactor,
-        ),
+    trips = Trips(
+        storage,
+        resolved_catalog,
+        weather_get=weather_get,
+        llm_post=llm_post,
+        redactor=pages.redactor,
     )
+    trip_pages = TripPages(pages, trips)
+    home = HomePage(pages, outfits, trips, calendars)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -1402,7 +1363,7 @@ def create_app(
         lifespan=lifespan,
         exception_handlers={404: unknown_page},
         routes=[
-            Route("/", pages.home, methods=["GET"]),
+            Route("/", home.home, methods=["GET"]),
             Route("/settings", pages.settings_page, methods=["GET"]),
             Route("/settings", pages.settings_save, methods=["POST"]),
             Route("/keys", pages.keys_index, methods=["GET"]),
@@ -1415,6 +1376,7 @@ def create_app(
             Route("/keys/{key_id}/delete", pages.keys_delete, methods=["POST"]),
             Route("/health", pages.health, methods=["GET"]),
             Route("/static/app.css", pages.stylesheet, methods=["GET"]),
+            Route("/static/icon.svg", pages.icon, methods=["GET"]),
             Route("/static/fonts/{name}", pages.font, methods=["GET"]),
             Route("/signout", pages.signout, methods=["POST"]),
             Route(LOGOUT_PATH, pages.access_logout, methods=["GET"]),

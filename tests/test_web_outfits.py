@@ -427,8 +427,8 @@ def test_override_form_starts_with_nothing_selected(client, rsa_key, data_dir):
     alice = as_user(rsa_key)
     _post(client, alice, "/today/pick", {"date": _today().isoformat()})
     page = client.get("/today", headers=alice).text
-    select = page.split('id="worn-items"', 1)[1].split("</select>", 1)[0]
-    assert "TOP-001" in select and " selected" not in select
+    picker = page.split('aria-labelledby="worn-label"', 1)[1].split("</form>", 1)[0]
+    assert 'value="TOP-001"' in picker and " checked" not in picker
 
 
 def test_a_day_without_an_outfit_can_be_skipped(client, rsa_key, data_dir):

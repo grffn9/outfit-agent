@@ -18,6 +18,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -57,6 +58,8 @@ FORM_FIELDS = (
     "material", "care", "notes",
 )  # fmt: skip
 EXPIRY_WARNING_DAYS = 14
+NETWORK_LOOKUP_TIMEOUT = 5  # seconds; the lookup takes 2-3 on a busy computer
+NETWORK_CATEGORIES = {"0": "Public", "1": "Private", "2": "DomainAuthenticated"}
 TLS_LOAD_ERROR = (
     "couldn't load OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY: they must be PEM files, the "
     "key must match the certificate and have no passphrase"
@@ -72,8 +75,8 @@ CSS = (
 * { box-sizing: border-box; }
 body { margin: 0; font: var(--t-md)/1.5 var(--sans); color: var(--ink); background: var(--page); }
 main { max-width: 34rem; margin: 0 auto; padding: var(--s4); }
-h1 { margin: var(--s2) 0 var(--s6); padding-bottom: var(--s3); font-size: var(--t-lg);
-  line-height: 1.15; border-bottom: 1px solid var(--ink); }
+h1 { margin: var(--s2) 0 var(--s6); font-size: var(--t-2xl);
+  line-height: 1.1; letter-spacing: -.025em; }
 a { color: var(--accent); text-underline-offset: .2em; }
 label { display: block; margin: var(--s3) 0 var(--s1); font-size: var(--t-sm); font-weight: 600; }
 input, select, textarea, button { width: 100%; min-height: var(--tap); font: inherit;
@@ -86,11 +89,11 @@ input[type=checkbox] { width: 1.25rem; height: 1.25rem; min-height: 0; margin: 0
 label.check { display: flex; align-items: center; min-height: var(--tap); }
 button { margin-top: var(--s3); cursor: pointer; background: transparent; font-weight: 600; }
 button:hover { border-color: var(--accent); color: var(--accent); }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-button.primary:hover { background: var(--accent-strong); }
+button.primary { background: var(--action); border-color: var(--action); color: var(--on-action); }
+button.primary:hover { background: var(--action-strong); }
 .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
 .note { padding: var(--s3) var(--s4); background: var(--surface); border: 1px solid var(--line);
-  margin: var(--s3) 0; }
+  border-radius: var(--radius); margin: var(--s3) 0; }
 .error { border-color: var(--err); }
 .muted { color: var(--muted); font-size: var(--t-sm); }
 progress { width: 100%; accent-color: var(--accent); }
@@ -273,6 +276,53 @@ def lan_address() -> str:
             return probe.getsockname()[0]
         except OSError as err:
             raise ServeError("couldn't find this computer's address; pass --host") from err
+
+
+def windows_network_category(host: str, run: Callable = subprocess.run) -> str:
+    """The Windows network category of the interface that has `host`. Read-only, and needs no
+    admin rights. Raises OSError or SubprocessError when it can't tell in time."""
+    root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    powershell = root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    # What Get-NetIPAddress and Get-NetConnectionProfile read, without loading their slow modules
+    script = (
+        "$ErrorActionPreference = 'Stop'; $n = 'root/StandardCimv2'; "
+        "$i = (Get-CimInstance -Namespace $n -ClassName MSFT_NetIPAddress "
+        f"-Filter 'IPAddress=''{ipaddress.IPv4Address(host)}''').InterfaceIndex; "
+        "(Get-CimInstance -Namespace $n -ClassName MSFT_NetConnectionProfile "
+        "-Filter ('InterfaceIndex=' + $i)).NetworkCategory"
+    )
+    # PowerShell 7's module path, inherited from its terminal, can break Windows PowerShell
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    done = run(
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=NETWORK_LOOKUP_TIMEOUT,
+        env=env,
+    )
+    found = [NETWORK_CATEGORIES[n] for n in done.stdout.split() if n in NETWORK_CATEGORIES]
+    if done.returncode != 0 or not found:
+        raise OSError(f"no network category for {host}")
+    return "Public" if "Public" in found else found[0]
+
+
+def public_network_hint(host: str, category: Callable[[str], str], platform: str) -> str | None:
+    """Why a phone may not connect when Windows has `host`'s network as Public. None on other
+    systems, for loopback, and when the lookup fails: it must never stop the server."""
+    if platform != "win32" or ipaddress.IPv4Address(host).is_loopback:
+        return None
+    try:
+        if category(host) != "Public":
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (
+        f"Windows has the network for {host} set to Public, so its firewall may block your phone; "
+        'see the firewall steps under "From your phone" in README.md'
+    )
 
 
 def e(value: object) -> str:
@@ -856,7 +906,14 @@ class _Server(ThreadingHTTPServer):
         print(f"outfit serve: connection failed: {sys.exc_info()[0]}", file=sys.stderr)
 
 
-def run(app: App, host: str, port: int, tls: ssl.SSLContext | None = None) -> None:
+def run(
+    app: App,
+    host: str,
+    port: int,
+    tls: ssl.SSLContext | None = None,
+    network_category: Callable[[str], str] = windows_network_category,
+    platform: str = sys.platform,
+) -> None:
     """Serve until Ctrl+C, over HTTPS when given a TLS context. No secret is ever printed."""
     check_host(host)
     try:
@@ -871,7 +928,10 @@ def run(app: App, host: str, port: int, tls: ssl.SSLContext | None = None) -> No
     else:  # a certificate for a name, such as a Tailscale one, only matches that name
         where = f"https://{host}:{port} on your phone, or the name your certificate is for"
     print(f"Open {where}, and sign in with OUTFIT_SERVE_TOKEN. Ctrl+C stops it.", flush=True)
-    try:
+    try:  # the port is already open, so a phone that connects during the lookup just waits
+        hint = public_network_hint(host, network_category, platform)
+        if hint:
+            print(f"outfit serve: warning: {hint}", file=sys.stderr, flush=True)
         server.serve_forever()
     finally:
         server.server_close()
