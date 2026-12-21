@@ -171,18 +171,21 @@ encrypted on this server, and disconnecting deletes them.</p>
                 '<p class="empty">No calendars yet. Picks treat every day as free until you add '
                 "one.</p>"
             )
-        body = f"""<h1>Your calendars</h1>
+        body = f"""<div class="page-head"><div><h1>Your calendars</h1>
+<p>Picks read the day's events, because a gym class or a formal dinner changes what to wear.
+Event titles and places are shown on your picks.</p></div></div>
 {_notice(request)}{_error_card(error) if error else ""}
-<p>Your outfit picks read the day's events from these calendars: a gym class, a formal dinner
-or a long walk changes what you should wear. Event titles and places are shown on your picks.
-</p>
+<section class="card" aria-labelledby="saved">
+<h2 id="saved">Saved calendars</h2>
+{listing}
+</section>
 {self._connect_section(token)}
 <section class="card" aria-labelledby="add-link">
-<h2 id="add-link">Add a private ICS link</h2>
+<div class="card-head"><h2 id="add-link">Add a private ICS link</h2>
 <p class="muted">Most calendars give you a secret address to subscribe to. It is encrypted on
 this server and only its host is ever shown or logged. Google: Settings, your calendar,
 Integrate calendar, "Secret address in iCal format". Outlook.com: Settings, Calendar, Shared
-calendars, Publish a calendar, ICS link.</p>
+calendars, Publish a calendar, ICS link.</p></div>
 <form method="post" action="/calendars/ics" novalidate>
 {csrf}
 <label for="ics_url">Private ICS link</label>
@@ -195,10 +198,10 @@ calendars, Publish a calendar, ICS link.</p>
 </form>
 </section>
 <section class="card" aria-labelledby="upload">
-<h2 id="upload">Upload a calendar file</h2>
+<div class="card-head"><h2 id="upload">Upload a calendar file</h2>
 <p class="muted" id="upload-hint">An exported <code>.ics</code> file, up to
 {MAX_UPLOAD // 1024} KB. Recurring events repeat in your picks; upload a new copy when it
-changes.</p>
+changes.</p></div>
 <form method="post" action="/calendars/upload" enctype="multipart/form-data">
 {csrf}
 <label for="calendar_file">Calendar file</label>
@@ -208,10 +211,6 @@ changes.</p>
 <input id="file-label" name="label" type="text" maxlength="{MAX_LABEL}" placeholder="e.g. Classes">
 <div class="actions"><button type="submit">Upload file</button></div>
 </form>
-</section>
-<section class="card" aria-labelledby="saved">
-<h2 id="saved">Saved calendars</h2>
-{listing}
 </section>
 <p class="actions"><a class="btn secondary" href="/today">Today's outfit</a>
 <a class="btn secondary" href="/settings">Settings</a></p>

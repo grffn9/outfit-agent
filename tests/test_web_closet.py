@@ -207,7 +207,7 @@ def test_manual_add_saves_every_field_without_any_key(client, rsa_key, providers
     detail = client.get(url, headers=alice).text
     assert "Olive rain shell" in detail and "OUT-001" in detail
     assert "Packs into its own pocket" in detail
-    assert "olive/black" in detail and "waterproof" in detail and "Arc&#x27;teryx" in detail
+    assert "olive, black" in detail and "Waterproof" in detail and "Arc&#x27;teryx" in detail
     assert providers.calls == []
 
     item = Closet(_storage(data_dir).db_path).get("OUT-001")

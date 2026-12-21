@@ -25,6 +25,7 @@ import re
 import secrets
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, date, datetime, time, tzinfo
 from pathlib import Path
@@ -563,6 +564,14 @@ class UserStorage:
 
     def context(self) -> UserContext:
         return UserContext(owner=self.owner, preferences=self.get_preferences())
+
+    def has_keys(self) -> bool:
+        """Whether any key is saved, without decrypting one."""
+        if not self.db_path.is_file():
+            return False
+        with closing(self._connect()) as conn:
+            sql = "SELECT 1 FROM provider_keys WHERE owner = ? LIMIT 1"
+            return conn.execute(sql, (self.owner,)).fetchone() is not None
 
     def list_keys(self) -> list[StoredKey]:
         if not self.db_path.is_file():

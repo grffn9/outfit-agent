@@ -1,22 +1,29 @@
-/* Swing tag design tokens: the one place for colors, type, spacing and shape.
+/* Outfit Agent design tokens: the one place for colors, type, spacing, shape and depth.
    Shared by the web app (app.css), `outfit serve` and the 403 page. See docs/design.md. */
 :root {
   color-scheme: light dark;
-  --page: #f3f5f4; --surface: #ffffff; --ink: #15181a; --muted: #565c60;
-  --line: #d3d8d6; --field: #7f878b;
+  --page: #f6f7f8; --surface: #ffffff; --ink: #14171a; --muted: #575e65;
+  --line: #e2e5e8; --field: #858c93;
+  --action: #14171a; --action-strong: #33393f; --on-action: #ffffff;
   --accent: #2b3f8f; --accent-strong: #1f2f70; --on-accent: #ffffff;
-  --ok: #1f6b45; --warn: #855000; --err: #b3261e;
+  --ok: #1b6842; --warn: #855000; --err: #b3261e;
   --sans: "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Consolas, monospace;
-  --t-xs: .75rem; --t-sm: .875rem; --t-md: 1rem; --t-lg: 1.25rem; --t-xl: 2rem;
+  --t-xs: .75rem; --t-sm: .875rem; --t-md: 1rem; --t-lg: 1.125rem; --t-xl: 1.5rem;
+  --t-2xl: clamp(1.75rem, 1.4rem + 1.5vw, 2.375rem);
+  --t-3xl: clamp(2rem, 1.5rem + 2.4vw, 3.25rem);
   --s1: .25rem; --s2: .5rem; --s3: .75rem; --s4: 1rem; --s6: 1.5rem; --s8: 2rem; --s12: 3rem;
-  --radius: 2px; --tap: 44px; --fade: 120ms;
+  --s16: 4rem;
+  --radius: 8px; --radius-lg: 14px; --tap: 44px; --fade: 140ms;
+  --shadow: 0 1px 2px rgb(20 23 26 / .05); --shadow-menu: 0 12px 32px rgb(20 23 26 / .14);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --page: #121416; --surface: #1b1e21; --ink: #ecefee; --muted: #a4abaf;
-    --line: #33383c; --field: #737b80;
-    --accent: #a9b7f5; --accent-strong: #c6d0fa; --on-accent: #121416;
-    --ok: #6cc596; --warn: #e5ae55; --err: #f58a80;
+    --page: #0f1113; --surface: #181b1e; --ink: #eef0f1; --muted: #a5acb2;
+    --line: #2b3035; --field: #757d84;
+    --action: #eef0f1; --action-strong: #c9ced2; --on-action: #14171a;
+    --accent: #aebbf6; --accent-strong: #cbd4fb; --on-accent: #14171a;
+    --ok: #74cb9d; --warn: #e5ae55; --err: #f79389;
+    --shadow: 0 1px 2px rgb(0 0 0 / .3); --shadow-menu: 0 12px 32px rgb(0 0 0 / .5);
   }
 }

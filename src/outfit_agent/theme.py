@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import html
 import re
+from collections.abc import Mapping, Sequence
+from datetime import date
 from pathlib import Path
 
 from .items import Item
@@ -20,14 +22,24 @@ APP_CSS = TOKENS + (STATIC / "app.css").read_text(encoding="utf-8")
 APP_CSS_VERSION = hashlib.sha256(APP_CSS.encode()).hexdigest()[:12]
 FONTS = ("archivo.woff2", "plex-mono-400.woff2", "plex-mono-500.woff2")
 
+# The app's mark, a garment tag. `static/icon.svg` is the same drawing as a favicon.
+MARK = (
+    '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+    '<rect width="32" height="32" rx="7"/><path class="mark-cut" '
+    'd="M12 6h8l4 5v13a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V11z"/><circle cx="16" cy="11.5" r="1.9"/>'
+    "</svg>"
+)
+
 # The 403 page can't load the stylesheet: that needs the access the visitor doesn't have.
 PLAIN_CSS = (
     TOKENS
-    + """body { margin: 0; padding: var(--s12) var(--s4); font: var(--t-md)/1.5 var(--sans);
+    + """body { margin: 0; padding: 18vh var(--s4) var(--s12); font: var(--t-md)/1.5 var(--sans);
   color: var(--ink); background: var(--page); }
-h1 { max-width: 34rem; margin: 0 auto var(--s4); padding-top: var(--s4); font-size: var(--t-xl);
-  line-height: 1.15; border-top: 1px solid var(--ink); }
-p { max-width: 34rem; margin: 0 auto; }
+h1, p { max-width: 26rem; margin-inline: auto; }
+h1 { margin-block: 0 var(--s3); font-size: var(--t-2xl); line-height: 1.1;
+  letter-spacing: -.025em; }
+p { margin-block: 0 var(--s4); color: var(--muted); }
+a { color: var(--accent); }
 """
 )
 
@@ -83,6 +95,8 @@ COLORS = {
     "lavender": "#b4a6d2",
     "plum": "#56304f",
 }
+WARMTH_WORDS = {1: "Very light", 2: "Light", 3: "Midweight", 4: "Warm", 5: "Very warm"}
+FORMALITY_WORDS = {1: "Lounge", 2: "Casual", 3: "Smart casual", 4: "Business", 5: "Formal"}
 MAX_BANDS = 3
 LINE = 'stroke="currentColor" vector-effect="non-scaling-stroke"'  # 1px at any tag size
 
@@ -130,3 +144,40 @@ def tag(item: Item | None, photo_base: str = "/closet/photos/") -> str:
         f'{body}<path d="{shape}" fill="none" {LINE}/>'
         f'<circle class="tag-hole" cx="20" cy="6.5" r="2" {LINE}/></svg>'
     )
+
+
+def facts(item: Item) -> str:
+    """What an item is, for people: "Navy, white · Cotton · Light · Smart casual". Plain text."""
+    parts = [
+        item.kind,
+        ", ".join(item.colors),
+        item.brand,
+        item.material,
+        f"Size {item.size}" if item.size else "",
+        WARMTH_WORDS.get(item.warmth, ""),
+        FORMALITY_WORDS.get(item.formality, ""),
+        "Waterproof" if item.waterproof else "",
+    ]
+    return " · ".join(p[:1].upper() + p[1:] for p in parts if p)
+
+
+def item_tiles(ids: Sequence[str], items: Mapping[str, Item]) -> str:
+    """An outfit's items as a grid of large tags with their names."""
+    tiles = []
+    for item_id in ids:
+        item = items.get(item_id)
+        name = item.name if item else f"{item_id} (no longer in closet)"
+        about = f'<span class="muted">{html.escape(facts(item))}</span>' if item else ""
+        tiles.append(f"<li>{tag(item)}<strong>{html.escape(name)}</strong>{about}</li>")
+    return f'<ul class="rack">{"".join(tiles)}</ul>'
+
+
+def thumbs(ids: Sequence[str], items: Mapping[str, Item]) -> str:
+    """A row of small tags; the names are always listed next to it."""
+    return f'<div class="thumbs">{"".join(tag(items.get(i)) for i in ids)}</div>' if ids else ""
+
+
+def day_text(day: date, *, short: bool = False) -> str:
+    """Like "Monday, December 21, 2026" (or "Mon, Dec 21, 2026") in a `<time>` element."""
+    text = f"{day:%a, %b} {day.day}, {day.year}" if short else f"{day:%A, %B} {day.day}, {day.year}"
+    return f'<time datetime="{day.isoformat()}">{text}</time>'
