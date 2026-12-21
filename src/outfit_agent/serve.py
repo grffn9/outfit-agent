@@ -18,6 +18,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -57,6 +58,7 @@ FORM_FIELDS = (
     "material", "care", "notes",
 )  # fmt: skip
 EXPIRY_WARNING_DAYS = 14
+NETWORK_LOOKUP_SECONDS = 5  # PowerShell alone can take a second or two to start
 TLS_LOAD_ERROR = (
     "couldn't load OUTFIT_SERVE_CERT and OUTFIT_SERVE_KEY: they must be PEM files, the "
     "key must match the certificate and have no passphrase"
@@ -273,6 +275,52 @@ def lan_address() -> str:
             return probe.getsockname()[0]
         except OSError as err:
             raise ServeError("couldn't find this computer's address; pass --host") from err
+
+
+def network_category(host: str) -> str:
+    """Windows' profile ("Public", "Private", ...) for the network this address is on. Only reads
+    settings, and needs no admin rights."""
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$address = Get-NetIPAddress -IPAddress '{ipaddress.IPv4Address(host)}'; "
+        "(Get-NetConnectionProfile -InterfaceIndex $address.InterfaceIndex).NetworkCategory"
+    )
+    found = subprocess.run(
+        [
+            rf"{root}\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=NETWORK_LOOKUP_SECONDS,
+        check=True,
+    )
+    return found.stdout.strip()
+
+
+def public_network_hint(
+    host: str, lookup: Callable[[str], str] = network_category, platform: str = sys.platform
+) -> str | None:
+    """Why a phone may time out, when Windows has this address's network set to Public. The hint is
+    a convenience, so a lookup that fails or takes too long gives none."""
+    if platform != "win32":
+        return None
+    try:
+        category = lookup(host)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if category.lower() != "public":
+        return None
+    return (
+        "this network is set to Public in Windows, so the firewall will block your phone; "
+        "see the firewall steps under 'From your phone' in the README"
+    )
 
 
 def e(value: object) -> str:
@@ -856,7 +904,13 @@ class _Server(ThreadingHTTPServer):
         print(f"outfit serve: connection failed: {sys.exc_info()[0]}", file=sys.stderr)
 
 
-def run(app: App, host: str, port: int, tls: ssl.SSLContext | None = None) -> None:
+def run(
+    app: App,
+    host: str,
+    port: int,
+    tls: ssl.SSLContext | None = None,
+    network_hint: Callable[[str], str | None] = public_network_hint,
+) -> None:
     """Serve until Ctrl+C, over HTTPS when given a TLS context. No secret is ever printed."""
     check_host(host)
     try:
@@ -872,6 +926,8 @@ def run(app: App, host: str, port: int, tls: ssl.SSLContext | None = None) -> No
         where = f"https://{host}:{port} on your phone, or the name your certificate is for"
     print(f"Open {where}, and sign in with OUTFIT_SERVE_TOKEN. Ctrl+C stops it.", flush=True)
     try:
+        if hint := network_hint(host):
+            print(f"outfit serve: hint: {hint}", file=sys.stderr, flush=True)
         server.serve_forever()
     finally:
         server.server_close()

@@ -183,7 +183,8 @@ On Windows, the firewall blocks the phone unless both of these hold:
 
 - The network is Private: Settings > Network & internet > Wi-Fi (or Ethernet) > your network >
   Network profile type > Private. Windows often sets home networks to Public, and
-  `Get-NetConnectionProfile` shows which one yours is.
+  `Get-NetConnectionProfile` shows which one yours is. `outfit serve` prints a hint at startup when
+  the network it listens on is Public.
 - Python is allowed in on Private networks. The first run asks for this; tick Private networks
   and choose Allow. The program it names is the Python that uv's `.venv\pyvenv.cfg` points to
   (`home =`), not `.venv\Scripts\python.exe`. If you cancelled that prompt, Windows saved a

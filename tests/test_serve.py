@@ -5,6 +5,7 @@ import io
 import re
 import socket
 import ssl
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from urllib.parse import urlencode
 
 import pytest
 
+from outfit_agent import serve
 from outfit_agent.db import Closet
 from outfit_agent.llm import LLMError
 from outfit_agent.serve import (
@@ -639,6 +641,90 @@ def test_https_sign_in_works_end_to_end_and_logs_no_secret(build, tmp_path, capf
     out, err = capfd.readouterr()
     for secret in (TOKEN, key.read_text(), cert.read_text()):
         assert secret not in out + err + head
+
+
+# ---- the Windows network hint -----------------------------------------------------------
+
+
+class QuietServer:
+    """Stands in for the listening socket: `run` starts it, and it returns straight away."""
+
+    server_port = 8787
+    served = 0
+
+    def __init__(self, address, handler):
+        pass
+
+    def serve_forever(self):
+        type(self).served += 1
+
+    def server_close(self):
+        pass
+
+
+def start(monkeypatch, capsys, lookup, platform="win32"):
+    """What `outfit serve` prints on its way up, as (stdout, stderr)."""
+    monkeypatch.setattr(serve, "_Server", QuietServer)
+    monkeypatch.setattr(QuietServer, "served", 0)
+    serve.run(
+        SimpleNamespace(),
+        "192.168.1.20",
+        8787,
+        network_hint=lambda host: serve.public_network_hint(host, lookup, platform),
+    )
+    assert QuietServer.served == 1  # whatever the lookup says, the page is served
+    return capsys.readouterr()
+
+
+def test_a_public_windows_network_prints_a_one_line_hint(monkeypatch, capsys):
+    asked = []
+    out, err = start(monkeypatch, capsys, lambda host: asked.append(host) or "Public")
+    assert asked == ["192.168.1.20"]
+    assert out.startswith("Open http://192.168.1.20:8787")
+    assert err.count("\n") == 1 and "set to Public" in err
+    assert "firewall steps under 'From your phone' in the README" in err
+
+
+@pytest.mark.parametrize("category", ["Private", "DomainAuthenticated", ""])
+def test_other_windows_networks_print_no_hint(monkeypatch, capsys, category):
+    assert start(monkeypatch, capsys, lambda host: category).err == ""
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError("powershell.exe"),
+        subprocess.TimeoutExpired("powershell.exe", 5),
+        subprocess.CalledProcessError(1, "powershell.exe"),
+    ],
+)
+def test_a_failed_or_slow_network_lookup_prints_no_hint(monkeypatch, capsys, error):
+    def lookup(host):
+        raise error
+
+    assert start(monkeypatch, capsys, lookup).err == ""
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_other_systems_skip_the_network_lookup(monkeypatch, capsys, platform):
+    def lookup(host):
+        raise AssertionError("looked up the network")
+
+    assert start(monkeypatch, capsys, lookup, platform).err == ""
+
+
+def test_the_network_lookup_asks_about_the_address_with_a_timeout(monkeypatch):
+    calls = []
+
+    def fake_run(command, **options):
+        calls.append((command, options))
+        return SimpleNamespace(stdout="Public\r\n")
+
+    monkeypatch.setattr(serve.subprocess, "run", fake_run)
+    assert serve.network_category("192.168.1.20") == "Public"
+    ((command, options),) = calls
+    assert "Get-NetIPAddress -IPAddress '192.168.1.20'" in command[-1]
+    assert options["timeout"] <= 5 and options["check"]
 
 
 # ---- certificate expiry ------------------------------------------------------------------
