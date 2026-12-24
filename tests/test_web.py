@@ -4,6 +4,7 @@ app runs in-process through Starlette's TestClient: no sockets, network or LLM c
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -23,7 +24,7 @@ from outfit_agent.access import (
     parse_jwks,
     team_issuer,
 )
-from outfit_agent.csrf import CSRFTokens
+from outfit_agent.csrf import CSRFGuard, CSRFTokens
 
 TEAM = "https://testteam.cloudflareaccess.com"
 AUD = "aud-123"
@@ -622,6 +623,79 @@ def test_oversized_post_is_refused(key, certs):
         **as_user(key), "Origin": ORIGIN, "X-CSRF-Token": token,
     }, follow_redirects=False)  # fmt: skip
     assert small.status_code == 303
+
+
+def post_through_guard(
+    messages: list[dict], header_token: bool = False, max_body: int = 1000
+) -> tuple[list[bytes], list[dict]]:
+    """POST a form as raw ASGI messages; returns the bodies the app saw and what was sent back.
+    `TOKEN` in a chunk stands for a valid CSRF token."""
+    tokens = CSRFTokens(SECRET)
+    identity = Identity("user", ALICE)
+    token = tokens.issue(identity).encode()
+    incoming = [
+        {**m, "body": m["body"].replace(b"TOKEN", token)} if "body" in m else m for m in messages
+    ]
+    bodies: list[bytes] = []
+    sent: list[dict] = []
+
+    async def receive():
+        return incoming.pop(0) if incoming else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(scope, receive, send):
+        bodies.append((await receive())["body"].replace(token, b"TOKEN"))
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    headers = [
+        (b"host", b"testserver"),
+        (b"origin", ORIGIN.encode()),
+        (b"content-type", b"application/x-www-form-urlencoded"),
+    ]
+    if header_token:
+        headers.append((b"x-csrf-token", token))
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/settings",
+        "query_string": b"",
+        "headers": headers,
+        "state": {"identity": identity},
+    }
+    asyncio.run(CSRFGuard(inner, tokens, max_body=max_body)(scope, receive, send))
+    return bodies, sent
+
+
+def chunk(body: bytes, more: bool = True) -> dict:
+    return {"type": "http.request", "body": body, "more_body": more}
+
+
+@pytest.mark.parametrize("header_token", [False, True])
+@pytest.mark.parametrize("chunks", [[], [chunk(b"csrf_token=TOKEN&location=Bos")]])
+def test_post_cut_off_by_a_disconnect_never_reaches_the_app(chunks, header_token, caplog):
+    with caplog.at_level(logging.INFO, logger="outfit_agent.csrf"):
+        bodies, sent = post_through_guard([*chunks, {"type": "http.disconnect"}], header_token)
+    assert bodies == []
+    assert sent == []  # nobody is left to answer
+    assert "client disconnected" in caplog.text and "Bos" not in caplog.text
+
+
+def test_complete_chunked_post_reaches_the_app_whole():
+    bodies, sent = post_through_guard(
+        [chunk(b"csrf_token=TOKEN&location=Bos"), chunk(b"ton"), chunk(b"", more=False)]
+    )
+    assert bodies == [b"csrf_token=TOKEN&location=Boston"]
+    assert sent[0]["status"] == 204
+
+
+def test_oversized_chunked_post_is_refused_before_it_ends():
+    bodies, sent = post_through_guard([chunk(b"x" * 8), chunk(b"x" * 8)], max_body=10)
+    assert bodies == []
+    assert sent[0]["status"] == 413
 
 
 def test_csrf_tokens_expire_and_are_bound_to_the_identity():
