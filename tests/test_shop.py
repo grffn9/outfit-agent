@@ -837,6 +837,7 @@ ONLINE = ["online", "--budget", "150", "--want", "jeans", "--no-llm", "--no-sugg
     ("country", "store", "budget"),
     [("GB", "Marks & Spencer", "£150"), ("UK", "Next", "£150"), ("CA", "Roots", "$150"),
      ("AU", "Cotton On", "$150"), ("DE", "Zara", "€150"), ("IE", "Mango", "€150"),
+     ("BG", "Primark", "€150"),
      ("CH", "Manor", "CHF 150"), ("SE", "Lindex", "kr 150"), ("NO", "Cubus", "kr 150"),
      ("DK", "Magasin", "kr 150"), ("JP", "GU", "¥150"), ("IN", "Myntra", "₹150"),
      ("MX", "Liverpool", "$150"), ("NZ", "Kmart", "$150")],

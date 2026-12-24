@@ -18,7 +18,7 @@ from outfit_agent import web
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
 from outfit_agent.items import Item
 from outfit_agent.secrets_box import SecretBox
-from outfit_agent.shop import Pick, ShopPlan, ShopRequest, judge_find, parse_stores
+from outfit_agent.shop import Pick, ShopPlan, ShopRequest, judge_find, market_for, parse_stores
 from outfit_agent.web_closet import UserCloset
 from outfit_agent.web_shop import (
     FAILED_NOTE,
@@ -425,6 +425,16 @@ def test_new_markets_take_local_prices_and_stores(
     res = _judge(client, alice, url, find, "")
     page = client.get(res.headers["location"], headers=alice).text
     assert f"Buying it leaves {left}." in page
+
+
+def test_bulgaria_shops_online_in_euros_at_euro_area_stores(client, rsa_key, data_dir):
+    _seed(data_dir, country="BG")
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice, mode="online", budget="149,50", wants="jeans"))
+    page = client.get(url, headers=alice).text
+    assert "€149.50" in page and "$" not in page
+    links = set(re.findall(r"site%3A([a-z.]+)", page))
+    assert links and links <= {s.domain for s in market_for("DE").stores}
 
 
 def test_bad_start_input_is_shown_on_the_form(client, rsa_key, data_dir):

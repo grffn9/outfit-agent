@@ -596,7 +596,7 @@ MARKETS = {
     ),
 }
 EURO_COUNTRIES = frozenset(
-    "AT BE CY DE EE ES FI FR GR HR IE IT LT LU LV MT NL PT SI SK".split()
+    "AT BE BG CY DE EE ES FI FR GR HR IE IT LT LU LV MT NL PT SI SK".split()
 )  # fmt: skip
 MARKET_ALIASES = {"UK": "GB"}
 
