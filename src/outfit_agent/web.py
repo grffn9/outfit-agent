@@ -43,7 +43,7 @@ from .access import (
 from .config import project_root
 from .csrf import FIELD as CSRF_FIELD
 from .csrf import CSRFGuard, CSRFTokens
-from .secrets_box import SecretBox, SecretRedactingFilter
+from .secrets_box import SecretBox, SecretError, SecretRedactingFilter
 from .theme import APP_CSS, APP_CSS_VERSION, FONTS, MARK, PLAIN_CSS, STATIC
 from .web_ai import (
     HttpGetFn,
@@ -77,6 +77,8 @@ from .web_store import (
 )
 
 log = logging.getLogger("outfit_agent.web")
+
+UNREADABLE_KEY = "This key can't be read any more, so it isn't used. Replace it or remove it."
 
 PRODUCTION = "production"
 DEVELOPMENT = "development"
@@ -466,10 +468,21 @@ class Pages:
             for idx, item in enumerate(keys):
                 spec = self.catalog.get(item.provider)
                 model_label = item.model or spec.default_model or "Provider default"
-                badge = self._status_badge(item.last_status)
-                status_detail = (
-                    f'<p class="muted">{_e(item.last_message)}</p>' if item.last_message else ""
-                )
+                if item.readable:
+                    badge = self._status_badge(item.last_status)
+                    key_text = f"<code>{_e(item.masked_key)}</code>"
+                    detail = item.last_message
+                    test_form = (
+                        f'<form method="post" action="/keys/{_e(item.id)}/test">'
+                        f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
+                        '<button type="submit" class="secondary">Test</button></form>'
+                    )
+                else:
+                    badge = self._status_badge("unreadable")
+                    key_text = "can't be read"
+                    detail = UNREADABLE_KEY
+                    test_form = ""
+                status_detail = f'<p class="muted">{_e(detail)}</p>' if detail else ""
                 up_form = (
                     f'<form method="post" action="/keys/{_e(item.id)}/move">'
                     f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
@@ -493,14 +506,12 @@ class Pages:
                     f"{badge}"
                     f"</div>"
                     f'<p class="muted">Model: <code>{_e(model_label)}</code> · '
-                    f"Key: <code>{_e(item.masked_key)}</code></p>"
+                    f"Key: {key_text}</p>"
                     f"{status_detail}"
                     f'<div class="actions">'
-                    f'<form method="post" action="/keys/{_e(item.id)}/test">'
-                    f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
-                    f'<button type="submit" class="secondary">Test</button></form>'
-                    f"{up_form}{down_form}"
-                    f'<a class="btn secondary" href="/keys/{_e(item.id)}">Edit</a>'
+                    f"{test_form}{up_form}{down_form}"
+                    f'<a class="btn secondary" href="/keys/{_e(item.id)}">'
+                    f"{'Edit' if item.readable else 'Replace'}</a>"
                     f'<form method="post" action="/keys/{_e(item.id)}/delete">'
                     f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
                     f'<button type="submit" class="danger">Remove</button></form>'
@@ -569,7 +580,7 @@ class Pages:
         if store.profile is None:
             return ""
         found = await run_in_threadpool(store.profile_keys)
-        here = {key.provider for key in keys}
+        here = {key.provider for key in keys if key.readable}
         if store.profile_down:
             body = (
                 "<p>Your AI profile can't be reached right now. Until it can, only the keys "
@@ -605,6 +616,7 @@ here are tried first, then your profile's.</p>
             "accepted": ("Verified", "badge-accepted"),
             "refused": ("Refused", "badge-refused"),
             "unchecked": ("Unchecked", "badge-unchecked"),
+            "unreadable": ("Unreadable", "badge-refused"),
         }
         text, cls = labels.get(status, ("Not tested", ""))
         extra = f" {cls}" if cls else ""
@@ -887,6 +899,11 @@ the server.</p>
             return '<p class="card ok" role="status">Provider fallback order updated.</p>'
         if notice == "removed":
             return '<p class="card ok" role="status">Provider key removed.</p>'
+        if notice == "unreadable":
+            return (
+                '<p class="card err" role="alert">That key can\'t be read, so it was not tested. '
+                "Replace it or remove it.</p>"
+            )
         if notice == "tested" and match:
             spec = self.catalog.get(match.provider)
             css_cls = (
@@ -968,12 +985,26 @@ the server.</p>
             f'<option value="{n}"{" selected" if n == item.position else ""}>#{n}</option>'
             for n in range(1, max(1, len(keys)) + 1)
         )
+        if item.readable:
+            current = f"Current key: <code>{_e(item.masked_key)}</code>"
+            key_label = "Replace API key (optional)"
+            key_attrs = 'placeholder="Leave blank to keep existing encrypted key"'
+            test_form = f"""<form method="post" action="/keys/{_e(item.id)}/test">
+<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
+<button type="submit" class="secondary">Test key</button>
+</form>
+"""
+        else:
+            current = _e(UNREADABLE_KEY)
+            key_label = "New API key"
+            key_attrs = 'required placeholder="Paste your personal API key"'
+            test_form = ""
         body = f"""<a class="crumb" href="/keys">Back to AI keys</a>
 <h1>Edit {_e(spec.label)} key</h1>
 {error_html}
 <section class="card" aria-labelledby="edit-key">
 <div class="card-head"><h2 id="edit-key">Key details</h2>
-<p class="muted">Current key: <code>{_e(item.masked_key)}</code> · Priority #{item.position}</p>
+<p class="muted">{current} · Priority #{item.position}</p>
 </div>
 <form method="post" action="/keys/{_e(item.id)}">
 <input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
@@ -989,19 +1020,15 @@ the server.</p>
 <select id="position" name="position">
 {pos_options}
 </select>
-<label for="api_key">Replace API key (optional)</label>
+<label for="api_key">{key_label}</label>
 <input id="api_key" name="api_key" type="password" autocomplete="off" value=""
- placeholder="Leave blank to keep existing encrypted key">
+ {key_attrs}>
 <div class="actions">
 <button type="submit">Save changes</button>
 </div>
 </form>
 <div class="actions">
-<form method="post" action="/keys/{_e(item.id)}/test">
-<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
-<button type="submit" class="secondary">Test key</button>
-</form>
-<form method="post" action="/keys/{_e(item.id)}/delete">
+{test_form}<form method="post" action="/keys/{_e(item.id)}/delete">
 <input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">
 <button type="submit" class="danger">Remove key</button>
 </form>
@@ -1085,6 +1112,10 @@ the server.</p>
                 await run_in_threadpool(store.record_test_result, credential, result)
         except KeyNotFoundError:
             return not_found()
+        except SecretError:
+            return RedirectResponse(
+                "/keys?notice=unreadable", status_code=303, headers=SECURITY_HEADERS
+            )
         except KeyChangedError:
             return self.render(
                 request,

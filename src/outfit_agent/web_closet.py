@@ -56,6 +56,10 @@ _PHOTO_NAME = re.compile(r"[0-9a-f]{32}\.(?:jpg|png|webp)")
 EDITABLE = (*TEXT_FIELDS, "colors", "warmth", "formality", "waterproof")
 LIMITS = {"name": 120, "notes": 2000, "note": 500}
 DEFAULT_LIMIT = 200
+KEY_ERROR_NOTE = (
+    "Your saved AI keys can't be read any more, so fill in the details yourself. Replace them "
+    "under AI keys to have your photos read for you."
+)
 UPLOAD_HELP = "Use a JPEG, PNG or WebP photo"
 
 

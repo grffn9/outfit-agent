@@ -384,7 +384,8 @@ class KeyForTest:
 
 @dataclass(frozen=True)
 class StoredKey:
-    """Safe view of a user's stored provider key; never carries the plaintext secret."""
+    """Safe view of a user's stored provider key; never carries the plaintext secret. One saved
+    under another `APP_SECRET_KEY` is not `readable`, and can only be replaced or removed."""
 
     id: str
     owner: str
@@ -398,6 +399,7 @@ class StoredKey:
     checked_at: str = ""
     created: str = ""
     updated: str = ""
+    readable: bool = True
 
 
 def canonical_owner(identity: Identity) -> str:
@@ -494,7 +496,11 @@ class UserStorage:
         return f"{self.owner}:provider_key"
 
     def _row_to_stored(self, row: sqlite3.Row) -> StoredKey:
-        plaintext = self.crypto.decrypt(row["encrypted_key"], context=self._aad())
+        try:
+            masked = mask_secret(self.crypto.decrypt(row["encrypted_key"], context=self._aad()))
+            readable = True
+        except SecretError:
+            masked, readable = "", False
         try:
             models = tuple(str(m) for m in json.loads(row["discovered_models"] or "[]"))
         except (ValueError, TypeError):
@@ -504,7 +510,7 @@ class UserStorage:
             owner=row["owner"],
             provider=row["provider"],
             model=row["model"],
-            masked_key=mask_secret(plaintext),
+            masked_key=masked,
             position=int(row["position"]),
             last_status=row["last_status"],
             last_message=row["last_message"],
@@ -512,6 +518,7 @@ class UserStorage:
             checked_at=row["checked_at"],
             created=row["created"],
             updated=row["updated"],
+            readable=readable,
         )
 
     def get_preferences(self) -> Preferences:
@@ -621,8 +628,9 @@ class UserStorage:
     def credentials(self) -> list[UserCredential]:
         """This user's decrypted provider keys in their fallback order, then their AI profile's
         keys for providers with none here, for model calls made on their behalf. Never shown or
-        logged; callers wrap use in `SecretRedactingFilter`. A profile outage only sets
-        `profile_down`; it never raises."""
+        logged; callers wrap use in `SecretRedactingFilter`. A key that can't be decrypted is
+        left out, and raises `SecretError` only when there is nothing else to use. A profile
+        outage only sets `profile_down`; it never raises."""
         saved, unreadable = self._saved_credentials()
         here = {cred.provider for cred in saved}
         found = saved + [cred for cred in self.profile_keys() if cred.provider not in here]
@@ -631,8 +639,7 @@ class UserStorage:
         return found
 
     def _saved_credentials(self) -> tuple[list[UserCredential], SecretError | None]:
-        """The keys saved here and, when a profile could still stand in for it, the error from
-        one that can't be decrypted."""
+        """The readable keys saved here and the error from one that can't be decrypted, if any."""
         if not self.db_path.is_file():
             return [], None
         conn = self._connect()
@@ -650,8 +657,6 @@ class UserStorage:
             try:
                 key = self.crypto.decrypt(row["encrypted_key"], context=self._aad())
             except SecretError as e:
-                if self.profile is None:
-                    raise
                 unreadable = e
                 continue
             saved.append(UserCredential(row["provider"], row["model"], key))

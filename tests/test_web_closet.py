@@ -4,6 +4,7 @@ fake `post`; nothing touches the network or the user's `data/`."""
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import sqlite3
@@ -24,6 +25,7 @@ from outfit_agent.items import ItemError
 from outfit_agent.secrets_box import SecretBox
 from outfit_agent.web_ai import UserCredential, load_catalog, user_chain
 from outfit_agent.web_closet import (
+    KEY_ERROR_NOTE,
     MAX_PHOTO_BYTES,
     ClosetNotFoundError,
     UploadError,
@@ -361,6 +363,26 @@ def test_upload_without_keys_never_borrows_and_offers_manual_entry(
     assert res.status_code == 200
     assert providers.calls == []
     assert "No AI provider key" in res.text and 'name="category"' in res.text
+
+
+def test_upload_with_unreadable_keys_offers_manual_entry(client, rsa_key, providers, data_dir):
+    old = WebStorage(data_dir, SecretBox("an-older-app-secret-key-of-32-chars-or-more"))
+    old.for_user(Identity(kind="user", email=ALICE)).add_key("anthropic", ANTHROPIC_KEY)
+    alice = as_user(rsa_key)
+    photo = ("a.jpg", JPEG, "image/jpeg")
+    res = _upload(client, alice, photo, text="birthday gift")
+    assert res.status_code == 200 and providers.calls == []
+    assert html.escape(KEY_ERROR_NOTE) in res.text and "No AI provider key" not in res.text
+    assert "birthday gift" in res.text
+    (pending,) = _pending(res.text)
+    form = {"name": "Manual raincoat", "category": "outerwear", "warmth": "3", "pending": pending}
+    assert _post(client, alice, "/closet/items", form).status_code == 303
+    (entry,) = UserCloset(_storage(data_dir)).entries()
+    assert len(entry.item.photos) == 1
+
+    _save_key(data_dir, "openai", OPENAI_KEY)  # a readable key is still used
+    res = _upload(client, alice, photo)
+    assert 'value="Navy Patagonia fleece"' in res.text and len(providers.calls) == 1
 
 
 def test_discarding_a_proposal_removes_the_upload(client, rsa_key, providers, data_dir):
