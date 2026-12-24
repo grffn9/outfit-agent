@@ -56,19 +56,67 @@ def _midnight(day: date, tz: tzinfo | None) -> datetime:
     return moment.replace(tzinfo=tz) if tz else moment.astimezone()
 
 
+# The expander walks every repeat from an event's first day, so a rule is judged by how many
+# repeats that is. This allows hourly for over 5 years and daily for over 130.
+MAX_REPEATS = 50_000
+
+
+def _runaway(rule: icalendar.vRecur, first: date, end: date) -> bool:
+    """Whether expanding a repeat rule up to `end` would never finish or take too long."""
+    freq = str(rule.get("FREQ", [""])[0]).upper()
+    intervals = rule.get("INTERVAL", [1])
+    if min(intervals) < 1 or freq in ("SECONDLY", "MINUTELY"):
+        return True
+    if freq == "HOURLY" and "BYSETPOS" in rule:
+        return True  # an unreachable position is searched for hour by hour until year 9999
+    repeats = float((end - first).days)
+    if freq == "HOURLY":
+        repeats *= 24 / intervals[0]
+    elif freq == "DAILY":
+        repeats /= intervals[0]
+    else:
+        repeats /= 7  # roughly weekly; yearly birthdays may start in 1604
+    parts = ("BYMINUTE", "BYSECOND") if freq == "HOURLY" else ("BYHOUR", "BYMINUTE", "BYSECOND")
+    for part in parts:
+        repeats *= len(rule.get(part, [None]))
+    return repeats > MAX_REPEATS
+
+
+def _expandable(comp: icalendar.Component, end: date) -> bool:
+    """False for an event with no single start or with a runaway repeat rule."""
+    if comp.name != "VEVENT":
+        return True
+    first = getattr(comp.get("DTSTART"), "dt", None)  # a repeated DTSTART is a list
+    if not isinstance(first, date):
+        return False
+    if isinstance(first, datetime):
+        first = first.date()
+    rules = comp.get("RRULE", [])
+    return not any(
+        _runaway(rule, first, end) for rule in (rules if isinstance(rules, list) else [rules])
+    )
+
+
 def parse_events(ics_text: str, start: date, end: date, tz: tzinfo | None = None) -> list[Event]:
     """Events overlapping [start, end) in the user's timezone, with recurring events (weekly
     classes) expanded. Zero-length timed events (Canvas assignment due times, reminders) and
-    the tail of last night's late events are skipped."""
+    the tail of last night's late events are skipped, and so are events with no single start or
+    a repeat rule too costly to expand. Any other failure is a CalendarError."""
     try:
-        cal = icalendar.Calendar.from_ical(ics_text.lstrip("﻿"))  # drop a UTF-8 BOM
-    except ValueError as e:
+        cal = icalendar.Calendar.from_ical(ics_text.lstrip("\ufeff"))  # drop a UTF-8 BOM
+    except Exception as e:  # feeds are untrusted and the parser's failures are open-ended
         raise CalendarError(f"not a valid calendar file: {e}") from e
-    lo, hi = _midnight(start, tz), _midnight(end, tz)
     try:
-        found = list(recurring_ical_events.of(cal, skip_bad_series=True).between(lo, hi))
-    except (ValueError, TypeError) as e:
+        return _expand(cal, start, end, tz)
+    except Exception as e:  # same for the expander: KeyError, OverflowError, ...
         raise CalendarError(f"could not read the calendar's events: {e}") from e
+
+
+def _expand(cal: icalendar.Component, start: date, end: date, tz: tzinfo | None) -> list[Event]:
+    for parent in cal.walk():
+        parent.subcomponents = [c for c in parent.subcomponents if _expandable(c, end)]
+    lo, hi = _midnight(start, tz), _midnight(end, tz)
+    found = recurring_ical_events.of(cal, skip_bad_series=True).between(lo, hi)
     events = []
     for comp in found:
         if str(comp.get("STATUS", "")).upper() == "CANCELLED":
