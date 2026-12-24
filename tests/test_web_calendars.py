@@ -7,10 +7,15 @@ user's `data/`."""
 from __future__ import annotations
 
 import html
+import http.client
+import io
 import json
 import logging
 import re
+import ssl
+import urllib.error
 import urllib.parse
+import urllib.request
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,7 +23,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from starlette.testclient import TestClient
 
-from outfit_agent import web
+from outfit_agent import web, web_calendars
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
 from outfit_agent.events import Event
 from outfit_agent.http import FetchError
@@ -31,6 +36,7 @@ from outfit_agent.web_calendars import (
     OAuthClient,
     clean_event,
     clean_ics_url,
+    fetch,
     google_events,
     graph_events,
     oauth_clients_from_env,
@@ -1042,8 +1048,6 @@ def test_oauth_client_dataclass_hides_the_secret():
     ["http://cal.example.test/x.ics", "https://127.0.0.1/x.ics", "https://localhost/admin"],
 )
 def test_feed_redirects_to_private_or_plain_http_addresses_are_refused(target):
-    import urllib.request
-
     from outfit_agent.web_calendars import _SafeRedirects
 
     req = urllib.request.Request(FEED_URL)
@@ -1052,3 +1056,128 @@ def test_feed_redirects_to_private_or_plain_http_addresses_are_refused(target):
     assert FEED_TOKEN not in str(caught.value) and "cal.example.test" in str(caught.value)
     ok = _SafeRedirects().redirect_request(req, None, 302, "Found", {}, "https://cdn.example.test/")
     assert ok is not None and ok.full_url == "https://cdn.example.test/"
+
+
+# ---- the real fetch, with a stubbed opener -----------------------------------------------------
+
+
+class FakeResponse(io.BytesIO):
+    """A 200 answer; `error` is raised when its body is read."""
+
+    status = 200
+
+    def __init__(self, body: bytes = b"", error: Exception | None = None) -> None:
+        super().__init__(body)
+        self.error = error
+
+    def read(self, *args) -> bytes:
+        if self.error:
+            raise self.error
+        return super().read(*args)
+
+
+def _stub_opener(monkeypatch, answer) -> None:
+    """Make `fetch` get `answer(url)`: the response to return or the exception to raise."""
+
+    class Opener:
+        def open(self, req, timeout=None):
+            result = answer(req.full_url)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    monkeypatch.setattr(web_calendars, "_OPENER", Opener())
+
+
+def _http_error(code: int, body: io.BytesIO) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(FEED_URL, code, "Refused", {}, body)
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (urllib.error.URLError(OSError(FEED_URL)), "could not reach cal.example.test: OSError"),
+        (urllib.error.URLError("no route"), "could not reach cal.example.test: no route"),
+        (TimeoutError(FEED_URL), "could not reach cal.example.test: TimeoutError"),
+        (ConnectionResetError(FEED_URL), "could not reach cal.example.test: ConnectionResetError"),
+        (ssl.SSLError(1, FEED_URL), "could not reach cal.example.test: SSLError"),
+        (http.client.BadStatusLine(FEED_URL), "could not reach cal.example.test: BadStatusLine"),
+        (http.client.InvalidURL(FEED_URL), "not a valid URL (host: cal.example.test)"),
+        (ValueError(FEED_URL), "not a valid URL (host: cal.example.test)"),
+        (
+            FakeResponse(error=TimeoutError(FEED_URL)),
+            "could not reach cal.example.test: TimeoutError",
+        ),
+        (
+            _http_error(503, FakeResponse(error=TimeoutError(FEED_URL))),
+            "could not reach cal.example.test: TimeoutError",
+        ),
+    ],
+)
+def test_fetch_failures_raise_fetch_errors_naming_only_the_host(monkeypatch, answer, message):
+    _stub_opener(monkeypatch, lambda url: answer)
+    with pytest.raises(FetchError) as caught:
+        fetch(FEED_URL)
+    assert str(caught.value) == message
+
+
+def test_fetch_refuses_an_oversize_body(monkeypatch):
+    limit = 1024 * 1024
+    _stub_opener(monkeypatch, lambda url: FakeResponse(b"x" * limit))
+    assert fetch(FEED_URL, limit=limit) == (200, b"x" * limit)
+    _stub_opener(monkeypatch, lambda url: FakeResponse(b"x" * (limit + 1)))
+    with pytest.raises(FetchError, match=r"^cal\.example\.test sent more than 1 MB$"):
+        fetch(FEED_URL, limit=limit)
+
+
+def test_fetch_returns_an_http_errors_status_and_body(monkeypatch):
+    error = _http_error(401, io.BytesIO(b'{"error": "expired"}'))
+    _stub_opener(monkeypatch, lambda url: error)
+    assert fetch(FEED_URL) == (401, b'{"error": "expired"}')
+
+
+def test_an_unreachable_link_is_saved_with_an_error_status(
+    client, rsa_key, data_dir, net, monkeypatch
+):
+    monkeypatch.setattr(FakeCalendarNet, "__call__", lambda self, url, **kw: fetch(url, **kw))
+    _stub_opener(monkeypatch, lambda url: urllib.error.URLError(OSError("getaddrinfo failed")))
+    alice = as_user(rsa_key)
+    res = _post(client, alice, "/calendars/ics", {"ics_url": FEED_URL})
+    assert res.status_code == 303 and res.headers["location"] == "/calendars?notice=added_warn"
+    source = _calendars(data_dir, net).sources()[0]
+    assert source.status == "error"
+    assert source.message == "could not reach cal.example.test: OSError"
+
+
+def test_an_unreachable_link_costs_only_its_own_events(data_dir, monkeypatch):
+    today = f"{_today():%Y%m%d}"
+    good = _ics(_vevent("a@t", "Board Pitch", f"{today}T140000Z", f"{today}T150000Z"))
+
+    def answer(url: str):
+        return TimeoutError() if url == FEED_URL else FakeResponse(good.encode())
+
+    _stub_opener(monkeypatch, answer)
+    cals = _calendars(data_dir, fetch)
+    cals.add_link(FEED_URL, "Work")
+    cals.add_link("https://ok.example.test/a.ics", "Home")
+    result = cals.day_events(_today(), UTC)
+    assert [e.title for e in result.events] == ["Board Pitch"]
+    assert result.notes == [
+        "Work couldn't be read (could not reach cal.example.test: TimeoutError), "
+        "so it was left out."
+    ]
+
+
+def test_an_unreachable_provider_never_breaks_the_callback_or_disconnect(
+    client, rsa_key, data_dir, net, monkeypatch
+):
+    alice = as_user(rsa_key)
+    _connect(client, alice)
+    monkeypatch.setattr(FakeCalendarNet, "__call__", lambda self, url, **kw: fetch(url, **kw))
+    _stub_opener(monkeypatch, lambda url: urllib.error.URLError(TimeoutError()))
+    res, _ = _connect(client, alice, "microsoft")
+    assert res.status_code == 502  # the app's own error page, not a crash
+    assert "reached (could not reach login.microsoftonline.com: TimeoutError)" in res.text
+    source = _calendars(data_dir, net).sources()[0]
+    res = _post(client, alice, f"/calendars/{source.id}/remove")
+    assert res.status_code == 303 and _calendars(data_dir, net).sources() == []
