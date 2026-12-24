@@ -96,6 +96,10 @@ class FakeCalendarNet:
         self.refreshes = 0
         self.revoked: list[str] = []
         self.events: list[dict] = [{"title": "Design Review", "hour": 15, "where": "Studio 2"}]
+        # the account's other calendars, by ID: name, events and optionally the status to answer
+        self.others: dict[str, dict] = {}
+        self.page_size = 100
+        self.next_link = ""  # a next-page link to send instead of Graph's own
         self.unreachable = False
         self.log_urls = False  # log each URL, as careless code might
 
@@ -118,6 +122,17 @@ class FakeCalendarNet:
             if token not in self.valid:
                 return 401, b'{"error": "expired"}'
             query = dict(urllib.parse.parse_qsl(parts.query))
+            if parts.path.endswith(("/calendarList", "/me/calendars")):
+                return self._list(host, query)
+            events = self.events
+            found = re.search(r"/calendars/([^/]+)/(?:events|calendarView)$", parts.path)
+            if found and found[1] != "primary":
+                calendar_id = urllib.parse.unquote(found[1])
+                if calendar_id != "main-id":
+                    other = self.others.get(calendar_id, {"status": 404, "events": []})
+                    if other.get("status"):
+                        return other["status"], b"{}"
+                    events = other["events"]
             start = query.get("timeMin") or query["startDateTime"]
             day = datetime.fromisoformat(start.replace("Z", "+00:00")).date()
             if host == "www.googleapis.com":
@@ -129,7 +144,7 @@ class FakeCalendarNet:
                         "start": {"dateTime": f"{day}T{e['hour']:02d}:00:00Z"},
                         "end": {"dateTime": f"{day}T{e['hour'] + 1:02d}:00:00Z"},
                     }
-                    for e in self.events
+                    for e in events
                 ]
                 return 200, json.dumps({"items": items}).encode()
             value = [
@@ -147,12 +162,29 @@ class FakeCalendarNet:
                         "timeZone": "UTC",
                     },
                 }
-                for e in self.events
+                for e in events
             ]
             return 200, json.dumps({"value": value}).encode()
         if url in self.feeds:
             return 200, self.feeds[url].encode()
         return 404, b"not found"
+
+    def _list(self, host: str, query: dict) -> tuple[int, bytes]:
+        rows = [("main-id", "Personal", True)]
+        rows += [(cid, c["name"], False) for cid, c in self.others.items()]
+        at = int(query.get("pageToken") or query.get("$skip") or 0)
+        page, more = rows[at : at + self.page_size], at + self.page_size < len(rows)
+        if host == "www.googleapis.com":
+            answer = {"items": [{"id": i, "summary": n, "primary": m} for i, n, m in page]}
+            if more:
+                answer["nextPageToken"] = str(at + self.page_size)
+        else:
+            answer = {"value": [{"id": i, "name": n, "isDefaultCalendar": m} for i, n, m in page]}
+            if more:
+                answer["@odata.nextLink"] = self.next_link or (
+                    f"https://graph.microsoft.com/v1.0/me/calendars?$skip={at + self.page_size}"
+                )
+        return 200, json.dumps(answer).encode()
 
     def _token(self, form: dict) -> tuple[int, bytes]:
         if form.get("grant_type") == "authorization_code":
@@ -475,6 +507,151 @@ def test_disconnect_revokes_and_stops_imports(client, rsa_key, net, data_dir):
     before = len(net.api_calls())
     assert _calendars(data_dir, net).day_events(_today(), UTC).events == []
     assert len(net.api_calls()) == before
+
+
+# ---- choosing calendars ----------------------------------------------------------------------
+
+CLASSES = "classes#1/x@group.calendar.example"  # needs escaping in a URL path
+
+
+def _other(name: str, title: str, hour: int = 9, **extra: object) -> dict:
+    return {"name": name, "events": [{"title": title, "hour": hour, "where": ""}], **extra}
+
+
+def _linked(data_dir: Path, net: FakeCalendarNet, provider: str = "google"):
+    """A user's calendars with one connected account: (calendars, source ID)."""
+    cals = _calendars(data_dir, net)
+    url = cals.start_oauth(provider, f"{ORIGIN}/oauth/{provider}/callback")
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+    return cals, cals.finish_oauth(provider, state, "code").id
+
+
+def _titles(cals) -> list[str]:
+    return [e.title for e in cals.day_events(_today(), UTC).events]
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_only_the_chosen_calendars_are_read(data_dir, net, provider):
+    net.others = {CLASSES: _other("Classes", "Chemistry"), "team": _other("Team", "Standup", 10)}
+    cals, source = _linked(data_dir, net, provider)
+    assert _titles(cals) == ["Design Review"]  # the main calendar until something is chosen
+    listed = cals.list_calendars(source)
+    assert [(c.name, c.main) for c in listed] == [
+        ("Personal", True),
+        ("Classes", False),
+        ("Team", False),
+    ]
+    cals.choose_calendars(source, [CLASSES, "main-id"])
+    assert _titles(cals) == ["Chemistry", "Design Review"]
+    assert cals.get(source).chosen == ("Personal", "Classes")
+    cals.choose_calendars(source, ["team"])
+    assert _titles(cals) == ["Standup"]
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_calendar_lists_are_read_page_by_page(data_dir, net, provider):
+    net.others = {f"c{i}": _other(f"Calendar {i}", "x") for i in range(4)}
+    net.page_size = 2
+    cals, source = _linked(data_dir, net, provider)
+    assert len(cals.list_calendars(source)) == 5
+
+
+def test_a_next_page_link_to_another_host_never_gets_the_token(data_dir, net):
+    net.others = {"c1": _other("One", "x")}
+    net.page_size, net.next_link = 1, "https://graph.microsoft.com.evil.test/v1.0/me/calendars"
+    cals, source = _linked(data_dir, net, "microsoft")
+    assert [c.name for c in cals.list_calendars(source)] == ["Personal"]
+    assert not [c for c in net.calls if "evil.test" in c["url"]]
+
+
+def test_the_choice_survives_a_token_refresh_and_is_encrypted(data_dir, net):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, [CLASSES])
+    net.valid.clear()
+    assert _titles(cals) == ["Chemistry"] and net.refreshes == 1
+    assert _titles(cals) == ["Chemistry"]
+    assert not _disk_has(data_dir, CLASSES)
+
+
+def test_one_unreadable_calendar_keeps_the_others(data_dir, net):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, ["main-id", CLASSES])
+    net.others[CLASSES]["status"] = 404
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Design Review"]
+    assert len(day.notes) == 1 and "Classes" in day.notes[0] and "HTTP 404" in day.notes[0]
+    assert cals.get(source).status == "error"
+    del net.others[CLASSES]["status"]
+    assert _titles(cals) == ["Chemistry", "Design Review"]
+    assert cals.get(source).status == "ok"
+
+
+def test_a_database_from_before_the_picker_still_reads_the_main_calendar(data_dir, net):
+    cals, source = _linked(data_dir, net)
+    with cals.store._connect() as conn:
+        conn.execute("ALTER TABLE calendar_sources DROP COLUMN chosen")
+    assert _titles(cals) == ["Design Review"] and cals.get(source).chosen == ()
+
+
+def test_picker_page_ticks_the_current_choice_and_saves_a_new_one(client, rsa_key, data_dir, net):
+    net.others = {CLASSES: _other("Classes <b>", "Chemistry")}
+    alice = as_user(rsa_key)
+    _connect(client, alice)
+    source = _calendars(data_dir, net).sources()[0].id
+    path = f"/calendars/{source}/choose"
+    page = client.get("/calendars", headers=alice).text
+    assert f'href="{path}"' in page and "Main calendar only" in page
+    page = client.get(path, headers=alice).text
+    assert re.search(r'value="main-id" checked', page)
+    assert f'value="{CLASSES}">' in page
+    assert "Classes &lt;b&gt;" in page and "Classes <b>" not in page
+    res = _post(client, alice, path, {"calendar": [CLASSES]})
+    assert res.status_code == 303 and res.headers["location"] == "/calendars?notice=chosen"
+    page = client.get(res.headers["location"], headers=alice).text
+    assert "Classes &lt;b&gt;" in page and "Main calendar only" not in page
+    assert f'value="{CLASSES}" checked' in client.get(path, headers=alice).text
+
+
+def test_picker_refuses_an_empty_unknown_or_oversized_choice(client, rsa_key, data_dir, net):
+    net.others = {f"c{i}": _other(f"Calendar {i}", "x") for i in range(25)}
+    alice = as_user(rsa_key)
+    _connect(client, alice)
+    source = _calendars(data_dir, net).sources()[0].id
+    path = f"/calendars/{source}/choose"
+    for chosen, message in (
+        ([], "Tick at least one"),
+        (["not-mine"], "no longer in this account"),
+        ([f"c{i}" for i in range(21)], "up to 20"),
+    ):
+        res = _post(client, alice, path, {"calendar": chosen})
+        assert res.status_code == 422 and message in res.text
+    assert _calendars(data_dir, net).get(source).chosen == ()
+
+
+def test_picker_is_only_for_the_owners_connected_accounts(client, rsa_key, data_dir, net):
+    alice, bob = as_user(rsa_key), as_user(rsa_key, BOB)
+    _connect(client, alice)
+    net.feeds[FEED_URL] = _ics()
+    _post(client, alice, "/calendars/ics", {"ics_url": FEED_URL})
+    ids = {s.kind: s.id for s in _calendars(data_dir, net).sources()}
+    account, feed = ids["google"], ids["ics_url"]
+    path = f"/calendars/{account}/choose"
+    assert client.get(path, headers=bob).status_code == 404
+    assert _post(client, bob, path, {"calendar": ["main-id"]}).status_code == 404
+    assert client.get(f"/calendars/{feed}/choose", headers=alice).status_code == 404
+    assert client.get(f"{path}?user={BOB}", headers=alice).status_code == 403
+    assert client.post(path, headers={**alice, "Origin": ORIGIN}).status_code == 403  # no CSRF
+
+
+def test_picker_says_when_the_provider_cant_be_reached(client, rsa_key, data_dir, net):
+    alice = as_user(rsa_key)
+    _connect(client, alice)
+    source = _calendars(data_dir, net).sources()[0].id
+    net.unreachable = True
+    res = client.get(f"/calendars/{source}/choose", headers=alice)
+    assert res.status_code == 502 and "could not reach www.googleapis.com" in res.text
 
 
 # ---- provider answers ---------------------------------------------------------------------------

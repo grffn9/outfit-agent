@@ -294,6 +294,15 @@ other route, so only a signed-in user's browser can reach them.
    GOOGLE_CLIENT_SECRET=<client secret>
    ```
 
+> **Connections end after 7 days while the app is in "Testing".** Google expires the refresh
+> tokens of an External app in that state, so everyone has to connect again each week. To stop
+> that, choose **Publish app** under **Google Auth Platform > Audience** so the status reads
+> **In production**, then disconnect and connect each account once more. Until Google verifies the
+> app, people see a "Google hasn't verified this app" page when they connect (**Advanced** lets
+> them continue) and at most 100 people can connect. The 7-day limit is only for External apps, so
+> an **Internal** app, open just to your own Google Workspace organization, doesn't have it. See
+> Google's [Manage App Audience](https://support.google.com/cloud/answer/15549945).
+
 ### Microsoft Outlook (`Calendars.Read`)
 
 1. In [Microsoft Entra admin center](https://entra.microsoft.com/), go to **App registrations >
