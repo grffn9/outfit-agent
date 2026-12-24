@@ -36,6 +36,8 @@ _SPACE = "[ \u00a0\u202f]"  # plain, no-break and narrow no-break
 _DASH = r"[.,:/][-–—]"  # stands for no cents on a tag: 299:-  299,-  49.–  1,299/-
 _SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€¥￥₹])"  # $, £, €, ¥, ₹, C$, A$, CA$, AU$
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
+_TWO_WAY_MARK = re.compile(r"(?:[€£]|euro?|gbp)$", re.I)  # written before or after an amount
+_NUMBER_NEXT = re.compile(r"\s*[.,]?\d")
 _MORE_CATEGORY_WORDS = {
     "parka": "outerwear", "blazer": "outerwear", "windbreaker": "outerwear", "anorak": "outerwear",
     "vest": "layer", "pullover": "layer", "crewneck": "layer", "quarter-zip": "layer",
@@ -136,10 +138,15 @@ def _price_pattern(currency: Currency) -> re.Pattern[str]:
 
 def _prices(text: str, currency: Currency) -> list[re.Match[str]]:
     """The prices written in free text. None when a mark has a number on both sides
-    ('size 38 kr 299'), since either could be the price."""
+    ('size 38 kr 299', 'size 38 €49,90'), since either could be the price."""
     if currency.marks and re.search(rf"\d\s*(?:{currency.marks})\s*{_SYMBOL}?\s*\d", text, re.I):
         return []
-    return list(_price_pattern(currency).finditer(text))
+    matches = list(_price_pattern(currency).finditer(text))
+    # Only an amount read as '38 €' can have taken the next one's mark: '€80 €49,90' is clear.
+    if any(m.group(2) and _TWO_WAY_MARK.search(m.group()) and _NUMBER_NEXT.match(text, m.end())
+           for m in matches):  # fmt: skip
+        return []
+    return matches
 
 
 def _cents(amount: str) -> int:
@@ -152,11 +159,14 @@ def _cents(amount: str) -> int:
 
 def parse_money(text: object, currency: Currency = USD) -> int:
     """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted.
-    The currency's own styles ('€1.200,50', '1 299:-', "CHF 1'299.90", '4,990円') are read too."""
+    The currency's own styles ('€1.200,50', '1 299:-', "CHF 1'299.90", '4,990円') are read too,
+    and so is its own € or £ after the amount ('49,90 €')."""
     pattern = rf"{_SYMBOL}?\s*({_amount(currency)})"
     if currency.marks:
         mark = rf"(?:{currency.marks})?"
         pattern = rf"{mark}\s*{pattern}(?:{_DASH})?\s*{mark}"
+    elif currency.symbol in ("€", "£"):
+        pattern += rf"\s*{currency.symbol}?"
     match = re.fullmatch(pattern, str(text).strip(), re.I)
     cents = _cents(match.group(1)) if match else 0
     if cents <= 0:

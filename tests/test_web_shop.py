@@ -384,6 +384,25 @@ def test_euro_area_budgets_and_prices_take_decimal_commas(client, rsa_key, data_
 
 
 @pytest.mark.parametrize(
+    ("country", "budget", "find", "price", "left"),
+    [("DE", "149,50 €", "Jeans size 38 €49,90", "49,90 €", "€99.60 of €149.50"),
+     ("GB", "150", "Jeans size 32 £40", "£40", "£110 of £150")],
+)  # fmt: skip
+def test_a_size_beside_a_euro_or_pound_price_is_asked_about(
+    client, rsa_key, data_dir, providers, country, budget, find, price, left
+):
+    _seed(data_dir, country=country)
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice, budget=budget, stores="Uniqlo"))
+    providers.answer = BUY
+    res = _judge(client, alice, url, find, "")
+    assert res.status_code == 422 and "Enter the price on the tag" in res.text
+    res = _judge(client, alice, url, find, price)
+    page = client.get(res.headers["location"], headers=alice).text
+    assert f"Buying it leaves {left}." in page
+
+
+@pytest.mark.parametrize(
     ("country", "budget", "store", "find", "left", "example"),
     [("CH", "1'500", "Manor", "coat CHF 1'299.90", "CHF 200.10 of CHF 1,500", "149.50"),
      ("SE", "1 500", "Lindex", "coat 1 299,90 kr", "kr 200.10 of kr 1,500", "149,50"),
