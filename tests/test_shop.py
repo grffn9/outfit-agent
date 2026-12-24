@@ -298,6 +298,51 @@ def test_without_price_drops_a_whole_euro_style_price():
     assert shop.without_price("grey scarf 49,90 €", EURO) == "grey scarf"
 
 
+@pytest.mark.parametrize(
+    ("cur", "text"),
+    [(EURO, "jeans size 38 €49,90"), (EURO, "jeans size 38€49,90"), (EURO, "jeans 38 € 49,90"),
+     (EURO, "boots size 38,5 €49,90"), (EURO, "jeans size 38 EUR 49,90"),
+     (POUND, "jeans size 32 £40"), (POUND, "boots size 8.5 £40"), (POUND, "belt size 32 £.99"),
+     (POUND, "jeans size 32 GBP 40"), (shop.USD, "jeans size 32 £40")],
+)  # fmt: skip
+def test_a_number_on_each_side_of_a_euro_or_pound_sign_is_asked_about(cur, text):
+    assert shop.price_in_text(text, cur) is None
+    assert shop.without_price(text, cur) == text
+
+
+@pytest.mark.parametrize(
+    ("cur", "text", "cents", "name"),
+    [(EURO, "jeans size 38, €49,90", 4990, "jeans size 38"),
+     (EURO, "jeans €49,90 size 38", 4990, "jeans size 38"),
+     (EURO, "jeans size 38 49,90 €", 4990, "jeans size 38"),
+     (EURO, "jeans €80 €49,90", 4990, "jeans"),  # the old price, then the new one
+     (POUND, "jeans £40 size 32", 4000, "jeans size 32"),
+     (POUND, "jeans 40£", 4000, "jeans")],
+)  # fmt: skip
+def test_a_clear_euro_or_pound_price_is_still_read_beside_a_size(cur, text, cents, name):
+    assert shop.price_in_text(text, cur) == cents
+    assert shop.without_price(text, cur) == name
+
+
+@pytest.mark.parametrize(
+    ("cur", "text", "cents"),
+    [(EURO, "49,90 €", 4990), (EURO, "49,90€", 4990), (EURO, "49,90\u00a0€", 4990),
+     (EURO, "1.299,00 €", 129900), (EURO, "200 €", 20000), (POUND, "49.90 £", 4990)],
+)  # fmt: skip
+def test_parse_money_takes_the_markets_own_sign_after_the_amount(cur, text, cents):
+    assert shop.parse_money(text, cur) == cents
+
+
+@pytest.mark.parametrize(
+    ("cur", "text"),
+    [(EURO, "38 €49,90"), (EURO, "€"), (EURO, "0 €"), (EURO, "49,90 £"), (POUND, "49.90 €"),
+     (shop.USD, "49.90 €")],
+)  # fmt: skip
+def test_parse_money_rejects_a_foreign_or_misplaced_sign_after_the_amount(cur, text):
+    with pytest.raises(shop.ShopError):
+        shop.parse_money(text, cur)
+
+
 def test_a_euro_area_model_answer_may_write_its_price_with_a_comma():
     germany = shop.market_for("DE")
     req = shop.ShopRequest(
@@ -1025,6 +1070,26 @@ def test_in_person_shopping_in_sweden_takes_nordic_prices(home, capsys, monkeypa
     assert code == 0, err
     assert "kr 1,001 left of kr 1,500" in out
     assert "merino crewneck" in saved(home)[0]
+
+
+@pytest.mark.parametrize(
+    ("country", "budget", "find", "price", "left"),
+    [("DE", "149,50 €", "jeans size 38 €49,90", "49,90 €", "€99.60 left of €149.50"),
+     ("GB", "150", "jeans size 32 £40", "£40", "£110 left of £150")],
+)  # fmt: skip
+def test_in_person_shopping_asks_for_the_price_beside_a_size(
+    home, capsys, monkeypatch, country, budget, find, price, left
+):
+    monkeypatch.setenv("OUTFIT_COUNTRY", country)
+    code, out, err, _ = run(
+        capsys,
+        monkeypatch,
+        ["in-person", "--budget", budget, "--stores", "Uniqlo", "--no-llm"],
+        [find, price, "y", ""],
+    )
+    assert code == 0, err
+    assert left in out
+    assert find in saved(home)[0]
 
 
 # ---- --style -----------------------------------------------------------------------------

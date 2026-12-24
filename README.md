@@ -323,10 +323,10 @@ and uses the US stores and dollars. Most stores link to their own search page, o
 to check it shows results (December 2026). Where that couldn't be confirmed, and in the euro area,
 where each country has its own page, the search link is a web search of just that store's site.
 
-You can type prices the way local tags write them: `€49,90`, `CHF 1'299.90`, `1 299,90 kr`,
+You can type prices the way local tags write them: `€49,90`, `49,90 €`, `CHF 1'299.90`, `1 299,90 kr`,
 `299:-`, `4,990円`, `₹1,29,990` or `$899 MXN`. Amounts are shown with a comma between thousands
-and a point before cents everywhere. If a size sits next to the price (`jeans size 38 kr 299`), it
-asks for the price rather than guess.
+and a point before cents everywhere. If a size sits next to the price (`jeans size 38 kr 299` or
+`jeans size 32 £40`), it asks for the price rather than guess.
 
 ### In a browser (early)
 
