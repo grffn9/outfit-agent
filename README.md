@@ -328,6 +328,21 @@ You can type prices the way local tags write them: `€49,90`, `49,90 €`, `CHF
 and a point before cents everywhere. If a size sits next to the price (`jeans size 38 kr 299` or
 `jeans size 32 £40`), it asks for the price rather than guess.
 
+To shop in any other country, or in stores of your choice, set them in `.env`:
+
+```env
+OUTFIT_STORES=Reserved=reserved.com budget, Uniqlo
+OUTFIT_CURRENCY=PLN 3.8
+```
+
+`OUTFIT_STORES` takes the names of stores it knows, or `Name=website` with `budget`, `mid` (the
+default) or `premium` after it. `OUTFIT_CURRENCY` is a currency code and about how many of it make
+a US dollar, which you can leave out for the currencies of the countries above. Type prices as
+`49,90`, `49.90` or with the code (`1 299,90 PLN`); local signs such as `zł` aren't read. Either
+setting works alone and replaces that half of the country's market. A wrong value stops
+`outfit shop` with a message saying how to write it. The browser version ignores both and uses the
+country in each person's settings.
+
 ### In a browser (early)
 
 `outfit web` starts the browser version. It reads its list of AI providers and models from a
@@ -529,7 +544,8 @@ matches, they say so and pick without it.
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
-`OUTFIT_CLOCK` (`12` or `24`, default `12`),
+`OUTFIT_CLOCK` (`12` or `24`, default `12`), `OUTFIT_STORES` and `OUTFIT_CURRENCY` (your own
+stores and currency for `outfit shop`),
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs

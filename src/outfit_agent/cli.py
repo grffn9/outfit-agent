@@ -27,6 +27,7 @@ from .shop import (
     US_MARKET,
     ShopError,
     ShopRequest,
+    custom_market,
     judge_find,
     market_for,
     parse_money,
@@ -500,6 +501,25 @@ def _shop_path(cfg: Config, day: date, mode: str) -> Path:
     return path
 
 
+def _warn_us_defaults(cfg: Config) -> None:
+    """Say what comes from the US in a country with no built-in market."""
+    if not cfg.shop_stores and not cfg.shop_currency:
+        warn(
+            f"no store list for {cfg.country} yet; using US stores and US dollars. "
+            "Set OUTFIT_STORES and OUTFIT_CURRENCY in .env to use your own"
+        )
+    elif not cfg.shop_stores:
+        warn(
+            f"no store list for {cfg.country} yet; using US stores. "
+            "Set OUTFIT_STORES in .env to use your own"
+        )
+    elif not cfg.shop_currency:
+        warn(
+            f"no currency known for {cfg.country} yet; using US dollars. "
+            "Set OUTFIT_CURRENCY in .env to use your own"
+        )
+
+
 def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     mode = _shop_mode(args.mode)
     if mode == "online" and args.stores:
@@ -507,10 +527,9 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     if mode == "in-person" and args.suggest is not None:
         raise CLIError("--suggest and --no-suggest are only for online shopping")
     style = clean_style(args.style)
-    market = market_for(cfg.country)
-    if market is None:
-        market = US_MARKET
-        warn(f"no store list for {cfg.country} yet; using US stores and US dollars")
+    market = custom_market(cfg.country, cfg.shop_stores, cfg.shop_currency) or US_MARKET
+    if market_for(cfg.country) is None:
+        _warn_us_defaults(cfg)
     budget = parse_money(
         args.budget or _ask_text("How much do you want to spend? "), market.currency
     )
