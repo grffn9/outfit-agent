@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import http.client
 import ipaddress
 import json
 import logging
@@ -45,6 +44,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from http.client import HTTPException, InvalidURL
 from pathlib import PurePath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -250,20 +250,21 @@ def fetch(
     hdrs = {"User-Agent": http.USER_AGENT, **(headers or {})}
     try:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-        with _OPENER.open(req, timeout=timeout) as resp:
-            status, body = resp.status, resp.read(limit + 1)
-    except urllib.error.HTTPError as e:
         try:
-            body = e.read(64 * 1024) if e.fp else b""
-        finally:
-            e.close()
-        return e.code, body
-    except (ValueError, http.client.InvalidURL):
+            with _OPENER.open(req, timeout=timeout) as resp:
+                status, body = resp.status, resp.read(limit + 1)
+        except urllib.error.HTTPError as e:
+            # Inside the outer try: reading the error's body can fail like any other read.
+            try:
+                return e.code, e.read(64 * 1024) if e.fp else b""
+            finally:
+                e.close()
+    except (ValueError, InvalidURL):
         raise FetchError(f"not a valid URL (host: {host})") from None
     except urllib.error.URLError as e:
         reason = e.reason if isinstance(e.reason, str) else type(e.reason).__name__
         raise FetchError(f"could not reach {host}: {reason}") from None
-    except (TimeoutError, OSError, http.client.HTTPException) as e:
+    except (OSError, HTTPException) as e:
         raise FetchError(f"could not reach {host}: {type(e).__name__}") from None
     if len(body) > limit:
         raise FetchError(f"{host} sent more than {limit // (1024 * 1024)} MB")
