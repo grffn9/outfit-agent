@@ -21,6 +21,7 @@ from starlette.routing import Route
 from .csrf import FIELD as CSRF_FIELD
 from .intake import Proposal
 from .items import STATUSES, Item, ItemError
+from .secrets_box import SecretError
 from .theme import FORMALITY_WORDS, WARMTH_WORDS, facts, tag
 from .web import (
     SECURITY_HEADERS,
@@ -33,6 +34,7 @@ from .web import (
 )
 from .web_ai import source_text
 from .web_closet import (
+    KEY_ERROR_NOTE,
     MAX_PHOTO_BYTES,
     MAX_PHOTOS,
     PHOTO_TYPES,
@@ -563,12 +565,18 @@ anything is saved.</p></div>
             return self._render_add(request, error=e.message, status_code=e.status)
 
         pending = await run_in_threadpool(closet.stash, photos)
-        keys = await run_in_threadpool(closet.store.credentials)
+        key_error = False
+        try:
+            keys = await run_in_threadpool(closet.store.credentials)
+        except SecretError:  # saved under another APP_SECRET_KEY
+            keys, key_error = [], True
         with self.pages.redactor.protect(*(k.api_key for k in keys)):
             result = await run_in_threadpool(
                 closet.intake, pending, description, keys, self.pages.catalog, self.llm_post
             )
-        proposal = result.proposal
+        proposal, problem = result.proposal, result.problem
+        if key_error and proposal is None and not closet.store.profile_down:
+            problem = KEY_ERROR_NOTE
         match_ref = None
         if proposal is not None and proposal.match_id:
             match_ref = await run_in_threadpool(closet.match_ref, proposal.match_id)
@@ -580,7 +588,7 @@ anything is saved.</p></div>
             values,
             pending,
             proposal=proposal,
-            problem=result.problem,
+            problem=problem,
             match_ref=match_ref,
             skipped=result.skipped,
         )
