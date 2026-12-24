@@ -1,7 +1,8 @@
 """Going shopping: spend a budget well, in stores or online, given the closet you have.
 
 Amounts are whole hundredths (cents, pence, öre) of the user's currency, even where prices have
-no cents (yen). Each market in MARKETS has its own stores and way of writing prices; typical
+no cents (yen). Each market in MARKETS has its own stores and way of writing prices, and
+`custom_market` builds one from the stores and currency in .env; typical
 prices are kept in US dollars and scaled to the local currency, so the offline rules can choose
 the best quality a budget can reach.
 Live prices and product pages come from a model with web search.
@@ -10,9 +11,10 @@ Live prices and product pages come from a model with web search.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 from functools import lru_cache
@@ -22,7 +24,7 @@ from urllib.parse import quote_plus
 from .db import Outfit
 from .items import _CATEGORY_WORDS, CATEGORIES, Item, ItemError, normalize_category
 from .links import check_link, on_domain
-from .llm import Chain, LLMError
+from .llm import _HOSTNAME, Chain, LLMError
 from .recommend import SuggestionError, _ids, _texts, item_lines, style_hint
 
 MODES = ("in-person", "online")
@@ -609,7 +611,8 @@ def market_for(country: str) -> Market | None:
 
 
 def _store_key(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """A name without case, accents, spaces or punctuation, in any alphabet."""
+    return re.sub(r"[\W_]", "", unicodedata.normalize("NFKD", name).lower())
 
 
 def _by_key(stores: tuple[Store, ...]) -> dict[str, Store]:
@@ -644,6 +647,82 @@ def best_store(category: str, share: int, stores: list[Store], rate: float = 1.0
         s for s in stores if category in s.carries and typical_price(s, category, rate) <= share
     ]
     return max(fits, key=lambda s: (s.quality, -typical_price(s, category, rate)), default=None)
+
+
+# ---- a market from .env ------------------------------------------------------------------
+
+_KNOWN_CURRENCIES = {m.currency.code: m for m in (US_MARKET, *MARKETS.values())}
+# Codes that are also English words count as a price's currency only in capitals: 'try 501 jeans'.
+_WORD_CODES = frozenset("ALL BOB CUP GEL MAD MOP PEN TOP TRY".split())
+# '4.500' is four and a half of these, so a point there never groups thousands.
+_THREE_DECIMALS = frozenset("BHD JOD KWD OMR".split())
+_TIER_WORDS = {"budget": 1, "mid": 2, "premium": 3}
+
+
+def _custom_currency(text: str) -> tuple[Currency, float]:
+    """OUTFIT_CURRENCY: a code, and about how many of it make a US dollar unless we know."""
+    match = re.fullmatch(r"([A-Z]{3})(?:\s+(\d{1,9}(?:\.\d{1,9})?))?", text.strip(), re.I)
+    code = match.group(1).upper() if match else ""
+    known = _KNOWN_CURRENCIES.get(code)
+    rate = float(match.group(2)) if match and match.group(2) else known.rate if known else 0.0
+    if rate <= 0:
+        raise ShopError(
+            "OUTFIT_CURRENCY should be a currency code and about how many of it make a US "
+            f"dollar, like PLN 3.8, got '{_clean(text)}'"
+        )
+    if known:
+        return known.currency, rate
+    # We don't know how the country writes amounts, so 1,299.90, 1.299,90 and 1 299,90 are read.
+    currency = Currency(
+        code,
+        f"{code} ",
+        code,
+        decimal_comma=code not in _THREE_DECIMALS,
+        spaces=True,
+        marks=f"(?-i:{code})" if code in _WORD_CODES else code,
+    )
+    return currency, rate
+
+
+def _custom_store(text: str, market: Market | None) -> Store:
+    """One of OUTFIT_STORES: 'Uniqlo' (a store we know), or 'Reserved=reserved.com budget'."""
+    name, equals, rest = text.partition("=")
+    name = _clean(name)
+    if not equals:
+        store = find_store(name, market or US_MARKET)
+        if market and store in market.stores:
+            return store
+        if not store.domain.endswith(".com"):  # unknown, or another country's own site
+            raise ShopError(f"OUTFIT_STORES needs a website for {name}, like {name}=example.com")
+        return replace(store, search="")  # its search page is another country's
+    site, _, tier_word = _clean(rest).lower().partition(" ")
+    domain = re.sub(r"^(?:https?://)?(?:www\.)?", "", site).removesuffix("/")
+    tier = _TIER_WORDS.get(tier_word or "mid")
+    if not _store_key(name) or not _HOSTNAME.fullmatch(domain) or tier is None:
+        raise ShopError(
+            "OUTFIT_STORES entries should look like Name=example.com, with budget, mid or premium "
+            f"after it if you like, got '{_clean(text)}'"
+        )
+    return Store(name, domain, tier=tier, quality=tier + 1)
+
+
+def custom_market(country: str, stores: str = "", currency: str = "") -> Market | None:
+    """`market_for`, with the stores and currency from .env in place of the built-in ones.
+    Where there is no market, a half that isn't set comes from the US."""
+    market = market_for(country)
+    stores, currency = stores.strip(), currency.strip()
+    if not stores and not currency:
+        return market
+    custom = market or replace(US_MARKET, name=f"the country with code {country}")
+    if currency:
+        unit, rate = _custom_currency(currency)
+        custom = replace(custom, currency=unit, rate=rate)
+    if stores:
+        named = [_custom_store(s, market) for s in re.split(r"[,;\n]", stores) if s.strip()]
+        if not named:
+            raise ShopError(f"OUTFIT_STORES names no stores, got '{stores}'")
+        custom = replace(custom, stores=tuple({_store_key(s.name): s for s in named}.values()))
+    return custom
 
 
 # ---- what to buy -------------------------------------------------------------------------

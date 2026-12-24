@@ -72,6 +72,8 @@ class Config:
     tz: tzinfo | None = None  # None: the machine's timezone
     units: str = "us"  # how weather is shown: "us" or "metric"
     clock: str = "12"  # weather hour labels: "12" (8am) or "24" (08:00)
+    shop_stores: str = ""  # stores and currency for `outfit shop`, in place of the country's
+    shop_currency: str = ""
     serve_token: str = ""  # signs the phone in to `outfit serve`
     serve_cert: Path | None = None  # PEM certificate and key: `outfit serve` uses HTTPS
     serve_key: Path | None = None
@@ -179,6 +181,8 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         tz=_tz(env.get("OUTFIT_TZ", "")),
         units=_units(env.get("OUTFIT_UNITS", "")),
         clock=_clock(env.get("OUTFIT_CLOCK", "")),
+        shop_stores=env.get("OUTFIT_STORES", "").strip(),
+        shop_currency=env.get("OUTFIT_CURRENCY", "").strip(),
         serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
         serve_cert=_path(env.get("OUTFIT_SERVE_CERT"), root),
         serve_key=_path(env.get("OUTFIT_SERVE_KEY"), root),
