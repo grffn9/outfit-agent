@@ -457,6 +457,9 @@ included. The outfit page lists the events it was picked for under **On your cal
   expires after 10 minutes, so a callback that was forged, reused, started by someone else or
   cancelled saves nothing. Access tokens are refreshed when they expire, and **Disconnect**
   deletes the saved tokens (Google's are also revoked), so nothing more is imported.
+- A connected account starts with its main calendar only. **Choose calendars** lists every calendar
+  in that account; tick up to 20, such as Classes or a team calendar, and picks read just those.
+  If one of them later can't be read, the pick says so and still uses the rest.
 - **Add a private ICS link** takes the secret address your calendar publishes (`https://` or
   `webcal://`). **Upload a calendar file** takes an exported `.ics` file of up to 1 MB. Both are
   read with `icalendar` and `recurring-ical-events`; **Remove** stops imports.
@@ -473,7 +476,8 @@ and secret in `.env`:
 - **Google**: in Google Cloud console, enable the Google Calendar API, configure the consent
   screen with the `calendar.readonly` scope, and create an OAuth client of type "Web
   application" with the redirect URI `https://app.example.com/oauth/google/callback`. Set
-  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. While the consent screen is in "Testing", Google
+  ends each connection after 7 days; publish it to "In production" to keep them.
 - **Microsoft**: in Microsoft Entra admin center, register an app for "Accounts in any
   organizational directory and personal Microsoft accounts", add the Web redirect URI
   `https://app.example.com/oauth/microsoft/callback`, add the delegated Microsoft Graph
