@@ -389,6 +389,7 @@ the VPS the owner's profile can also give the app their own Claude, ChatGPT and 
   **Skip this day** keeps it from counting as worn (also for a day with no outfit), and
   **Wore something else?** logs what you actually had on instead (up to 60 days back). A day
   logged as worn is never replaced by a pick; change it with **Wore something else?**.
+  **Undo skip** puts a skipped pick back to picked, and an outfit you logged yourself back to worn.
 - A pick is only saved if the day and the items it chose are unchanged when it finishes: if you
   skip the day, log it or move a chosen item to the laundry while your provider is answering,
   nothing is overwritten and the page asks you to pick again.

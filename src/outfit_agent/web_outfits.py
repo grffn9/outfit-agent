@@ -641,8 +641,9 @@ class UserOutfits:
             raise OutfitError("Pick an outfit or log what you wore for this day instead.")
 
     def set_status(self, ref: str, status: str, now: datetime | None = None) -> OutfitEntry:
-        """Confirm an outfit as worn, skip it (it won't count as worn), or put it back, checked
-        and written in one transaction."""
+        """Confirm an outfit as worn, skip it (it won't count as worn), or put it back
+        ("planned"), checked and written in one transaction. A hand-logged outfit was never a
+        pick, so putting it back makes it worn again."""
         if status not in ("worn", "skipped", "planned"):
             raise OutfitError("Unknown outfit status.")
         if not _REF.fullmatch(ref or "") or not self.store.db_path.is_file():
@@ -659,7 +660,10 @@ class UserOutfits:
                 ).fetchone()
                 if row is None:  # never this user's, or replaced by a newer pick
                     raise OutfitNotFoundError(ref)
-                self._check_status(Closet._outfit(row), status, today)
+                outfit = Closet._outfit(row)
+                self._check_status(outfit, status, today)
+                if status == "planned" and outfit.kind == "manual":
+                    status = "worn"
                 conn.execute("UPDATE outfits SET status = ? WHERE id = ?", (status, row["id"]))
                 conn.commit()
             except BaseException:

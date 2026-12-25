@@ -489,10 +489,10 @@ class OutfitPages:
                 request, user, context, context.today(), error=e.message, status_code=e.status
             )
         if nxt == "history":
-            return self._redirect(f"/history?notice={status}")
+            return self._redirect(f"/history?notice={entry.status}")
         if nxt == "outfit":
-            return self._redirect(f"/outfits/{entry.ref}?notice={status}")
-        return self._redirect(self._day_url(entry.day, status))
+            return self._redirect(f"/outfits/{entry.ref}?notice={entry.status}")
+        return self._redirect(self._day_url(entry.day, entry.status))
 
     async def skip_day(self, request: Request) -> Response:
         """Skip a day by date, whether or not it has an outfit yet."""

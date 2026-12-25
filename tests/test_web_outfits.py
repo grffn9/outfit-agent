@@ -1051,6 +1051,42 @@ def test_a_confirmed_pick_can_be_undone(client, rsa_key, data_dir):
     assert "Undo worn" not in client.get(f"/outfits/{logged.ref}", headers=alice).text
 
 
+def test_undoing_a_skip_on_a_hand_logged_outfit_restores_worn(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    day = _today()
+    logged = _outfits(data_dir).log_worn(day, ["TOP-002", "BTM-001"])
+    for nxt, url in (
+        ("today", f"/today?date={day.isoformat()}&notice=worn"),
+        ("history", "/history?notice=worn"),
+        ("outfit", f"/outfits/{logged.ref}?notice=worn"),
+    ):
+        _post(client, alice, f"/outfits/{logged.ref}/skip", {"next": nxt})
+        assert _outfits(data_dir).for_day(day).status == "skipped"
+        assert "Undo skip" in client.get(f"/outfits/{logged.ref}", headers=alice).text
+        res = _post(client, alice, f"/outfits/{logged.ref}/unlog", {"next": nxt})
+        assert res.status_code == 303 and res.headers["location"] == url
+        assert _outfits(data_dir).for_day(day).status == "worn"
+        assert "Logged as worn." in client.get(url, headers=alice).text
+
+    res = _post(client, alice, "/today/pick", {"date": day.isoformat(), "again": "1"})
+    assert res.status_code == 409  # protected from a re-pick again
+    kept = _outfits(data_dir).for_day(day)
+    assert kept.ref == logged.ref and kept.outfit.items == ["TOP-002", "BTM-001"]
+
+
+def test_undoing_a_skip_on_a_generated_pick_goes_back_to_picked(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    _post(client, alice, "/today/pick", {"date": _today().isoformat()})
+    ref = _outfits(data_dir).for_day(_today()).ref
+    _post(client, alice, f"/outfits/{ref}/skip", {"next": "outfit"})
+    res = _post(client, alice, f"/outfits/{ref}/unlog", {"next": "outfit"})
+    assert res.status_code == 303 and res.headers["location"] == f"/outfits/{ref}?notice=planned"
+    assert _outfits(data_dir).for_day(_today()).status == "planned"
+    assert "Back to picked" in client.get(res.headers["location"], headers=alice).text
+
+
 # ---- morning claims and shutdown -----------------------------------------------------------------
 
 
