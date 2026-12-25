@@ -1143,6 +1143,30 @@ def test_a_morning_where_nothing_suits_is_retried_after_a_closet_change(data_dir
     assert _morning_row(data_dir)["done"] == 1
 
 
+def test_a_closet_change_during_a_morning_where_nothing_suits_is_retried(data_dir):
+    store = _storage(data_dir)
+    closet = UserCloset(store)
+    closet.add({"name": "Wool Coat", "category": "outerwear", "warmth": 4})
+    store.save_preferences(
+        {"location": "02108", "timezone": "America/New_York", "morning_time": "07:00"}
+    )
+    warm = FakeWeather(temp=85)  # no coat weather, and nothing else to wear
+    now = _at(8)
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+
+    def adding_weather(url: str, params: dict | None = None):
+        if not warm.urls:  # the first request: added while the pick waits for the weather
+            closet.add({"name": "Linen Shirt", "category": "top", "warmth": 1})
+        return warm(url, params)
+
+    outfits = _outfits(data_dir, weather_get=adding_weather)
+    assert outfits.ensure_morning(now) is None  # the pick had already read the closet
+    assert _morning_row(data_dir)["done"] == 2
+    assert outfits.morning_due(now) == day  # the new shirt is worth another try at once
+    entry = outfits.ensure_morning(now)
+    assert entry is not None and entry.outfit.items == ["TOP-001"]
+
+
 def test_a_morning_where_nothing_suits_is_retried_after_the_cooldown(data_dir):
     store = _storage(data_dir)
     UserCloset(store).add({"name": "Wool Coat", "category": "outerwear", "warmth": 4})
