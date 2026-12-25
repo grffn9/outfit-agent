@@ -199,6 +199,31 @@ def test_env_with_bom_and_bad_timezone(tmp_path):
     assert cfg.tz == EASTERN and cfg.calendars == ["C:/My Cals/a.ics", "https://x/y"]
 
 
+def test_relative_calendar_paths_start_at_the_project(tmp_path, monkeypatch):
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (project / "data").mkdir(parents=True)
+    elsewhere.mkdir()
+    feed = Path(__file__).parent / "fixtures" / "school.ics"
+    (project / "data" / "my school.ics").write_bytes(feed.read_bytes())
+    monkeypatch.chdir(elsewhere)
+    cfg = config.load_config(project, {"OUTFIT_CALENDARS": "data/my school.ics"})
+    problems = []
+    assert events.day_events(cfg.calendars, TUE, warn=problems.append, tz=EASTERN)
+    assert problems == []
+
+
+def test_calendar_links_absolute_and_home_paths_are_unchanged(tmp_path):
+    entries = [
+        "https://cal.example.com/a.ics",
+        "WEBCAL://cal.example.com/b.ics",
+        str(tmp_path / "c.ics"),
+        "C:/My Cals/d.ics",
+        "~/e.ics",
+    ]
+    cfg = config.load_config(tmp_path, {"OUTFIT_CALENDARS": ",".join(entries)})
+    assert cfg.calendars == entries
+
+
 # ---- closet data -------------------------------------------------------------------------
 
 

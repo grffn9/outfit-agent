@@ -73,7 +73,7 @@ passed to the CLIs, so `claude` keeps using your login. A key exported in your s
 ### Calendars
 
 `OUTFIT_CALENDARS` takes one or more private ICS links (or local `.ics` files). They are
-secrets, so they live only in `.env`.
+secrets, so they live only in `.env`. A relative file path starts at the folder `.env` is in.
 
 - **Outlook.com / Microsoft 365**: Settings > Calendar > Shared calendars > Publish a calendar
   > pick "Can view all details" > copy the ICS link. (Some school tenants turn publishing off.)
