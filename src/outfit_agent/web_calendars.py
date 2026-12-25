@@ -15,7 +15,8 @@ user's database (forged, expired, used already, or started by someone else) is r
 read-only scopes are requested: `calendar.readonly` from Google and `Calendars.Read` (plus
 `offline_access` for a refresh token) from Microsoft. Access tokens are refreshed when they are
 about to expire or a calendar API answers 401; disconnecting deletes the tokens (and asks Google
-to revoke them), so nothing is imported afterwards.
+to revoke them, unless another connection may use the same account), so nothing is imported
+afterwards.
 
 A connected account reads its main calendar until its owner chooses which of its calendars count
 (`list_calendars`, `choose_calendars`). The choice is stored encrypted next to the tokens, and
@@ -126,6 +127,10 @@ class OAuthStateError(ValueError):
 
 class OAuthError(RuntimeError):
     """The provider refused or couldn't be reached; the message names no secret."""
+
+
+class ConnectionEndedError(OAuthError):
+    """The saved connection no longer works; only connecting again helps."""
 
 
 class ApiStatusError(OAuthError):
@@ -877,7 +882,9 @@ class UserCalendars:
             code = answer.get("error", "") if isinstance(answer, dict) else ""
             log.info("%s token request refused: HTTP %s %s", spec.label, status, _word(code))
             if code == "invalid_grant":
-                raise OAuthError(f"{spec.label} no longer accepts this connection; connect again.")
+                raise ConnectionEndedError(
+                    f"{spec.label} no longer accepts this connection; connect again."
+                )
             raise OAuthError(f"{spec.label} didn't accept the sign-in (HTTP {status}).")
         return answer
 
@@ -963,7 +970,7 @@ class UserCalendars:
             if tokens["access_token"] != stale and tokens.get("expires_at", 0) > clock.time():
                 return tokens
             if not tokens.get("refresh_token"):
-                raise OAuthError("The connection has expired; connect again.")
+                raise ConnectionEndedError("The connection has expired; connect again.")
             client = self.client(provider)
             form = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
             if provider == MICROSOFT:
@@ -1141,9 +1148,14 @@ class UserCalendars:
 
     def remove(self, source_id: str) -> CalendarSource:
         """Delete a source and its secrets so nothing more is imported from it. A Google
-        connection's token is also revoked (best effort)."""
-        if not SOURCE_ID.fullmatch(source_id or "") or not self.store.db_path.is_file():
-            raise CalendarNotFoundError(source_id)
+        connection's token is also revoked (best effort), unless another connection uses, or may
+        use, the same account: Google would end that one too."""
+        account = ""  # unknown
+        if self.get(source_id).kind == GOOGLE and self._google_ids(besides=source_id):
+            try:
+                account = self._google_account(source_id)  # asked while its token is still here
+            except (OAuthError, CalendarNotFoundError, ValueError):
+                pass  # it is removed all the same
         conn = self._connect()
         try:
             row = self._row(conn, source_id)
@@ -1161,9 +1173,36 @@ class UserCalendars:
         finally:
             conn.close()
         if secret_text:
-            self._revoke_google(secret_text)
+            if self._google_account_in_use(account):
+                log.info("Google token not revoked: another connection may use its account")
+            else:
+                self._revoke_google(secret_text)
         log.info("Calendar source removed (%s)", view.kind)
         return view
+
+    def _google_ids(self, besides: str = "") -> list[str]:
+        return [s.id for s in self.sources() if s.kind == GOOGLE and s.id != besides]
+
+    def _google_account(self, source_id: str) -> str:
+        """The ID of a Google connection's main calendar, which is the same for every connection
+        to that account; empty when Google doesn't say. It is private: never log it."""
+        return next((c.id for c in self.list_calendars(source_id) if c.main), "")
+
+    def _google_account_in_use(self, account: str) -> bool:
+        """Whether revoking a removed connection to `account` (empty = unknown) could end one of
+        the remaining Google connections. When in doubt, it could."""
+        for source_id in self._google_ids():
+            if not account:
+                return True
+            try:
+                other = self._google_account(source_id)
+            except (ConnectionEndedError, CalendarNotFoundError):
+                continue  # nothing left to end
+            except (OAuthError, ValueError):
+                return True
+            if other in ("", account):
+                return True
+        return False
 
     def _revoke_google(self, secret_text: str) -> None:
         try:

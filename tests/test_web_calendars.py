@@ -105,12 +105,14 @@ class FakeCalendarNet:
         self.rotate = False  # each refresh token works once and is replaced, as Microsoft may do
         self.token_lock = threading.Lock()  # the provider spends a refresh token only once
         self.revoked: list[str] = []
+        self.accounts: dict[str, str] = {}  # token -> main calendar ID; a code "as:<ID>" sets it
         self.events: list[dict] = [{"title": "Design Review", "hour": 15, "where": "Studio 2"}]
         # the account's other calendars, by ID: name, events and optionally the status to answer
         self.others: dict[str, dict] = {}
         self.page_size = 100
         self.next_link = ""  # a next-page link to send instead of Graph's own
         self.unreachable = False
+        self.list_status = 200  # what the calendar list answers
         self.log_urls = False  # log each URL, as careless code might
 
     def __call__(self, url: str, *, method: str = "GET", headers=None, data=None, **_: object):
@@ -126,6 +128,10 @@ class FakeCalendarNet:
             return self._token(form)
         if parts.path.endswith("/revoke"):
             self.revoked.append(form.get("token", ""))
+            account = self.accounts.get(form.get("token", ""))
+            for token in [t for t, a in self.accounts.items() if a == account]:
+                self.valid.discard(token)  # Google ends every token of the account
+                self.refresh_tokens.discard(token)
             return 200, b"{}"
         if host in ("www.googleapis.com", "graph.microsoft.com"):
             token = (headers or {}).get("Authorization", "").removeprefix("Bearer ")
@@ -133,7 +139,9 @@ class FakeCalendarNet:
                 return 401, b'{"error": "expired"}'
             query = dict(urllib.parse.parse_qsl(parts.query))
             if parts.path.endswith(("/calendarList", "/me/calendars")):
-                return self._list(host, query)
+                if self.list_status != 200:
+                    return self.list_status, b"{}"
+                return self._list(host, query, self.accounts[token])
             events = self.events
             found = re.search(r"/calendars/([^/]+)/(?:events|calendarView)$", parts.path)
             if found and found[1] != "primary":
@@ -179,8 +187,8 @@ class FakeCalendarNet:
             return 200, self.feeds[url].encode()
         return 404, b"not found"
 
-    def _list(self, host: str, query: dict) -> tuple[int, bytes]:
-        rows = [("main-id", "Personal", True)]
+    def _list(self, host: str, query: dict, account: str) -> tuple[int, bytes]:
+        rows = [(account, "Personal", True)]
         rows += [(cid, c["name"], False) for cid, c in self.others.items()]
         at = int(query.get("pageToken") or query.get("$skip") or 0)
         page, more = rows[at : at + self.page_size], at + self.page_size < len(rows)
@@ -204,6 +212,9 @@ class FakeCalendarNet:
             access, refresh = f"ya29.access-{self.issued}-xyz", f"1//refresh-{self.issued}-xyz"
             self.valid.add(access)
             self.refresh_tokens.add(refresh)
+            code = form.get("code", "")
+            account = code.removeprefix("as:") if code.startswith("as:") else "main-id"
+            self.accounts[access] = self.accounts[refresh] = account
             body = {"access_token": access, "refresh_token": refresh, "expires_in": self.ttl}
             return 200, json.dumps(body).encode()
         if form.get("grant_type") == "refresh_token":
@@ -213,11 +224,13 @@ class FakeCalendarNet:
                 self.refreshes += 1
                 access = f"ya29.refreshed-{self.refreshes}-xyz"
                 self.valid.add(access)
+                account = self.accounts[access] = self.accounts[form["refresh_token"]]
                 body = {"access_token": access, "expires_in": 3600}
                 if self.rotate:
                     self.refresh_tokens.remove(form["refresh_token"])
                     body["refresh_token"] = f"1//rotated-{self.refreshes}-xyz"
                     self.refresh_tokens.add(body["refresh_token"])
+                    self.accounts[body["refresh_token"]] = account
             return 200, json.dumps(body).encode()
         return 400, b'{"error": "unsupported_grant_type"}'
 
@@ -609,6 +622,59 @@ def test_disconnect_revokes_and_stops_imports(client, rsa_key, net, data_dir):
     assert len(net.api_calls()) == before
 
 
+ACCOUNT, OTHER_ACCOUNT = "as:me@school.example", "as:me@home.example"
+
+
+def test_disconnect_keeps_another_connection_to_the_same_google_account(data_dir, net, caplog):
+    cals, first = _linked(data_dir, net, code=ACCOUNT)
+    _, second = _linked(data_dir, net, code=ACCOUNT)
+    with caplog.at_level(logging.DEBUG, logger="outfit_agent"):
+        cals.remove(first)
+    assert net.revoked == []
+    assert _titles(cals) == ["Design Review"] and cals.get(second).status == "ok"
+    assert "me@school.example" not in caplog.text
+    assert not _disk_has(data_dir, "me@school.example")
+    cals.remove(second)  # the last one
+    assert net.revoked == ["1//refresh-2-xyz"]
+
+
+def test_disconnect_revokes_when_the_other_connection_is_another_google_account(data_dir, net):
+    cals, first = _linked(data_dir, net, code=ACCOUNT)
+    _linked(data_dir, net, code=OTHER_ACCOUNT)
+    cals.remove(first)
+    assert net.revoked == ["1//refresh-1-xyz"]
+    assert _titles(cals) == ["Design Review"]
+
+
+def test_disconnect_with_only_a_microsoft_connection_left_still_revokes(data_dir, net):
+    cals, first = _linked(data_dir, net)
+    _linked(data_dir, net, "microsoft")
+    cals.remove(first)
+    assert net.revoked == ["1//refresh-1-xyz"]
+
+
+def test_disconnect_does_not_revoke_when_the_accounts_cannot_be_compared(data_dir, net):
+    cals, first = _linked(data_dir, net, code=ACCOUNT)
+    _, second = _linked(data_dir, net, code=OTHER_ACCOUNT)
+    net.list_status = 503
+    cals.remove(first)
+    assert net.revoked == [] and [s.id for s in cals.sources()] == [second]
+    assert not _disk_has(data_dir, "refresh-1-xyz")
+
+
+def test_a_dead_connection_neither_ends_a_working_one_nor_stops_its_revocation(data_dir, net):
+    cals, dead = _linked(data_dir, net, code=ACCOUNT)
+    _, other_dead = _linked(data_dir, net, code=OTHER_ACCOUNT)
+    net.valid.clear()
+    net.refresh_tokens.clear()  # both have to be connected again
+    _, working = _linked(data_dir, net, code=ACCOUNT)
+    cals.remove(dead)  # which account it was can't be asked any more
+    assert net.revoked == [] and cals.list_calendars(working)
+    cals.remove(working)  # revoking can't hurt the connection that no longer works
+    assert net.revoked == ["1//refresh-3-xyz"]
+    assert [s.id for s in cals.sources()] == [other_dead]
+
+
 # ---- choosing calendars ----------------------------------------------------------------------
 
 CLASSES = "classes#1/x@group.calendar.example"  # needs escaping in a URL path
@@ -618,12 +684,12 @@ def _other(name: str, title: str, hour: int = 9, **extra: object) -> dict:
     return {"name": name, "events": [{"title": title, "hour": hour, "where": ""}], **extra}
 
 
-def _linked(data_dir: Path, net: FakeCalendarNet, provider: str = "google"):
+def _linked(data_dir: Path, net: FakeCalendarNet, provider: str = "google", code: str = "code"):
     """A user's calendars with one connected account: (calendars, source ID)."""
     cals = _calendars(data_dir, net)
     url = cals.start_oauth(provider, f"{ORIGIN}/oauth/{provider}/callback")
     state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
-    return cals, cals.finish_oauth(provider, state, "code").id
+    return cals, cals.finish_oauth(provider, state, code).id
 
 
 def _titles(cals) -> list[str]:

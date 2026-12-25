@@ -462,7 +462,9 @@ included. The outfit page lists the events it was picked for under **On your cal
   Microsoft. The flow uses PKCE and a one-time `state` that is stored for your account only and
   expires after 10 minutes, so a callback that was forged, reused, started by someone else or
   cancelled saves nothing. Access tokens are refreshed when they expire, and **Disconnect**
-  deletes the saved tokens (Google's are also revoked), so nothing more is imported.
+  deletes the saved tokens, so nothing more is imported. Google's are also revoked, unless another
+  of your connections uses the same Google account (or the app can't tell), because Google would
+  end that one too.
 - A connected account starts with its main calendar only. **Choose calendars** lists every calendar
   in that account; tick up to 20, such as Classes or a team calendar, and picks read just those.
   If one of them later can't be read, the pick says so and still uses the rest.
