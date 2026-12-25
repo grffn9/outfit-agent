@@ -25,7 +25,7 @@ from starlette.testclient import TestClient
 
 from outfit_agent import web, web_calendars
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
-from outfit_agent.events import Event
+from outfit_agent.events import Event, parse_events
 from outfit_agent.http import FetchError
 from outfit_agent.recommend import Context, context_lines
 from outfit_agent.secrets_box import SecretBox
@@ -714,6 +714,55 @@ def test_graph_events_read_their_time_zone_and_skip_cancelled():
     events = graph_events(answer, date(2026, 12, 14), UTC)
     assert [(e.title, e.location) for e in events] == [("Workshop", "Office"), ("Offsite", "")]
     assert events[0].start.hour == 19  # 14:00 in New York is 19:00 UTC
+
+
+def _google_answer(start: str, end: str) -> dict:
+    return {"items": [{"summary": "Night", "start": {"dateTime": start}, "end": {"dateTime": end}}]}
+
+
+def _graph_answer(start: str, end: str) -> dict:
+    zone = "America/New_York"
+    return {
+        "value": [
+            {
+                "subject": "Night",
+                "start": {"dateTime": start[:19], "timeZone": zone},
+                "end": {"dateTime": end[:19], "timeZone": zone},
+            }
+        ]
+    }
+
+
+def _ics_text(start: str, end: str) -> str:
+    begin, finish = (re.sub("[-:]", "", t[:19]) for t in (start, end))
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:night\r\n"
+        f"SUMMARY:Night\r\nDTSTART;TZID=America/New_York:{begin}\r\n"
+        f"DTEND;TZID=America/New_York:{finish}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+
+@pytest.mark.parametrize("source", ["google", "microsoft", "ics"])
+@pytest.mark.parametrize(
+    "start, end, shown",
+    [
+        ("2026-12-13T21:00:00-05:00", "2026-12-14T01:00:00-05:00", False),
+        ("2026-12-13T21:00:00-05:00", "2026-12-14T06:00:00-05:00", False),
+        ("2026-12-13T21:00:00-05:00", "2026-12-14T06:01:00-05:00", True),
+        ("2026-12-12T09:00:00-05:00", "2026-12-15T17:00:00-05:00", True),
+        ("2026-12-14T00:00:00-05:00", "2026-12-14T01:00:00-05:00", True),
+    ],
+    ids=["party", "ends-at-six", "ends-after-six", "still-running", "starts-at-midnight"],
+)
+def test_every_source_skips_only_the_tail_of_last_nights_late_event(source, start, end, shown):
+    day, tz = date(2026, 12, 14), ZoneInfo("America/New_York")
+    if source == "google":
+        events = google_events(_google_answer(start, end), day, tz)
+    elif source == "microsoft":
+        events = graph_events(_graph_answer(start, end), day, tz)
+    else:
+        events = parse_events(_ics_text(start, end), day, day + timedelta(days=1), tz)
+    assert [e.title for e in events] == (["Night"] if shown else [])
 
 
 def test_calendar_text_is_cleaned_to_short_single_lines():
