@@ -326,7 +326,7 @@ other route, so only a signed-in user's browser can reach them.
 Set both halves of a pair or neither: setting only one stops startup. Restart with
 `docker compose up -d`. Tokens users connect are encrypted with `APP_SECRET_KEY` in their own
 database on the named volume, and **Disconnect** on `/calendars` deletes them (Google's are also
-revoked).
+revoked, unless another of the person's connections uses, or may use, the same Google account).
 
 ## 6. AI profiles (optional)
 
