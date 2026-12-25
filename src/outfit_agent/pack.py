@@ -143,9 +143,12 @@ def check_plan(answer: object, trip: Trip, allowed: dict[str, Item]) -> TripPlan
     if not isinstance(answer, dict):
         raise SuggestionError("answer is not a JSON object")
     pack, travel = _ids(answer.get("pack")), _ids(answer.get("wear_travel"))
+    answer_days = answer.get("days")
+    if answer_days is not None and not isinstance(answer_days, list):
+        raise SuggestionError('"days" is not a list')
     days = []
     trip_days = {d.isoformat() for d in trip.dates()}
-    for d in answer.get("days") or []:
+    for d in answer_days or []:
         if not isinstance(d, dict) or str(d.get("date")) not in trip_days:
             continue
         days.append(TripDay(str(d["date"]), _ids(d.get("items")), str(d.get("note") or "")))

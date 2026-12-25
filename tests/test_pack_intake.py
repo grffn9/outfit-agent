@@ -47,6 +47,25 @@ def test_trip_plan_brings_anything_worn_on_a_trip_day(stocked):
         check_plan({"pack": ["TOP-999"]}, trip(), allowed)
 
 
+@pytest.mark.parametrize("days", [3, True, "2026-12-18", {"date": "2026-12-18"}, 0])
+def test_trip_plan_rejects_days_that_are_not_a_list(stocked, days):
+    allowed = {i.id: i for i in stocked.items()}
+    with pytest.raises(SuggestionError, match="days"):
+        check_plan({"pack": ["TOP-001"], "days": days}, trip(), allowed)
+
+
+def test_trip_plan_with_malformed_days_retries_then_uses_the_rules(stocked):
+    bad = {"pack": ["TOP-001"], "days": 3}
+    good = {"pack": ["TOP-001"], "days": []}
+    chain = FakeChain(bad, good)
+    plan = plan_trip(trip(), stocked.items(), [], chain)
+    assert plan.pack == ["TOP-001"] and plan.source != "rules"
+    assert len(chain.prompts) == 2 and "days" in plan.warnings[0]
+
+    plan = plan_trip(trip(), stocked.items(), [], FakeChain(bad, bad))
+    assert plan.source == "rules" and plan.days and len(plan.warnings) == 2
+
+
 def test_trip_prompt_has_each_day_and_the_plans(stocked):
     chain = FakeChain({"pack": ["TOP-001", "BTM-001", "SHO-001"]}, name="copilot")
     plan = plan_trip(trip(plans="ski Saturday", carry_on=True), stocked.items(), [], chain)
