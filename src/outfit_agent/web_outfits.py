@@ -7,7 +7,8 @@ variety rules read the same history the CLI writes. `web_outfits` adds what the 
 - a random `ref` (16 hex characters) per outfit for its URL, so another user's outfit is simply
   not found (404), even though both databases number outfits 1, 2, 3, ...;
 - how the outfit was made (morning, on demand, re-pick, from items with you, logged by hand);
-- the note shown when the offline rules picked it, and the weather line it was picked for;
+- the notes shown with it (the offline rules picked it, a calendar couldn't be read), encrypted
+  because they can name a calendar account, and the weather line it was picked for;
 - the day's calendar events it was picked for, as display lines.
 
 Picks read the day's events from the user's own calendars (`web_calendars`): private ICS links,
@@ -64,7 +65,7 @@ from .events import Event, active_hours
 from .http import FetchError
 from .items import STATUSES, Item
 from .recommend import Suggestion, SuggestionError, suggest
-from .secrets_box import SecretRedactingFilter
+from .secrets_box import TOKEN_PREFIX, SecretError, SecretRedactingFilter
 from .web_ai import ProviderCatalog, UserCredential, user_chain
 from .web_calendars import Calendars, DayEvents, UserCalendars, fetch
 from .web_store import UserContext, UserStorage, WebStorage, user_dir_name
@@ -448,7 +449,7 @@ class UserOutfits:
                 outfit=Closet._outfit(row),
                 ref=row["web_ref"],
                 origin=row["web_origin"] or "",
-                note=row["web_note"] or "",
+                note=self._open_note(row["web_note"] or "", row["web_ref"]),
                 weather=row["web_weather"] or "",
                 created=row["web_created"] or "",
                 occasion=row["web_occasion"] or "",
@@ -506,6 +507,21 @@ class UserOutfits:
         ).fetchall()
         return tuple((row["id"], row["status"]) for row in rows)
 
+    def _note_aad(self, ref: str) -> str:
+        return f"{self.owner}:outfit_note:{ref}"
+
+    def _seal_note(self, note: str, ref: str) -> str:
+        return self.store.crypto.encrypt(note, context=self._note_aad(ref)) if note else ""
+
+    def _open_note(self, saved: str, ref: str) -> str:
+        """An outfit's saved note; ones from before notes were encrypted are plain text."""
+        if not saved.startswith(TOKEN_PREFIX):
+            return saved
+        try:
+            return self.store.crypto.decrypt(saved, context=self._note_aad(ref))
+        except SecretError:  # saved with a different APP_SECRET_KEY
+            return ""
+
     def _insert(
         self,
         conn: sqlite3.Connection,
@@ -548,7 +564,7 @@ class UserOutfits:
                 self.owner,
                 ref,
                 origin,
-                note,
+                self._seal_note(note, ref),
                 weather_line,
                 occasion,
                 json.dumps(list(events)),
@@ -641,8 +657,9 @@ class UserOutfits:
             raise OutfitError("Pick an outfit or log what you wore for this day instead.")
 
     def set_status(self, ref: str, status: str, now: datetime | None = None) -> OutfitEntry:
-        """Confirm an outfit as worn, skip it (it won't count as worn), or put it back, checked
-        and written in one transaction."""
+        """Confirm an outfit as worn, skip it (it won't count as worn), or put it back
+        ("planned"), checked and written in one transaction. A hand-logged outfit was never a
+        pick, so putting it back makes it worn again."""
         if status not in ("worn", "skipped", "planned"):
             raise OutfitError("Unknown outfit status.")
         if not _REF.fullmatch(ref or "") or not self.store.db_path.is_file():
@@ -659,7 +676,10 @@ class UserOutfits:
                 ).fetchone()
                 if row is None:  # never this user's, or replaced by a newer pick
                     raise OutfitNotFoundError(ref)
-                self._check_status(Closet._outfit(row), status, today)
+                outfit = Closet._outfit(row)
+                self._check_status(outfit, status, today)
+                if status == "planned" and outfit.kind == "manual":
+                    status = "worn"
                 conn.execute("UPDATE outfits SET status = ? WHERE id = ?", (status, row["id"]))
                 conn.commit()
             except BaseException:
@@ -755,7 +775,7 @@ class UserOutfits:
         return note or NO_KEY_NOTE
 
     def _place(self, context: UserContext) -> weather.Place:
-        key = f"geo:{context.country}:{context.location.lower()}"
+        key = weather.place_key(context.location, context.country, country_only=True)
         with self._db() as closet:
             cached = closet.cache_get(key)
         if cached:
@@ -1041,7 +1061,7 @@ class UserOutfits:
                 conn.execute(
                     "INSERT OR REPLACE INTO web_morning_runs "
                     "(owner, day, created, token, lease_until, done, closet) "
-                    "VALUES (?, ?, ?, ?, ?, ?, '')",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         self.owner,
                         day.isoformat(),
@@ -1049,6 +1069,7 @@ class UserOutfits:
                         token,
                         _later(MORNING_LEASE),
                         RUNNING,
+                        self._closet_mark(conn),  # before the pick reads the closet
                     ),
                 )
                 conn.commit()
@@ -1091,8 +1112,8 @@ class UserOutfits:
 
     def _end_claim(self, day: date, token: str, *, outcome: str) -> None:
         """'done' (the day has an outfit), 'nothing' (nothing suited: retry after
-        `MORNING_RETRY` or a closet change), 'wait' (for the AI profile; the next pass tries) or
-        'retry' (let it go; the next pass tries)."""
+        `MORNING_RETRY` or once the closet differs from when the claim was taken), 'wait' (for
+        the AI profile; the next pass tries) or 'retry' (let it go; the next pass tries)."""
         with self._db() as closet:
             conn = closet.conn
             key = (self.owner, day.isoformat(), token, RUNNING)
@@ -1104,9 +1125,9 @@ class UserOutfits:
                 )
             elif outcome == "nothing":
                 conn.execute(
-                    "UPDATE web_morning_runs SET done = ?, lease_until = ?, closet = ? "
+                    "UPDATE web_morning_runs SET done = ?, lease_until = ? "
                     "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
-                    (NOTHING_SUITED, _later(MORNING_RETRY), self._closet_mark(conn), *key),
+                    (NOTHING_SUITED, _later(MORNING_RETRY), *key),
                 )
             elif outcome == "wait":
                 conn.execute(

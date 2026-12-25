@@ -574,6 +574,16 @@ def source_text(source: str) -> str:
     return "your plans" if source == PLANS else f"your {source} key"
 
 
+MAX_KEY = 4096
+# Printable ASCII without spaces: anything else can't be sent as a key in a request header. The
+# keys page and the AI profile client both use this.
+_KEY_CHARS = re.compile(r"[\x21-\x7e]+")
+
+
+def usable_key(key: str) -> bool:
+    return len(key) <= MAX_KEY and _KEY_CHARS.fullmatch(key) is not None
+
+
 @dataclass(frozen=True)
 class UserCredential:
     """One of a signed-in user's decrypted provider keys, in their fallback order."""

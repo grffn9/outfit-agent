@@ -186,6 +186,7 @@ def proposal(fields: dict, new_id: str | None) -> str:
         "waterproof",
         "care",
         "notes",
+        "status",
     )
     rows = []
     for key in order:

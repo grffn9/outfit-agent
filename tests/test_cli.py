@@ -1,6 +1,8 @@
 """End to end through `outfit ...` with a temporary closet; no network or LLM calls."""
 
+import sqlite3
 import ssl
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -291,6 +293,31 @@ def test_with_only_my_items(home, capsys):
     }
 
 
+@pytest.mark.parametrize("days", ["999999999", "-999999999", "9999999999999"])
+def test_history_days_out_of_range_is_an_error(home, capsys, days):
+    code, out, err = run(capsys, "history", "--days", days)
+    assert code == 1 and not out
+    assert err.startswith("error: ") and "--days" in err
+
+
+def test_a_locked_closet_is_an_error(home, capsys, monkeypatch):
+    class ImpatientCloset(Closet):
+        """Fails at once on a lock instead of waiting out SQLite's 5 seconds."""
+
+        def __init__(self, path):
+            super().__init__(path)
+            self.conn.execute("PRAGMA busy_timeout = 0")
+
+    monkeypatch.setattr(cli, "Closet", ImpatientCloset)
+    other = sqlite3.connect(home / "data" / "closet.db")
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        code, _, err = run(capsys, "wore", "TOP-001")
+    finally:
+        other.close()
+    assert code == 1 and err == "error: database is locked\n"
+
+
 def test_statuses_and_errors(home, capsys):
     assert run(capsys, "status", "laundry", "TOP-001", "TOP-002")[0] == 0
     _, out, _ = run(capsys, "items", "--category", "top")
@@ -332,6 +359,99 @@ def test_add_with_review_and_edit(home, capsys, monkeypatch, tmp_path):
         ["BTM-004-1.jpg"],
     )
     assert (home / "data" / "photos" / "BTM-004-1.jpg").exists()
+
+
+SHELL_ANSWER = {
+    "name": "Navy rain shell",
+    "category": "outerwear",
+    "brand": "REI",
+    "colors": ["navy"],
+    "warmth": 2,
+    "formality": 2,
+    "waterproof": True,
+    "match_id": "OUT-001",
+}
+
+
+@pytest.fixture
+def add_to_shell(home, capsys, monkeypatch):
+    """Run `outfit add` with a description the model matches to OUT-001, giving `answers` at
+    the prompts; returns the exit code, output, errors and the item as saved afterwards."""
+
+    def add(*argv, answers=(), before=None, **model):
+        closet = Closet(home / "data" / "closet.db")
+        closet.update("OUT-001", {"size": "M", "notes": "tight hood"} | (before or {}))
+        closet.close()
+        chain = FakeChain(SHELL_ANSWER | model)
+        monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+        replies = iter(answers)
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+        code, out, err = run(capsys, "add", "--text", "my rain shell", *argv)
+        closet = Closet(home / "data" / "closet.db")
+        item = closet.get("OUT-001")
+        closet.close()
+        return code, out, err, item
+
+    return add
+
+
+def test_add_updates_a_match_with_the_set_fields(add_to_shell):
+    sets = ("waterproof=no", "status=laundry", "size=", "colors=", "notes=")
+    code, out, err, item = add_to_shell("--yes", *(a for s in sets for a in ("--set", s)))
+    assert code == 0, err
+    assert "Updated OUT-001" in out and "status     laundry" in out
+    assert (item.waterproof, item.status, item.size, item.colors, item.notes) == (
+        False,
+        "laundry",
+        "",
+        [],
+        "",
+    )
+    assert item.brand == "REI"
+
+
+def test_add_updates_a_match_with_fields_typed_at_the_edit_prompt(add_to_shell):
+    answers = ["e", "waterproof=no", "status=away", "", "e", "size=", "", "u"]
+    code, _, err, item = add_to_shell("--set", "status=laundry", answers=answers)
+    assert code == 0, err
+    assert (item.waterproof, item.status, item.size) == (False, "away", "")
+
+
+def test_add_keeps_a_matched_item_from_false_empty_and_status_guesses(add_to_shell):
+    guesses = {"waterproof": False, "size": "", "colors": [], "status": "retired"}
+    code, _, err, item = add_to_shell(
+        "--yes", "--set", "notes=runs large", before={"colors": ["navy"]}, category="top", **guesses
+    )
+    assert code == 0, err
+    assert (item.waterproof, item.size, item.colors) == (True, "M", ["navy"])
+    assert (item.status, item.category) == ("available", "outerwear")
+    assert item.notes == "tight hood; runs large"
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [("category=top", "changing an item's category"), ("name=", "an item needs a name")],
+)
+def test_add_refuses_an_edit_the_matched_item_cannot_take(add_to_shell, field, message):
+    code, out, err, item = add_to_shell("--yes", "--set", field)
+    assert code == 1 and message in err and "Updated" not in out
+    assert (item.name, item.category, item.brand) == ("Navy rain shell", "outerwear", "")
+
+
+def test_add_asks_again_for_a_blank_name_typed_at_the_edit_prompt(add_to_shell):
+    code, out, err, item = add_to_shell(answers=["e", "name=", "size=L", "", "u"])
+    assert code == 0, err
+    assert "an item needs a name" in out
+    assert (item.name, item.size) == ("Navy rain shell", "L")
+
+
+@pytest.mark.parametrize("blank", ["name=", "name=   "])
+def test_edit_refuses_a_blank_name(home, capsys, blank):
+    code, _, err = run(capsys, "edit", "TOP-001", blank, "size=XL")
+    assert code == 1 and "an item needs a name" in err
+    with closing(Closet(home / "data" / "closet.db")) as closet:
+        item = closet.get("TOP-001")
+    assert item.name and item.size != "XL"
 
 
 def test_add_without_llm_needs_name_and_category(home, capsys):
@@ -389,6 +509,20 @@ def test_pack_offline(home, capsys, monkeypatch):
     assert code == 0, err
     assert "# Packing for Springfield, MA" in out and "Day by day:" in out
     assert list((home / "data" / "trips").glob("2026-12-18-*.md"))
+
+
+def test_pack_says_which_days_have_no_weather(home, capsys, monkeypatch):
+    def trip_weather(place, start, end, today, units="us"):
+        return [weather.DayWeather("2026-12-18", 32, 50, 23, 41, 80, 0.5, 1.0, 20, None, "rain")]
+
+    monkeypatch.setattr(weather, "trip_weather", trip_weather)
+    pack = ("pack", "Burlington, VT", "--from", "2026-12-18", "--no-llm", "--to")
+    code, out, err = run(capsys, *pack, "2026-12-20")
+    assert code == 0, err
+    assert "warning: no weather for Dec 19 to Dec 20; planning those days without it" in err
+    assert "Fri Dec 18: 32-50°F" in out
+    code, _, err = run(capsys, *pack, "2026-12-18")
+    assert code == 0 and "no weather for" not in err
 
 
 def test_today_with_a_style_is_shown_and_saved(home, capsys):

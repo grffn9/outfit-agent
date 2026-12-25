@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import tzinfo
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .llm import API_KEY_VARS, DEFAULT_CHAIN
@@ -72,6 +72,8 @@ class Config:
     tz: tzinfo | None = None  # None: the machine's timezone
     units: str = "us"  # how weather is shown: "us" or "metric"
     clock: str = "12"  # weather hour labels: "12" (8am) or "24" (08:00)
+    shop_stores: str = ""  # stores and currency for `outfit shop`, in place of the country's
+    shop_currency: str = ""
     serve_token: str = ""  # signs the phone in to `outfit serve`
     serve_cert: Path | None = None  # PEM certificate and key: `outfit serve` uses HTTPS
     serve_key: Path | None = None
@@ -152,6 +154,14 @@ def split_calendars(text: str) -> list[str]:
     return out
 
 
+def _calendar(entry: str, root: Path) -> str:
+    """A calendar entry with a relative path started at the project; links, absolute paths
+    (a Windows one counts on any system) and ~ paths are unchanged."""
+    if "://" in entry or entry.startswith("~") or PureWindowsPath(entry).is_absolute():
+        return entry
+    return str(root / entry)  # an absolute entry replaces the root
+
+
 def load_config(root: Path | None = None, env: dict | None = None) -> Config:
     root = root or project_root()
     file_keys: dict[str, str] = {}
@@ -159,7 +169,7 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         file_keys = load_env(root / ".env")
         env = dict(os.environ)
     data = Path(env.get("OUTFIT_DATA") or "data").expanduser()
-    calendars = split_calendars(env.get("OUTFIT_CALENDARS", ""))
+    entries = split_calendars(env.get("OUTFIT_CALENDARS", ""))
     api_keys = {}
     for var in API_KEY_VARS.values():
         value = (env.get(var) or file_keys.get(var) or "").strip()
@@ -170,7 +180,7 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         data=data if data.is_absolute() else root / data,
         zip=env.get("OUTFIT_ZIP", "").strip(),
         country=(env.get("OUTFIT_COUNTRY") or "US").strip().upper(),
-        calendars=calendars,
+        calendars=[_calendar(entry, root) for entry in entries],
         llm=(env.get("OUTFIT_LLM") or DEFAULT_CHAIN).strip(),
         profile=env.get("OUTFIT_PROFILE", "").strip(),
         day_hours=_hours(env.get("OUTFIT_DAY") or "7-22"),
@@ -179,6 +189,8 @@ def load_config(root: Path | None = None, env: dict | None = None) -> Config:
         tz=_tz(env.get("OUTFIT_TZ", "")),
         units=_units(env.get("OUTFIT_UNITS", "")),
         clock=_clock(env.get("OUTFIT_CLOCK", "")),
+        shop_stores=env.get("OUTFIT_STORES", "").strip(),
+        shop_currency=env.get("OUTFIT_CURRENCY", "").strip(),
         serve_token=env.get("OUTFIT_SERVE_TOKEN", "").strip(),
         serve_cert=_path(env.get("OUTFIT_SERVE_CERT"), root),
         serve_key=_path(env.get("OUTFIT_SERVE_KEY"), root),

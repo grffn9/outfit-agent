@@ -73,7 +73,7 @@ passed to the CLIs, so `claude` keeps using your login. A key exported in your s
 ### Calendars
 
 `OUTFIT_CALENDARS` takes one or more private ICS links (or local `.ics` files). They are
-secrets, so they live only in `.env`.
+secrets, so they live only in `.env`. A relative file path starts at the folder `.env` is in.
 
 - **Outlook.com / Microsoft 365**: Settings > Calendar > Shared calendars > Publish a calendar
   > pick "Can view all details" > copy the ICS link. (Some school tenants turn publishing off.)
@@ -131,7 +131,8 @@ uv run outfit history
 Run it automatically: `uv run outfit schedule --time 06:30` prints the one command to add a
 daily task for your OS (Windows Task Scheduler, macOS launchd, or cron). Nothing is installed
 for you. The macOS and cron versions carry your current `PATH`, so the job can find the LLM CLIs;
-run `schedule` from the shell where `copilot`/`agy`/`claude` work. Add `--notify` (already
+run `schedule` from the shell where `copilot`/`agy`/`claude` work. They also log to `schedule.log`
+in your data folder. Add `--notify` (already
 in the printed command) and set `OUTFIT_NTFY_TOPIC` to get the outfit on your phone through the
 free [ntfy](https://ntfy.sh) app. The push leaves out calendar details, because anyone who knows
 the topic name can read it.
@@ -156,6 +157,8 @@ Proposed item (from gemini):
 
 `e` lets you fix fields (`size=33x32`, `notes=runs a bit large`). If the photos look like an
 item you already have (say, a later photo of its tag), it offers to update that item instead.
+Fields you set yourself (with `e` or `--set`) then replace the item's own, even with `no` or
+nothing (`size=`); new notes are added after the old ones, and `notes=` clears them.
 Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any LLM:
 `--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. HEIC photos (from
 iPhones and some Android phones) need exporting as JPEG first.
@@ -171,6 +174,8 @@ uv run outfit serve
 Open the printed address on a phone on the same network and sign in with the token. Send photos
 of the item or its tags and/or a description, wait for the model (usually 30-40 seconds, with a
 progress page), then add it, fix any field first, update the existing item it matched, or cancel.
+On an update, fields you change replace the item's own, even when you untick or empty them; notes
+are added after the old ones, and emptying the note just adds nothing.
 If no model answers, you can type the item in and keep the photos.
 
 The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
@@ -316,10 +321,32 @@ Each search is billed by the provider on top of the tokens (`outfit shop` allows
 Anthropic's web search must be turned on for your organization in the Claude Console. Without a
 backend that can search, you get store searches.
 
-**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia and the euro
-area each have their own store list and currency (`$`, `£`, `€`). Typical prices are converted
-roughly from US prices. Elsewhere it warns and uses the US stores and dollars. Where a store's
-own search page couldn't be checked, the search link is a web search of just that store's site.
+**Stores and currency** follow `OUTFIT_COUNTRY`: the US, Canada, the UK, Australia, New Zealand,
+the euro area, Switzerland, Sweden, Norway, Denmark, Japan, India and Mexico each have their own
+store list and currency. Typical prices are converted roughly from US prices. Elsewhere it warns
+and uses the US stores and dollars. Most stores link to their own search page, opened in a browser
+to check it shows results (December 2026). Where that couldn't be confirmed, and in the euro area,
+where each country has its own page, the search link is a web search of just that store's site.
+
+You can type prices the way local tags write them: `€49,90`, `49,90 €`, `CHF 1'299.90`, `1 299,90 kr`,
+`299:-`, `4,990円`, `₹1,29,990` or `$899 MXN`. Amounts are shown with a comma between thousands
+and a point before cents everywhere. If a size sits next to the price (`jeans size 38 kr 299` or
+`jeans size 32 £40`), it asks for the price rather than guess.
+
+To shop in any other country, or in stores of your choice, set them in `.env`:
+
+```env
+OUTFIT_STORES=Reserved=reserved.com budget, Uniqlo
+OUTFIT_CURRENCY=PLN 3.8
+```
+
+`OUTFIT_STORES` takes the names of stores it knows, or `Name=website` with `budget`, `mid` (the
+default) or `premium` after it. `OUTFIT_CURRENCY` is a currency code and about how many of it make
+a US dollar, which you can leave out for the currencies of the countries above. Type prices as
+`49,90`, `49.90` or with the code (`1 299,90 PLN`); local signs such as `zł` aren't read. Either
+setting works alone and replaces that half of the country's market. A wrong value stops
+`outfit shop` with a message saying how to write it. The browser version ignores both and uses the
+country in each person's settings.
 
 ### In a browser (early)
 
@@ -367,6 +394,7 @@ the VPS the owner's profile can also give the app their own Claude, ChatGPT and 
   **Skip this day** keeps it from counting as worn (also for a day with no outfit), and
   **Wore something else?** logs what you actually had on instead (up to 60 days back). A day
   logged as worn is never replaced by a pick; change it with **Wore something else?**.
+  **Undo skip** puts a skipped pick back to picked, and an outfit you logged yourself back to worn.
 - A pick is only saved if the day and the items it chose are unchanged when it finishes: if you
   skip the day, log it or move a chosen item to the laundry while your provider is answering,
   nothing is overwritten and the page asks you to pick again.
@@ -434,11 +462,21 @@ included. The outfit page lists the events it was picked for under **On your cal
   Microsoft. The flow uses PKCE and a one-time `state` that is stored for your account only and
   expires after 10 minutes, so a callback that was forged, reused, started by someone else or
   cancelled saves nothing. Access tokens are refreshed when they expire, and **Disconnect**
-  deletes the saved tokens (Google's are also revoked), so nothing more is imported.
+  deletes the saved tokens, so nothing more is imported. Google's are also revoked, unless another
+  of your connections uses the same Google account (or the app can't tell), because Google would
+  end that one too.
+- A connected account starts with its main calendar only. **Choose calendars** lists every calendar
+  in that account; tick up to 20, such as Classes or a team calendar, and picks read just those.
+  If one of them later can't be read, the pick says so and still uses the rest.
+- Each connection is named after its account, such as "Google Calendar (me@example.com)", here,
+  under **Choose calendars** and in pick notes. The address comes with the calendar list, so no
+  further permission is asked for. A connection whose address isn't known shows when it was
+  connected instead; earlier connections get theirs the next time you open this page or a pick
+  reads them.
 - **Add a private ICS link** takes the secret address your calendar publishes (`https://` or
   `webcal://`). **Upload a calendar file** takes an exported `.ics` file of up to 1 MB. Both are
   read with `icalendar` and `recurring-ical-events`; **Remove** stops imports.
-- Links, uploaded files and OAuth tokens are encrypted at rest with `APP_SECRET_KEY`, bound to
+- Links, uploaded files, OAuth tokens, account addresses and pick notes are encrypted at rest with `APP_SECRET_KEY`, bound to
   their owner. Pages show a link as its host followed by `••••••••` and tokens masked, and logs
   name at most the host.
 - Event titles and places are written by whoever sent the invite, so they are cut to one short
@@ -451,7 +489,8 @@ and secret in `.env`:
 - **Google**: in Google Cloud console, enable the Google Calendar API, configure the consent
   screen with the `calendar.readonly` scope, and create an OAuth client of type "Web
   application" with the redirect URI `https://app.example.com/oauth/google/callback`. Set
-  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. While the consent screen is in "Testing", Google
+  ends each connection after 7 days; publish it to "In production" to keep them.
 - **Microsoft**: in Microsoft Entra admin center, register an app for "Accounts in any
   organizational directory and personal Microsoft accounts", add the Web redirect URI
   `https://app.example.com/oauth/microsoft/callback`, add the delegated Microsoft Graph
@@ -522,7 +561,8 @@ matches, they say so and pick without it.
 ## Configuration
 
 All settings are in `.env` (see `.env.example`): `OUTFIT_ZIP`, `OUTFIT_COUNTRY`, `OUTFIT_UNITS`,
-`OUTFIT_CLOCK` (`12` or `24`, default `12`),
+`OUTFIT_CLOCK` (`12` or `24`, default `12`), `OUTFIT_STORES` and `OUTFIT_CURRENCY` (your own
+stores and currency for `outfit shop`),
 `OUTFIT_CALENDARS` (comma-separated), `OUTFIT_LLM` (backend order, optional `name:model`),
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OUTFIT_PROFILE` (a line about your
 style), `OUTFIT_DAY` (hours you're out, default `7-22`), `OUTFIT_TZ` (set it on a server that runs

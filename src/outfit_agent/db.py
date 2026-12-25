@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -89,6 +91,18 @@ class Closet:
     def close(self) -> None:
         self.conn.close()
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """One transaction that holds the write lock from the start, so what it reads can't
+        change before it commits. An error rolls it all back. Inside a transaction the caller
+        already began, it joins that one and leaves the commit or rollback to the caller."""
+        if self.conn.in_transaction:
+            yield
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            yield
+
     # ---- items ---------------------------------------------------------------------------
 
     def next_id(self, category: str) -> str:
@@ -117,7 +131,10 @@ class Closet:
         return item
 
     def update(self, item_id: str, fields: dict) -> Item:
-        item = self.get(item_id)
+        with self.transaction():
+            return self._update(self.get(item_id), fields)
+
+    def _update(self, item: Item, fields: dict) -> Item:
         data = clean_fields(fields, partial=True)
         if "category" in data and data["category"] != item.category:
             raise ItemError("changing an item's category would change its ID; add it again instead")
@@ -132,14 +149,14 @@ class Closet:
             f"UPDATE items SET {sets}, updated = ? WHERE id = ?",
             (*self._row_values(item)[1:], _now(), item.id),
         )
-        self.conn.commit()
         return item
 
     def add_note(self, item_id: str, note: str) -> Item:
-        item = self.get(item_id)
         note = note.strip()
-        notes = f"{item.notes}; {note}" if item.notes else note
-        return self.update(item_id, {"notes": notes})
+        with self.transaction():
+            item = self.get(item_id)
+            notes = f"{item.notes}; {note}" if item.notes else note
+            return self._update(item, {"notes": notes})
 
     def get(self, item_id: str) -> Item:
         row = self.conn.execute(
@@ -176,8 +193,9 @@ class Closet:
         raise ItemError(f"'{ref}' matches several items: {options}")
 
     def set_status(self, item_ids: list[str], status: str) -> int:
-        for item_id in item_ids:
-            self.update(item_id, {"status": status})
+        with self.transaction():
+            for item_id in item_ids:
+                self.update(item_id, {"status": status})
         return len(item_ids)
 
     def _row_values(self, item: Item) -> tuple:

@@ -477,7 +477,26 @@ def test_history_pages_through_every_record_with_overall_totals(client, rsa_key,
     assert not set(first_refs) & set(second_refs)
     assert (_today() - timedelta(days=55)).isoformat() in second
     assert _refs(client.get("/history?page=99", headers=alice).text) == second_refs
-    assert _refs(client.get("/history?page=x", headers=alice).text) == first_refs
+    for odd in ("x", "\u00b2", "9" * 5000):
+        page = client.get("/history", params={"page": odd}, headers=alice)
+        assert page.status_code == 200 and _refs(page.text) == first_refs
+
+
+@pytest.mark.parametrize(
+    ("day", "shown", "missing"),
+    [
+        ("0001-01-01", "/today?date=0001-01-02", "Previous day"),
+        ("9999-12-31", "/today?date=9999-12-30", "Next day"),
+    ],
+)
+def test_first_and_last_possible_days_link_only_to_real_days(
+    client, rsa_key, data_dir, day, shown, missing
+):
+    _seed(data_dir)
+    res = client.get("/today", params={"date": day}, headers=as_user(rsa_key))
+    assert res.status_code == 200
+    assert f'href="{shown}"' in res.text and '<a href="/today">Today</a>' in res.text
+    assert missing not in res.text
 
 
 def test_skipped_days_do_not_count_as_worn(data_dir):
@@ -1051,6 +1070,42 @@ def test_a_confirmed_pick_can_be_undone(client, rsa_key, data_dir):
     assert "Undo worn" not in client.get(f"/outfits/{logged.ref}", headers=alice).text
 
 
+def test_undoing_a_skip_on_a_hand_logged_outfit_restores_worn(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    day = _today()
+    logged = _outfits(data_dir).log_worn(day, ["TOP-002", "BTM-001"])
+    for nxt, url in (
+        ("today", f"/today?date={day.isoformat()}&notice=worn"),
+        ("history", "/history?notice=worn"),
+        ("outfit", f"/outfits/{logged.ref}?notice=worn"),
+    ):
+        _post(client, alice, f"/outfits/{logged.ref}/skip", {"next": nxt})
+        assert _outfits(data_dir).for_day(day).status == "skipped"
+        assert "Undo skip" in client.get(f"/outfits/{logged.ref}", headers=alice).text
+        res = _post(client, alice, f"/outfits/{logged.ref}/unlog", {"next": nxt})
+        assert res.status_code == 303 and res.headers["location"] == url
+        assert _outfits(data_dir).for_day(day).status == "worn"
+        assert "Logged as worn." in client.get(url, headers=alice).text
+
+    res = _post(client, alice, "/today/pick", {"date": day.isoformat(), "again": "1"})
+    assert res.status_code == 409  # protected from a re-pick again
+    kept = _outfits(data_dir).for_day(day)
+    assert kept.ref == logged.ref and kept.outfit.items == ["TOP-002", "BTM-001"]
+
+
+def test_undoing_a_skip_on_a_generated_pick_goes_back_to_picked(client, rsa_key, data_dir):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    _post(client, alice, "/today/pick", {"date": _today().isoformat()})
+    ref = _outfits(data_dir).for_day(_today()).ref
+    _post(client, alice, f"/outfits/{ref}/skip", {"next": "outfit"})
+    res = _post(client, alice, f"/outfits/{ref}/unlog", {"next": "outfit"})
+    assert res.status_code == 303 and res.headers["location"] == f"/outfits/{ref}?notice=planned"
+    assert _outfits(data_dir).for_day(_today()).status == "planned"
+    assert "Back to picked" in client.get(res.headers["location"], headers=alice).text
+
+
 # ---- morning claims and shutdown -----------------------------------------------------------------
 
 
@@ -1105,6 +1160,30 @@ def test_a_morning_where_nothing_suits_is_retried_after_a_closet_change(data_dir
     entry = outfits.ensure_morning(now)
     assert entry is not None and entry.outfit.items == ["TOP-001"]
     assert _morning_row(data_dir)["done"] == 1
+
+
+def test_a_closet_change_during_a_morning_where_nothing_suits_is_retried(data_dir):
+    store = _storage(data_dir)
+    closet = UserCloset(store)
+    closet.add({"name": "Wool Coat", "category": "outerwear", "warmth": 4})
+    store.save_preferences(
+        {"location": "02108", "timezone": "America/New_York", "morning_time": "07:00"}
+    )
+    warm = FakeWeather(temp=85)  # no coat weather, and nothing else to wear
+    now = _at(8)
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+
+    def adding_weather(url: str, params: dict | None = None):
+        if not warm.urls:  # the first request: added while the pick waits for the weather
+            closet.add({"name": "Linen Shirt", "category": "top", "warmth": 1})
+        return warm(url, params)
+
+    outfits = _outfits(data_dir, weather_get=adding_weather)
+    assert outfits.ensure_morning(now) is None  # the pick had already read the closet
+    assert _morning_row(data_dir)["done"] == 2
+    assert outfits.morning_due(now) == day  # the new shirt is worth another try at once
+    entry = outfits.ensure_morning(now)
+    assert entry is not None and entry.outfit.items == ["TOP-001"]
 
 
 def test_a_morning_where_nothing_suits_is_retried_after_the_cooldown(data_dir):

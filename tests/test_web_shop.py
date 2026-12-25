@@ -8,6 +8,10 @@ import html
 import json
 import logging
 import re
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -18,13 +22,17 @@ from outfit_agent import web
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
 from outfit_agent.items import Item
 from outfit_agent.secrets_box import SecretBox
-from outfit_agent.shop import Pick, ShopPlan, ShopRequest, judge_find, parse_stores
+from outfit_agent.shop import Pick, ShopPlan, ShopRequest, judge_find, market_for, parse_stores
+from outfit_agent.web_ai import BUILTIN_PROVIDERS, ProviderCatalog
 from outfit_agent.web_closet import UserCloset
 from outfit_agent.web_shop import (
     FAILED_NOTE,
     NO_KEY_NOTE,
     NO_SUGGEST_NOTE,
     Session,
+    ShopInputError,
+    ShopNotFoundError,
+    UserShopping,
     safe_link,
     wear_with,
 )
@@ -383,6 +391,60 @@ def test_euro_area_budgets_and_prices_take_decimal_commas(client, rsa_key, data_
     assert res.status_code == 303
 
 
+@pytest.mark.parametrize(
+    ("country", "budget", "find", "price", "left"),
+    [("DE", "149,50 €", "Jeans size 38 €49,90", "49,90 €", "€99.60 of €149.50"),
+     ("GB", "150", "Jeans size 32 £40", "£40", "£110 of £150")],
+)  # fmt: skip
+def test_a_size_beside_a_euro_or_pound_price_is_asked_about(
+    client, rsa_key, data_dir, providers, country, budget, find, price, left
+):
+    _seed(data_dir, country=country)
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice, budget=budget, stores="Uniqlo"))
+    providers.answer = BUY
+    res = _judge(client, alice, url, find, "")
+    assert res.status_code == 422 and "Enter the price on the tag" in res.text
+    res = _judge(client, alice, url, find, price)
+    page = client.get(res.headers["location"], headers=alice).text
+    assert f"Buying it leaves {left}." in page
+
+
+@pytest.mark.parametrize(
+    ("country", "budget", "store", "find", "left", "example"),
+    [("CH", "1'500", "Manor", "coat CHF 1'299.90", "CHF 200.10 of CHF 1,500", "149.50"),
+     ("SE", "1 500", "Lindex", "coat 1 299,90 kr", "kr 200.10 of kr 1,500", "149,50"),
+     ("NO", "1500,-", "Cubus", "coat kr 1 299", "kr 201 of kr 1,500", "149,50"),
+     ("DK", "1.500,00", "Magasin", "coat 1.299,95 kr.", "kr 200.05 of kr 1,500", "149,50"),
+     ("JP", "150,000", "GU", "coat 4,990円", "¥145,010 of ¥150,000", "14950"),
+     ("IN", "1,50,000", "Myntra", "coat Rs. 1,299/-", "₹148,701 of ₹150,000", "149.50"),
+     ("MX", "150,000", "Liverpool", "coat $1,299 MXN", "$148,701 of $150,000", "149.50"),
+     ("NZ", "1,500", "Kmart", "coat $85.90", "$1,414.10 of $1,500", "149.50")],
+)  # fmt: skip
+def test_new_markets_take_local_prices_and_stores(
+    client, rsa_key, data_dir, providers, country, budget, store, find, left, example
+):
+    _seed(data_dir, country=country)
+    alice = as_user(rsa_key)
+    res = _start(client, alice, budget="lots")
+    assert res.status_code == 422 and f"like 200 or {example}, not" in res.text
+    url = _session_url(_start(client, alice, budget=budget, stores=store))
+    providers.answer = BUY
+    res = _judge(client, alice, url, find, "")
+    page = client.get(res.headers["location"], headers=alice).text
+    assert f"Buying it leaves {left}." in page
+
+
+def test_bulgaria_shops_online_in_euros_at_euro_area_stores(client, rsa_key, data_dir):
+    _seed(data_dir, country="BG")
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice, mode="online", budget="149,50", wants="jeans"))
+    page = client.get(url, headers=alice).text
+    assert "€149.50" in page and "$" not in page
+    links = set(re.findall(r"site%3A([a-z.]+)", page))
+    assert links and links <= {s.domain for s in market_for("DE").stores}
+
+
 def test_bad_start_input_is_shown_on_the_form(client, rsa_key, data_dir):
     _seed(data_dir)
     alice = as_user(rsa_key)
@@ -543,6 +605,138 @@ def test_deleting_a_session_removes_its_finds_and_photos(client, rsa_key, data_d
     assert client.get(url, headers=alice).status_code == 404
     assert client.get(photo, headers=alice).status_code == 404
     assert not any((_storage(data_dir).shopping_dir / "photos").iterdir())
+
+
+def _shopping(data_dir: Path, llm_post=None) -> UserShopping:
+    return UserShopping(_storage(data_dir), ProviderCatalog(BUILTIN_PROVIDERS), llm_post=llm_post)
+
+
+def _in_person(shopping: UserShopping, budget: str = "100") -> Session:
+    return shopping.start({"mode": "in-person", "budget": budget, "stores": "Uniqlo"})
+
+
+def _photos(data_dir: Path) -> list[Path]:
+    return list((_storage(data_dir).shopping_dir / "photos").iterdir())
+
+
+def _find_rows(data_dir: Path) -> int:
+    with closing(sqlite3.connect(_storage(data_dir).db_path)) as conn:
+        return conn.execute("SELECT count(*) FROM web_shop_finds").fetchone()[0]
+
+
+def test_buying_two_finds_at_once_cannot_exceed_the_budget(data_dir, monkeypatch):
+    _seed(data_dir, key=False)
+    shopping = _shopping(data_dir)
+    ref = _in_person(shopping).ref
+    finds = [shopping.judge(ref, {"find": name, "price": "60"})[1] for name in ("coat", "boots")]
+
+    # Hold each purchase just after it reads the budget until the other has read it too, or
+    # until it's clear the other is waiting for its turn.
+    both_read = threading.Barrier(2)
+    load = UserShopping._load
+
+    def slow_load(self, closet, session_ref):
+        session = load(self, closet, session_ref)
+        try:
+            both_read.wait(timeout=1)
+        except threading.BrokenBarrierError:
+            pass
+        return session
+
+    def buy(find_ref: str) -> int:
+        try:
+            shopping.set_bought(ref, find_ref)
+        except ShopInputError as e:
+            return e.status
+        return 200
+
+    with monkeypatch.context() as patch:
+        patch.setattr(UserShopping, "_load", slow_load)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(buy, [f.ref for f in finds]))
+    assert sorted(results) == [200, 409]
+    assert shopping.session(ref).spent == 60_00
+
+
+@pytest.mark.parametrize(
+    ("find", "price"), [("jacket", "9" * 20), ("jacket $" + "9" * 20, ""), ("jacket", "100000.01")]
+)
+def test_an_oversized_price_is_a_form_error(client, rsa_key, data_dir, find, price):
+    _seed(data_dir, key=False)
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice))
+    res = _judge(client, alice, url, find, price, ("a.jpg", JPEG, "image/jpeg"))
+    assert res.status_code == 422 and "That price is too large" in res.text
+    photos = _storage(data_dir).shopping_dir / "photos"
+    assert not photos.exists() or not any(photos.iterdir())
+
+
+def test_the_price_limit_follows_the_markets_currency(client, rsa_key, data_dir):
+    _seed(data_dir, key=False, country="JP")
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice, budget="200000", stores="Uniqlo"))
+    assert _judge(client, alice, url, "coat", "150000").status_code == 303
+
+
+def test_a_find_is_not_saved_when_its_session_is_deleted_during_the_verdict(data_dir):
+    _seed(data_dir)
+    providers = FakeProviders(IN_PERSON_PLAN)
+    ref = _in_person(_shopping(data_dir, providers)).ref
+    providers.answer = BUY
+
+    def delete_then_answer(*args, **kw):
+        _shopping(data_dir).delete(ref)
+        return providers(*args, **kw)
+
+    with pytest.raises(ShopNotFoundError):
+        _shopping(data_dir, delete_then_answer).judge(
+            ref, {"find": "scarf", "price": "20"}, [(".jpg", JPEG)]
+        )
+    assert _find_rows(data_dir) == 0
+    assert _photos(data_dir) == []
+
+
+def test_a_find_that_cannot_be_saved_leaves_no_photo(data_dir):
+    _seed(data_dir, key=False)
+    shopping = _shopping(data_dir)
+    ref = _in_person(shopping).ref
+    with closing(sqlite3.connect(_storage(data_dir).db_path)) as conn:
+        conn.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON web_shop_finds "
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        )
+    with pytest.raises(sqlite3.Error, match="refused"):
+        shopping.judge(ref, {"find": "scarf", "price": "20"}, [(".jpg", JPEG)])
+    assert _photos(data_dir) == []
+
+
+def test_a_find_saved_while_its_session_is_deleted_leaves_no_photo(data_dir, monkeypatch):
+    _seed(data_dir, key=False)
+    shopping = _shopping(data_dir)
+    ref = _in_person(shopping).ref
+    load = UserShopping._load
+    deleting = threading.get_ident()
+
+    def judge() -> None:
+        with pytest.raises(ShopNotFoundError):
+            shopping.judge(ref, {"find": "scarf", "price": "20"}, [(".jpg", JPEG)])
+
+    with ThreadPoolExecutor(1) as pool:
+        saves = []
+
+        def load_then_judge(self, closet, session_ref):
+            session = load(self, closet, session_ref)
+            if threading.get_ident() == deleting:
+                saves.append(pool.submit(judge))
+                wait(saves, timeout=1)  # a save either lands now or waits for the delete
+            return session
+
+        with monkeypatch.context() as patch:
+            patch.setattr(UserShopping, "_load", load_then_judge)
+            shopping.delete(ref)
+            saves[0].result()
+    assert _find_rows(data_dir) == 0
+    assert _photos(data_dir) == []
 
 
 def test_keys_used_for_shopping_are_redacted_from_logs(tmp_path, data_dir, rsa_key, caplog):

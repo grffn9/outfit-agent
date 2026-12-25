@@ -46,8 +46,6 @@ from .secrets_box import SecretRedactingFilter
 from .shop import (
     MODES,
     US_MARKET,
-    USD,
-    Currency,
     Market,
     Pick,
     ShopError,
@@ -96,7 +94,7 @@ CREATE INDEX IF NOT EXISTS web_shop_finds_session ON web_shop_finds (session_ref
 """
 
 SHOP_STATUSES = ("available", "laundry", "away")  # what the closet has, as the CLI counts it
-MAX_BUDGET = 100_000_00  # cents
+MAX_BUDGET = 100_000_00  # cents, times the rate where a dollar is many units (yen, kronor)
 MAX_STORES = 12
 MAX_STORES_TEXT = 500
 MAX_WANTS = 300
@@ -152,35 +150,44 @@ def one_line(value: object, limit: int, name: str, label: str) -> str:
     return text
 
 
-def parse_budget(value: object, currency: Currency = USD) -> int:
+def _too_large(cents: int, market: Market) -> bool:  # for a budget or one find's price
+    return cents > MAX_BUDGET * max(1, market.rate)
+
+
+def parse_budget(value: object, market: Market = US_MARKET) -> int:
+    currency = market.currency
     text = str(value or "").strip()
     if not text:
         raise ShopInputError("Enter a budget, like 200.", "budget")
     try:
         cents = parse_money(text, currency)
     except ShopError:
-        example = f"149{currency.decimal}50"
+        example = "14950" if currency.whole else f"149{currency.decimal}50"
         raise ShopInputError(
             f"Enter the budget as an amount, like 200 or {example}, not '{text[:40]}'.", "budget"
         ) from None
-    if cents > MAX_BUDGET:
+    if _too_large(cents, market):
         raise ShopInputError("That budget is too large for a shopping trip.", "budget")
     return cents
 
 
-def parse_price(value: object, find: str, currency: Currency = USD) -> int:
+def parse_price(value: object, find: str, market: Market = US_MARKET) -> int:
+    currency = market.currency
     text = str(value or "").strip()
     if text:
         try:
-            return parse_money(text, currency)
+            price = parse_money(text, currency)
         except ShopError:
             raise ShopInputError(
                 f"Enter the price as an amount, like {currency.example}, not '{text[:40]}'.",
                 "price",
             ) from None
-    price = price_in_text(find, currency)
-    if price is None:
-        raise ShopInputError("Enter the price on the tag.", "price")
+    else:
+        price = price_in_text(find, currency)
+        if price is None:
+            raise ShopInputError("Enter the price on the tag.", "price")
+    if _too_large(price, market):
+        raise ShopInputError("That price is too large for a shopping trip.", "price")
     return price
 
 
@@ -364,6 +371,15 @@ class UserShopping:
         finally:
             closet.close()
 
+    @contextmanager
+    def _write(self) -> Iterator[Closet]:
+        """One transaction that holds the write lock from the start, so what it reads can't
+        change before it commits. An error rolls it all back."""
+        with self._db() as closet:
+            closet.conn.execute("BEGIN IMMEDIATE")
+            with closet.conn:
+                yield closet
+
     def context(self) -> UserContext:
         return self.store.context()
 
@@ -446,7 +462,7 @@ class UserShopping:
         market = market_for(country)
         if market is None:
             market, country = US_MARKET, "US"
-        budget = parse_budget(raw.get("budget"), market.currency)
+        budget = parse_budget(raw.get("budget"), market)
         wants = one_line(raw.get("wants"), MAX_WANTS, "wants", "What you want")
         style = one_line(raw.get("style"), MAX_STYLE, "style", "Style") or context.style
         suggest = True
@@ -596,11 +612,10 @@ class UserShopping:
     def delete(self, ref: str) -> None:
         if not _REF.fullmatch(ref or "") or not self.store.db_path.is_file():
             raise ShopNotFoundError(ref)
-        with self._db() as closet:
+        with self._write() as closet:
             session = self._load(closet, ref)
             closet.conn.execute("DELETE FROM web_shop_finds WHERE session_ref = ?", (ref,))
             closet.conn.execute("DELETE FROM web_shop_sessions WHERE ref = ?", (ref,))
-            closet.conn.commit()
         for f in session.finds:
             if f.photo and _PHOTO_NAME.fullmatch(f.photo):
                 (self.photos_dir / f.photo).unlink(missing_ok=True)
@@ -621,47 +636,44 @@ class UserShopping:
         text = one_line(raw.get("find"), MAX_FIND, "find", "The find")
         if not text and not photos:
             raise ShopInputError("Describe what you found, or add a photo of it.", "find")
-        price = parse_price(raw.get("price"), text, session.market.currency)
+        price = parse_price(raw.get("price"), text, session.market)
         if not text:
             text = PHOTO_FIND
-        photo_name = ""
-        photo_path: Path | None = None
-        if photos:
-            suffix, data = photos[0]
+        if not photos:
+            return self._judge_and_save(session, text, price)
+        suffix, data = photos[0]
+        photo = self.photos_dir / _new_photo_name(suffix)
+        temporary = self.photos_dir / f".{photo.name}.tmp"
+        try:
             self.photos_dir.mkdir(parents=True, exist_ok=True)
-            photo_name = _new_photo_name(suffix)
-            photo_path = self.photos_dir / photo_name
-            temporary = self.photos_dir / f".{photo_name}.tmp"
             temporary.write_bytes(data)
-            temporary.replace(photo_path)
+            temporary.replace(photo)
+            return self._judge_and_save(session, text, price, photo)
+        except BaseException:  # no saved find points at the photo, so nobody could delete it
+            temporary.unlink(missing_ok=True)
+            photo.unlink(missing_ok=True)
+            raise
+
+    def _judge_and_save(
+        self, session: Session, text: str, price: int, photo: Path | None = None
+    ) -> tuple[Session, Find]:
         context = self.context()
         chain, keys, skipped = self._chain()
-        stores = [session.store(name) for name in session.stores]
-        try:
-            with self._db() as closet:
-                req = self._request(
-                    context,
-                    mode="in-person",
-                    budget=session.budget,
-                    stores=stores,
-                    wants=session.wants,
-                    style=session.style,
-                    market=session.market,
-                    closet=closet,
-                )
-            with self._guard(keys):
-                verdict = judge_find(
-                    text,
-                    price,
-                    session.remaining,
-                    req,
-                    chain,
-                    images=[photo_path] if photo_path else None,
-                )
-        except BaseException:
-            if photo_path is not None:
-                photo_path.unlink(missing_ok=True)
-            raise
+        with self._db() as closet:
+            req = self._request(
+                context,
+                mode="in-person",
+                budget=session.budget,
+                stores=[session.store(name) for name in session.stores],
+                wants=session.wants,
+                style=session.style,
+                market=session.market,
+                closet=closet,
+            )
+        with self._guard(keys):
+            verdict = judge_find(
+                text, price, session.remaining, req, chain, images=[photo] if photo else None
+            )
         notes: list[str] = []
         if verdict.source == "rules":
             if chain is None:
@@ -678,18 +690,27 @@ class UserShopping:
             text=text,
             price=price,
             verdict=verdict,
-            photo=photo_name,
+            photo=photo.name if photo else "",
             created=_now(),
         )
-        with self._db() as closet:
+        with self._write() as closet:
+            # The session may have been deleted while the model answered.
+            session = self._load(closet, session.ref)
             closet.conn.execute(
                 "INSERT INTO web_shop_finds "
                 "(ref, session_ref, text, price, verdict, photo, bought, created) "
                 "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-                (find.ref, ref, text, price, _verdict_json(verdict), photo_name, find.created),
+                (
+                    find.ref,
+                    session.ref,
+                    text,
+                    price,
+                    _verdict_json(verdict),
+                    find.photo,
+                    find.created,
+                ),
             )
-            closet.conn.commit()
-            session = self._load(closet, ref)
+        session.finds.append(find)
         return session, find
 
     def set_bought(self, ref: str, find_ref: str, bought: bool = True) -> Session:
@@ -697,7 +718,7 @@ class UserShopping:
         than is left of the budget is refused."""
         if not _REF.fullmatch(find_ref or ""):
             raise ShopNotFoundError(find_ref)
-        with self._db() as closet:
+        with self._write() as closet:
             session = self._load(closet, ref)
             find = session.find(find_ref)
             if bought and not find.bought and find.price > session.remaining:
@@ -710,7 +731,6 @@ class UserShopping:
                 "UPDATE web_shop_finds SET bought = ? WHERE ref = ? AND session_ref = ?",
                 (1 if bought else 0, find_ref, ref),
             )
-            closet.conn.commit()
             return self._load(closet, ref)
 
     def photo_file(self, name: str) -> Path:
