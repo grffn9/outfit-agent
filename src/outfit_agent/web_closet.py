@@ -294,8 +294,6 @@ class UserCloset:
     def update(self, ref: str, raw: Mapping[str, object]) -> ClosetEntry:
         fields = form_fields(raw)
         fields.pop("category", None)  # changing it would change the item's ID
-        if "name" in fields and not " ".join(str(fields["name"] or "").split()):
-            raise ItemError("an item needs a name")
         with self._closet() as closet:
             item_id = self._item_id(closet, ref)
             return ClosetEntry(closet.update(item_id, fields), ref)

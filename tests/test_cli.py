@@ -2,6 +2,7 @@
 
 import sqlite3
 import ssl
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -435,6 +436,22 @@ def test_add_refuses_an_edit_the_matched_item_cannot_take(add_to_shell, field, m
     code, out, err, item = add_to_shell("--yes", "--set", field)
     assert code == 1 and message in err and "Updated" not in out
     assert (item.name, item.category, item.brand) == ("Navy rain shell", "outerwear", "")
+
+
+def test_add_asks_again_for_a_blank_name_typed_at_the_edit_prompt(add_to_shell):
+    code, out, err, item = add_to_shell(answers=["e", "name=", "size=L", "", "u"])
+    assert code == 0, err
+    assert "an item needs a name" in out
+    assert (item.name, item.size) == ("Navy rain shell", "L")
+
+
+@pytest.mark.parametrize("blank", ["name=", "name=   "])
+def test_edit_refuses_a_blank_name(home, capsys, blank):
+    code, _, err = run(capsys, "edit", "TOP-001", blank, "size=XL")
+    assert code == 1 and "an item needs a name" in err
+    with closing(Closet(home / "data" / "closet.db")) as closet:
+        item = closet.get("TOP-001")
+    assert item.name and item.size != "XL"
 
 
 def test_add_without_llm_needs_name_and_category(home, capsys):
