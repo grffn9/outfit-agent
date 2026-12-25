@@ -38,7 +38,15 @@ from .db import SCHEMA as CLOSET_SCHEMA
 from .recommend import MAX_STYLE
 from .recommend import Context as OutfitContext
 from .secrets_box import SecretBox, SecretError, mask_secret
-from .web_ai import PLANS, KeyCheckResult, ProviderCatalog, UserCredential, load_catalog
+from .web_ai import (
+    MAX_KEY,
+    PLANS,
+    KeyCheckResult,
+    ProviderCatalog,
+    UserCredential,
+    load_catalog,
+    usable_key,
+)
 from .web_profile import ProfileClient, ProfileUnreachableError
 
 WEB_SCHEMA = """
@@ -442,10 +450,13 @@ def _clean_api_key(api_key: str | None) -> str:
     text = (api_key or "").strip()
     if not text:
         raise KeyValidationError("API key is required.")
-    if len(text) > 4096:
+    if len(text) > MAX_KEY:
         raise KeyValidationError("API key is too long.")
-    if any(ch in ("\r", "\n", "\x00") for ch in text):
-        raise KeyValidationError("API key cannot contain line breaks.")
+    if not usable_key(text):
+        raise KeyValidationError(
+            "That API key has a space, line break or symbol that keys don't use, such as the "
+            "\u2026 in a shortened key. Copy the whole key again from the provider."
+        )
     return text
 
 

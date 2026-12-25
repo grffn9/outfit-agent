@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
 import time
 import urllib.error
@@ -23,7 +22,7 @@ from http.client import HTTPException
 
 from . import http
 from .access import normalize
-from .web_ai import PLANS, PLANS_ENV, PLANS_KEY, UserCredential
+from .web_ai import PLANS, PLANS_ENV, PLANS_KEY, UserCredential, usable_key
 
 log = logging.getLogger("outfit_agent.web_profile")
 
@@ -31,7 +30,6 @@ TIMEOUT = 3
 FRESH = 60.0  # seconds an answer is used without asking again
 STALE = 600.0  # seconds an answer may stand in while the service can't be reached
 MAX_REPLY = 256 * 1024
-_KEY = re.compile(r"[\x21-\x7e]{1,4096}")  # anything else can't go in a request header
 
 ProfilePost = Callable[[str, bytes, dict[str, str], int], tuple[int, bytes]]
 
@@ -84,7 +82,7 @@ def _parse(body: bytes) -> tuple[UserCredential, ...]:
         if not isinstance(entry, dict):
             continue
         provider, key = entry.get("provider"), entry.get("key")
-        if not (isinstance(provider, str) and isinstance(key, str) and _KEY.fullmatch(key)):
+        if not (isinstance(provider, str) and isinstance(key, str) and usable_key(key)):
             continue
         # The server owner's plans token: nothing else passes for one.
         if provider == PLANS and not (entry.get("env") == PLANS_ENV and PLANS_KEY.fullmatch(key)):
