@@ -925,8 +925,8 @@ class UserCalendars:
                     provider, client.spec.label, client.spec.api_host, secret_text
                 )
             except CalendarInputError:
-                # Revoking one token can end the account's whole Google grant, and so
-                # a connection this user already has to the same account: leave it then.
+                # Revoking one token ends all of that Google account's tokens for this app, which
+                # would break a connection the user already has to the same account.
                 if provider == GOOGLE and not any(s.kind == GOOGLE for s in self.sources()):
                     self._revoke_google(secret_text)
                 raise
