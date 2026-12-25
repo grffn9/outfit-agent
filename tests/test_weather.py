@@ -100,6 +100,85 @@ def test_city_and_state_picks_the_right_state():
     assert weather.geocode("Portland, ME", get=get).name == "Portland, Maine"
 
 
+def _found(name, admin1, country, code, **more):
+    more |= {"admin1": admin1, "country": country, "country_code": code}
+    return {"name": name, "latitude": 1.0, "longitude": 2.0, **more}
+
+
+CITIES = [
+    _found("Portland", "Oregon", "United States", "US"),
+    _found("Portland", "Maine", "United States", "US", admin2="Cumberland"),
+    _found("Portland", "Victoria", "Australia", "AU"),
+    _found("London", "England", "United Kingdom", "GB"),
+    _found("London", "Ontario", "Canada", "CA"),
+    _found("Paris", "Texas", "United States", "US"),
+    _found("Paris", "Île-de-France", "France", "FR"),
+]
+
+
+def find_city(url, params=None):
+    """The place search over CITIES, narrowed by country the way Open-Meteo does it."""
+    assert url == weather.GEOCODE_URL
+    only = params.get("countryCode")
+    hits = [c for c in CITIES if c["name"] == params["name"]]
+    return {"results": [c for c in hits if only in (None, c["country_code"])]}
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Portland, Maine", "Portland, Maine"),
+        ("Portland, ME", "Portland, Maine"),
+        ("Portland, Maine, USA", "Portland, Maine"),
+        ("Portland, me, u.s.a.", "Portland, Maine"),
+        ("Portland, Cumberland, ME, US", "Portland, Maine"),
+        ("Portland,, Maine,", "Portland, Maine"),
+        ("Portland, VIC, Australia", "Portland, Victoria"),
+        ("London, UK", "London, England"),
+        ("London, England, Great Britain", "London, England"),
+        ("London, ON", "London, Ontario"),
+        ("London, ON, CA", "London, Ontario"),  # CA here is Canada, not California
+        ("Paris, Ile de France, France", "Paris, Île-de-France"),
+        ("Portland", "Portland, Oregon"),  # no qualifier: the best-known one
+    ],
+)
+def test_every_part_after_the_city_is_matched(query, expected):
+    assert weather.geocode(query, get=find_city).name == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "unmatched"),
+    [
+        ("Portland, VT", "VT"),
+        ("Portland, VT, USA", "VT"),
+        ("Portland, Maine, France", "France"),
+        ("Portland, Nowhere", "Nowhere"),
+        ("Portland, ?", "?"),
+    ],
+)
+def test_a_qualifier_no_result_matches_is_an_error(query, unmatched):
+    with pytest.raises(weather.WeatherError) as e:
+        weather.geocode(query, get=find_city)
+    assert f"no 'Portland' found in '{unmatched}'" in str(e.value)
+
+
+def test_a_qualified_search_looks_past_the_ten_best_known_places():
+    towns = [_found("Springfield", f"State {n}", "United States", "US") for n in range(20)]
+    towns.append(_found("Springfield", "Vermont", "United States", "US"))
+
+    def get(url, params=None):
+        return {"results": towns[: params["count"]]}
+
+    assert weather.geocode("Springfield, VT", get=get).name == "Springfield, Vermont"
+
+
+def test_place_keys_keep_home_only_lookups_apart():
+    assert weather.place_key("Paris", "US") == weather.place_key(" paris ", "US")
+    assert weather.place_key("Paris", "US") != weather.place_key("Paris", "FR")
+    # A home in Paris, Texas must not answer for a trip to Paris.
+    assert weather.place_key("Paris", "US") != weather.place_key("Paris", "US", country_only=True)
+
+
 def zippopotam(place, country, state="", abbreviation=""):
     return {
         "country": country,
