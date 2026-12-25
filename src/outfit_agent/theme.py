@@ -95,6 +95,19 @@ COLORS = {
     "lavender": "#b4a6d2",
     "plum": "#56304f",
 }
+# Shades that are often written before their plain color, as in "navy blue". The shade wins there.
+SHADE_OF = {
+    "charcoal": ("grey", "gray"),
+    "slate": ("grey", "gray"),
+    "navy": ("blue",),
+    "indigo": ("blue",),
+    "denim": ("blue",),
+    "cobalt": ("blue",),
+    "olive": ("green",),
+    "sage": ("green",),
+    "mint": ("green",),
+    "forest": ("green",),
+}
 WARMTH_WORDS = {1: "Very light", 2: "Light", 3: "Midweight", 4: "Warm", 5: "Very warm"}
 FORMALITY_WORDS = {1: "Lounge", 2: "Casual", 3: "Smart casual", 4: "Business", 5: "Formal"}
 MAX_BANDS = 3
@@ -112,7 +125,10 @@ def color_hex(name: str) -> str:
     if name in COLORS:
         return COLORS[name]
     words = re.findall(r"[a-z]+", name)
-    base = next((COLORS[w] for w in reversed(words) if w in COLORS), "")
+    last = max((i for i, w in enumerate(words) if w in COLORS), default=-1)
+    if last > 0 and words[last] in SHADE_OF.get(words[last - 1], ()):
+        last -= 1
+    base = COLORS[words[last]] if last >= 0 else ""
     if base and "dark" in words:
         return _mix(base, 0, 0.35)
     if base and ("light" in words or "pale" in words):

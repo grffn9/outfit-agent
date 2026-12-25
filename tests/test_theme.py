@@ -72,6 +72,13 @@ def test_stylesheets_take_their_colors_from_the_tokens():
     [
         ("Navy", theme.COLORS["navy"]),
         ("heather grey", theme.COLORS["grey"]),
+        ("navy blue", theme.COLORS["navy"]),
+        ("Forest Green", theme.COLORS["forest"]),
+        ("olive green", theme.COLORS["olive"]),
+        ("charcoal grey", theme.COLORS["charcoal"]),
+        ("charcoal gray", theme.COLORS["charcoal"]),
+        ("navy grey", theme.COLORS["grey"]),  # not a kind of grey: the last color wins
+        ("blue green", theme.COLORS["green"]),
         ("off-white", theme.COLORS["off-white"]),
         ("leopard print", ""),
         ("", ""),
@@ -84,6 +91,8 @@ def test_color_names(name, expected):
 def test_light_and_dark_shades_differ_from_the_base():
     shades = {theme.color_hex(n) for n in ("blue", "light blue", "dark blue")}
     assert len(shades) == 3 and all(re.fullmatch(r"#[0-9a-f]{6}", s) for s in shades)
+    assert theme.color_hex("dark olive green") == theme.color_hex("dark olive")
+    assert theme.color_hex("light navy blue") == theme.color_hex("light navy")
 
 
 def test_tag_shows_the_photo_or_the_saved_colors():
