@@ -17,8 +17,11 @@ from .items import Item, describe
 from .llm import Chain, LLMError
 from .weather import DayWeather, temp_text, unit_note
 
+# "present" alone is usually a gift, so only "present to", "present our" and the like count.
 FORMAL = re.compile(
-    r"\b(interview|career fair|present(ation|ing)?|formal|wedding|banquet|gala|funeral|"
+    r"\b(interview|career fair|presentations?|presenting|"
+    r"(?<!\ba )(?<!\bthe )(?<!birthday )(?<!christmas )present (to|the|my|our|findings|results|"
+    r"research|slides|project|paper|poster|thesis)|formal|wedding|banquet|gala|funeral|"
     r"ceremony|graduation|client|conference|recruit(ing|er)?|networking|awards?|church|"
     r"courthouse|courtroom|court date|jury duty)\b",
     re.I,
@@ -29,12 +32,27 @@ CLASS = re.compile(
     r"\b[A-Z]{2,4} ?-?\d{3,4}\b",
     re.I,
 )
+# "practice" and "training" are exercise on their own or after one of these words, not in
+# "practice exam" or "compliance training". Sports in ACTIVE itself don't need repeating here.
+EXERCISE = (
+    r"varsity|jv|sports?|athletic|track|cross[ -]country|volleyball|baseball|softball|"
+    r"football|rugby|hockey|lacrosse|cricket|frisbee|golf|rowing|wrestling|boxing|judo|"
+    r"karate|martial arts|fencing|cheer(leading)?|dance|cycling|bike|triathlon|marathon|race|"
+    r"strength|weights?|resistance|endurance|cardio|fitness|interval|hiit|circuit|crossfit|"
+    r"personal|cross"
+)
 ACTIVE = re.compile(
-    r"gym|workout|\brun\b|running|practice|yoga|hike|climb|swim|soccer|basketball|lift|"
-    r"training|tennis|\bski\b|pickup|intramural",
+    r"gym|workout|\brun\b|running|yoga|hike|climb|swim|soccer|basketball|"
+    r"\b(weight|power|dead)?lift(s|ing)?\b|tennis|\bski\b|pickup|intramural|"
+    rf"\b({EXERCISE})[ -](practice|training)\b|\b(team|club|crew) practice\b|"
+    r"^\W*(practice|training)\W*$|^\W*practice( at\b| - | ?[@(])",
     re.I,
 )
-ATHLETIC = re.compile(r"athletic|gym|workout|running|sport|performance|jersey|track|legging", re.I)
+# A sport coat or sports jacket is a blazer, not athletic wear.
+ATHLETIC = re.compile(
+    r"athletic|gym|workout|running|sport(?!s?[ -]?(coat|jacket))|performance|jersey|track|legging",
+    re.I,
+)
 TOP_RECENCY = {1: 8.0, 2: 5.0, 3: 3.0, 4: 1.0}  # days since worn -> penalty, tops and dresses
 OTHER_RECENCY = {1: 1.5}
 MAX_STYLE = 200
