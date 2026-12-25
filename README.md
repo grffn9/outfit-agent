@@ -468,10 +468,15 @@ included. The outfit page lists the events it was picked for under **On your cal
 - A connected account starts with its main calendar only. **Choose calendars** lists every calendar
   in that account; tick up to 20, such as Classes or a team calendar, and picks read just those.
   If one of them later can't be read, the pick says so and still uses the rest.
+- Each connection is named after its account, such as "Google Calendar (me@example.com)", here,
+  under **Choose calendars** and in pick notes. The address comes with the calendar list, so no
+  further permission is asked for. A connection whose address isn't known shows when it was
+  connected instead; earlier connections get theirs the next time you open this page or a pick
+  reads them.
 - **Add a private ICS link** takes the secret address your calendar publishes (`https://` or
   `webcal://`). **Upload a calendar file** takes an exported `.ics` file of up to 1 MB. Both are
   read with `icalendar` and `recurring-ical-events`; **Remove** stops imports.
-- Links, uploaded files and OAuth tokens are encrypted at rest with `APP_SECRET_KEY`, bound to
+- Links, uploaded files, OAuth tokens, account addresses and pick notes are encrypted at rest with `APP_SECRET_KEY`, bound to
   their owner. Pages show a link as its host followed by `••••••••` and tokens masked, and logs
   name at most the host.
 - Event titles and places are written by whoever sent the invite, so they are cut to one short

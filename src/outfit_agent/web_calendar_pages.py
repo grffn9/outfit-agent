@@ -158,7 +158,7 @@ encrypted on this server, and disconnecting deletes them.</p>
         button = "Disconnect" if source.is_oauth else "Remove"
         return (
             '<li class="key-item">'
-            f'<div class="key-head"><strong>{_e(source.label)}</strong>{badge}</div>'
+            f'<div class="key-head"><strong>{_e(source.name)}</strong>{badge}</div>'
             f'<dl class="facts">{"".join(details)}</dl>'
             f'<div class="actions">{choose}'
             f'<form method="post" action="/calendars/{_e(source.id)}/remove">'
@@ -234,6 +234,7 @@ changes.</p></div>
         user = self._user(request)
         if user is None or self._other_user(request):
             return forbidden()
+        await run_in_threadpool(user.learn_accounts)
         sources = await run_in_threadpool(user.sources)
         return self._render(request, sources)
 
@@ -341,7 +342,7 @@ changes.</p></div>
         else:
             form = '<p class="empty">This account has no calendars that can be read.</p>'
         body = f"""<div class="page-head"><div><h1>Choose calendars</h1>
-<p>{_e(source.label)}</p></div></div>
+<p>{_e(source.name)}</p></div></div>
 {_error_card(error) if error else ""}
 <section class="card" aria-labelledby="choose">
 <div class="card-head"><h2 id="choose">Calendars to read</h2>
@@ -361,8 +362,8 @@ changes.</p></div>
             return forbidden()
         source_id = request.path_params["source_id"]
         try:
-            source = await run_in_threadpool(user.get, source_id)
             calendars = await run_in_threadpool(user.list_calendars, source_id)
+            source = await run_in_threadpool(user.get, source_id)  # now named after its account
             ticked = await run_in_threadpool(user.chosen_ids, source_id)
         except CalendarNotFoundError:
             return not_found()
@@ -387,8 +388,8 @@ changes.</p></div>
             try:
                 await run_in_threadpool(user.choose_calendars, source_id, ids)
             except CalendarInputError as e:
-                source = await run_in_threadpool(user.get, source_id)
                 calendars = await run_in_threadpool(user.list_calendars, source_id)
+                source = await run_in_threadpool(user.get, source_id)
                 return self._render_choose(
                     request, source, calendars, ids, error=str(e), status_code=422
                 )

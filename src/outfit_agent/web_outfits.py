@@ -7,7 +7,8 @@ variety rules read the same history the CLI writes. `web_outfits` adds what the 
 - a random `ref` (16 hex characters) per outfit for its URL, so another user's outfit is simply
   not found (404), even though both databases number outfits 1, 2, 3, ...;
 - how the outfit was made (morning, on demand, re-pick, from items with you, logged by hand);
-- the note shown when the offline rules picked it, and the weather line it was picked for;
+- the notes shown with it (the offline rules picked it, a calendar couldn't be read), encrypted
+  because they can name a calendar account, and the weather line it was picked for;
 - the day's calendar events it was picked for, as display lines.
 
 Picks read the day's events from the user's own calendars (`web_calendars`): private ICS links,
@@ -64,7 +65,7 @@ from .events import Event, active_hours
 from .http import FetchError
 from .items import STATUSES, Item
 from .recommend import Suggestion, SuggestionError, suggest
-from .secrets_box import SecretRedactingFilter
+from .secrets_box import TOKEN_PREFIX, SecretError, SecretRedactingFilter
 from .web_ai import ProviderCatalog, UserCredential, user_chain
 from .web_calendars import Calendars, DayEvents, UserCalendars, fetch
 from .web_store import UserContext, UserStorage, WebStorage, user_dir_name
@@ -448,7 +449,7 @@ class UserOutfits:
                 outfit=Closet._outfit(row),
                 ref=row["web_ref"],
                 origin=row["web_origin"] or "",
-                note=row["web_note"] or "",
+                note=self._open_note(row["web_note"] or "", row["web_ref"]),
                 weather=row["web_weather"] or "",
                 created=row["web_created"] or "",
                 occasion=row["web_occasion"] or "",
@@ -506,6 +507,21 @@ class UserOutfits:
         ).fetchall()
         return tuple((row["id"], row["status"]) for row in rows)
 
+    def _note_aad(self, ref: str) -> str:
+        return f"{self.owner}:outfit_note:{ref}"
+
+    def _seal_note(self, note: str, ref: str) -> str:
+        return self.store.crypto.encrypt(note, context=self._note_aad(ref)) if note else ""
+
+    def _open_note(self, saved: str, ref: str) -> str:
+        """An outfit's saved note; ones from before notes were encrypted are plain text."""
+        if not saved.startswith(TOKEN_PREFIX):
+            return saved
+        try:
+            return self.store.crypto.decrypt(saved, context=self._note_aad(ref))
+        except SecretError:  # saved with a different APP_SECRET_KEY
+            return ""
+
     def _insert(
         self,
         conn: sqlite3.Connection,
@@ -548,7 +564,7 @@ class UserOutfits:
                 self.owner,
                 ref,
                 origin,
-                note,
+                self._seal_note(note, ref),
                 weather_line,
                 occasion,
                 json.dumps(list(events)),

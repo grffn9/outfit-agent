@@ -113,6 +113,8 @@ class FakeCalendarNet:
         self.next_link = ""  # a next-page link to send instead of Graph's own
         self.unreachable = False
         self.list_status = 200  # what the calendar list answers
+        self.events_status = 200  # what the main calendar's events answer
+        self.name_owner = True  # whether Graph says who owns the main calendar
         self.log_urls = False  # log each URL, as careless code might
 
     def __call__(self, url: str, *, method: str = "GET", headers=None, data=None, **_: object):
@@ -146,11 +148,13 @@ class FakeCalendarNet:
             found = re.search(r"/calendars/([^/]+)/(?:events|calendarView)$", parts.path)
             if found and found[1] != "primary":
                 calendar_id = urllib.parse.unquote(found[1])
-                if calendar_id != "main-id":
+                if calendar_id not in ("main-id", self.accounts[token]):
                     other = self.others.get(calendar_id, {"status": 404, "events": []})
                     if other.get("status"):
                         return other["status"], b"{}"
                     events = other["events"]
+            elif self.events_status != 200:
+                return self.events_status, b"{}"
             start = query.get("timeMin") or query["startDateTime"]
             day = datetime.fromisoformat(start.replace("Z", "+00:00")).date()
             if host == "www.googleapis.com":
@@ -198,6 +202,11 @@ class FakeCalendarNet:
                 answer["nextPageToken"] = str(at + self.page_size)
         else:
             answer = {"value": [{"id": i, "name": n, "isDefaultCalendar": m} for i, n, m in page]}
+            for row in answer["value"]:  # a shared calendar belongs to somebody else
+                row["owner"] = {"name": "Someone", "address": "someone@else.example"}
+                if row["isDefaultCalendar"]:
+                    row["id"] = "main-id"
+                    row["owner"] = {"name": "Me", "address": account} if self.name_owner else None
             if more:
                 answer["@odata.nextLink"] = self.next_link or (
                     f"https://graph.microsoft.com/v1.0/me/calendars?$skip={at + self.page_size}"
@@ -673,6 +682,167 @@ def test_a_dead_connection_neither_ends_a_working_one_nor_stops_its_revocation(d
     cals.remove(working)  # revoking can't hurt the connection that no longer works
     assert net.revoked == ["1//refresh-3-xyz"]
     assert [s.id for s in cals.sources()] == [other_dead]
+
+
+# ---- which account a connection belongs to ---------------------------------------------------
+
+SCHOOL, HOME = ACCOUNT.removeprefix("as:"), OTHER_ACCOUNT.removeprefix("as:")
+LABELS = {"google": "Google Calendar", "microsoft": "Microsoft Outlook"}
+both_providers = pytest.mark.parametrize("provider", ["google", "microsoft"])
+
+
+def _forget_accounts(cals) -> None:
+    """Make the database look like one from before connections kept their account."""
+    with cals.store._connect() as conn:
+        conn.execute("ALTER TABLE calendar_sources DROP COLUMN account")
+
+
+@both_providers
+def test_connections_show_their_account_on_the_calendars_page_and_picker(
+    client, rsa_key, data_dir, net, caplog, provider
+):
+    alice = as_user(rsa_key)
+    with caplog.at_level(logging.DEBUG, logger="outfit_agent"):
+        _connect(client, alice, provider, code=ACCOUNT)
+        _connect(client, alice, provider, code=OTHER_ACCOUNT)
+        page = client.get("/calendars", headers=alice).text
+        sources = _calendars(data_dir, net).sources()
+        assert {s.account for s in sources} == {SCHOOL, HOME}
+        for source in sources:
+            name = f"{LABELS[provider]} ({source.account})"
+            assert page.count(f"<strong>{name}</strong>") == 1
+            assert name in client.get(f"/calendars/{source.id}/choose", headers=alice).text
+    assert SCHOOL not in client.get("/calendars", headers=as_user(rsa_key, BOB)).text
+    for account in (SCHOOL, HOME):
+        assert account not in caplog.text and not _disk_has(data_dir, account)
+
+
+@both_providers
+def test_pick_notes_name_the_account_that_could_not_be_read(data_dir, net, provider):
+    cals, _ = _linked(data_dir, net, provider, ACCOUNT)
+    net.events_status = 503
+    (note,) = cals.day_events(_today(), UTC).notes
+    assert note.startswith(f"{LABELS[provider]} ({SCHOOL}) couldn't be read")
+
+
+def test_pick_notes_name_the_account_when_one_chosen_calendar_fails(data_dir, net):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    cals, source = _linked(data_dir, net, code=ACCOUNT)
+    cals.choose_calendars(source, [SCHOOL, CLASSES])
+    net.others[CLASSES]["status"] = 404
+    (note,) = cals.day_events(_today(), UTC).notes
+    assert note.startswith(f"Google Calendar ({SCHOOL}): couldn't read Classes")
+
+
+def test_a_saved_pick_note_shows_the_account_but_is_encrypted(client, rsa_key, data_dir, net):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    _connect(client, alice, code=ACCOUNT)
+    net.events_status = 503
+    res = _post(client, alice, "/today/pick", {"date": _today().isoformat()})
+    assert res.status_code == 303
+    assert f"Google Calendar ({SCHOOL}) couldn&#x27;t be read" in (
+        client.get("/today", headers=alice).text
+    )
+    assert not _disk_has(data_dir, SCHOOL)
+
+
+def test_a_pick_note_saved_before_encryption_still_shows(client, rsa_key, data_dir, net):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    res = _post(client, alice, "/today/pick", {"date": _today().isoformat()})
+    assert res.status_code == 303
+    with _storage(data_dir)._connect() as conn:
+        conn.execute("UPDATE web_outfits SET note = 'An older plain note.'")
+    assert "An older plain note." in client.get("/today", headers=alice).text
+
+
+@both_providers
+def test_an_older_connection_learns_its_account_on_the_calendars_page(
+    client, rsa_key, data_dir, net, provider
+):
+    cals, _ = _linked(data_dir, net, provider, ACCOUNT)
+    _linked(data_dir, net, provider, OTHER_ACCOUNT)
+    _forget_accounts(cals)
+    alice = as_user(rsa_key)
+    page = client.get("/calendars", headers=alice).text
+    assert f"({SCHOOL})" in page and f"({HOME})" in page
+    before = len(net.calls)
+    client.get("/calendars", headers=alice)
+    assert len(net.calls) == before  # asked only once
+
+
+def test_an_older_connection_learns_its_account_from_a_pick(data_dir, net):
+    cals, source = _linked(data_dir, net, code=ACCOUNT)
+    _forget_accounts(cals)
+    assert _titles(cals) == ["Design Review"]
+    assert cals.get(source).account == SCHOOL
+    before = len(net.calls)
+    assert _titles(cals) == ["Design Review"] and len(net.calls) == before + 1
+
+
+def test_older_connections_that_cannot_be_asked_are_told_apart_by_date(
+    client, rsa_key, data_dir, net
+):
+    cals, first = _linked(data_dir, net, code=ACCOUNT)
+    _, second = _linked(data_dir, net, code=OTHER_ACCOUNT)
+    _forget_accounts(cals)
+    with cals.store._connect() as conn:
+        for source, day in ((first, "03"), (second, "14")):
+            conn.execute(
+                "UPDATE calendar_sources SET created = ? WHERE id = ?",
+                (f"2026-12-{day}T09:05:00+00:00", source),
+            )
+    net.unreachable = True
+    page = client.get("/calendars", headers=as_user(rsa_key))
+    assert page.status_code == 200
+    assert "Google Calendar (connected Dec 3, 2026, 09:05:00 UTC)" in page.text
+    assert "Google Calendar (connected Dec 14, 2026, 09:05:00 UTC)" in page.text
+    net.unreachable = False  # asked again once it can answer
+    assert f"({SCHOOL})" in client.get("/calendars", headers=as_user(rsa_key)).text
+
+
+def test_looking_up_accounts_stops_when_providers_are_slow(data_dir, net, monkeypatch):
+    cals, _ = _linked(data_dir, net, code=ACCOUNT)
+    _linked(data_dir, net, code=OTHER_ACCOUNT)
+    _forget_accounts(cals)
+    monkeypatch.setattr(web_calendars, "LEARN_BUDGET", -1)
+    before = len(net.calls)
+    cals.learn_accounts()
+    assert len(net.calls) == before
+
+
+def test_a_microsoft_account_without_an_owner_is_named_by_date_and_not_asked_again(data_dir, net):
+    net.name_owner = False
+    cals, source = _linked(data_dir, net, "microsoft", ACCOUNT)
+    assert re.fullmatch(
+        r"Microsoft Outlook \(connected \w+ \d+, \d{4}, \d\d:\d\d:\d\d UTC\)", cals.get(source).name
+    )
+    before = len(net.calls)
+    cals.learn_accounts()
+    assert len(net.calls) == before
+
+
+def test_a_known_account_is_kept_when_a_later_answer_leaves_it_out(data_dir, net):
+    cals, source = _linked(data_dir, net, "microsoft", ACCOUNT)
+    net.name_owner = False
+    cals.list_calendars(source)
+    assert cals.get(source).account == SCHOOL
+
+
+def test_connecting_works_when_the_account_cannot_be_asked(client, rsa_key, data_dir, net):
+    net.list_status = 503
+    res, _ = _connect(client, as_user(rsa_key), code=ACCOUNT)
+    assert res.headers["location"] == "/calendars?notice=connected"
+    source = _calendars(data_dir, net).sources()[0]
+    assert source.status == "ok" and source.account == ""
+
+
+def test_an_account_name_is_escaped(client, rsa_key, data_dir, net):
+    alice = as_user(rsa_key)
+    _linked(data_dir, net, code="as:<b>me</b>@evil.example")
+    page = client.get("/calendars", headers=alice).text
+    assert "&lt;b&gt;me&lt;/b&gt;@evil.example" in page and "<b>me" not in page
 
 
 # ---- choosing calendars ----------------------------------------------------------------------
