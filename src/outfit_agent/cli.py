@@ -659,10 +659,11 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_schedule(args, cfg: Config, closet: Closet | None) -> None:
-    # uv runs from the repo; a separate OUTFIT_HOME (.env and data/) is passed with --home.
-    home = cfg.root if cfg.root.resolve() != PACKAGE_ROOT.resolve() else None
+    # uv runs from the repo; a separate OUTFIT_HOME (.env and data/) is passed with --home,
+    # as a full path because the job doesn't start in this folder.
+    home = cfg.root.absolute() if cfg.root.resolve() != PACKAGE_ROOT.resolve() else None
     try:
-        print(schedule.instructions(PACKAGE_ROOT, args.time, home=home))
+        print(schedule.instructions(PACKAGE_ROOT, args.time, home=home, data=cfg.data.absolute()))
     except ValueError as e:
         raise CLIError(str(e)) from e
 

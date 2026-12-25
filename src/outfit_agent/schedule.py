@@ -27,9 +27,11 @@ def instructions(
     platform: str | None = None,
     home: Path | None = None,
     path_env: str | None = None,
+    data: Path | None = None,
 ) -> str:
     """project: the repo uv runs from. home: the folder with .env and data/ when it isn't
-    the repo (OUTFIT_HOME). path_env: PATH for the job, so cron/launchd find the LLM CLIs."""
+    the repo (OUTFIT_HOME). path_env: PATH for the job, so cron/launchd find the LLM CLIs.
+    data: the data folder (OUTFIT_DATA), where cron/launchd jobs write schedule.log."""
     hour, minute = _time(at)
     platform = platform or sys.platform
     uv = shutil.which("uv") or "uv"
@@ -38,7 +40,7 @@ def instructions(
     if home:
         args += ["--home", str(home)]
     args += ["today", "--notify"]
-    log = (home or project) / "data" / "schedule.log"
+    data = data or (home or project) / "data"
 
     if platform.startswith("win"):
         argument = " ".join(f'"{a}"' if " " in a or not a else a for a in args)
@@ -57,9 +59,15 @@ Register-ScheduledTask -TaskName "outfit-agent" -Action $action -Trigger $trigge
 
 Remove it with: Unregister-ScheduledTask -TaskName "outfit-agent" -Confirm:$false"""
 
+    # Neither cron's redirect nor launchd's StandardOutPath creates a missing folder: the job
+    # would never start. So the job makes the data folder itself before opening the log.
+    command = " ".join(shlex.quote(a) for a in [uv, *args])
+    log = shlex.quote(str(data / "schedule.log"))
+    command = f"mkdir -p {shlex.quote(str(data))} && {command} >> {log} 2>&1"
+
     if platform == "darwin":
         plist = "~/Library/LaunchAgents/com.outfit-agent.today.plist"
-        program = "".join(f"<string>{escape(a)}</string>" for a in [uv, *args])
+        program = "".join(f"<string>{escape(a)}</string>" for a in ["/bin/sh", "-c", command])
         return f"""Save this as {plist} (launchd also runs a missed job when the Mac wakes):
 
 <?xml version="1.0" encoding="UTF-8"?>
@@ -73,14 +81,11 @@ Remove it with: Unregister-ScheduledTask -TaskName "outfit-agent" -Confirm:$fals
   <key>StartCalendarInterval</key><dict>
     <key>Hour</key><integer>{hour}</integer><key>Minute</key><integer>{minute}</integer>
   </dict>
-  <key>StandardOutPath</key><string>{escape(str(log))}</string>
-  <key>StandardErrorPath</key><string>{escape(str(log))}</string>
 </dict></plist>
 
 Then run: launchctl load {plist}"""
 
-    command = " ".join(shlex.quote(a) for a in [uv, *args])
-    line = f"{minute} {hour} * * * {command} >> {shlex.quote(str(log))} 2>&1"
+    line = f"{minute} {hour} * * * {command}"
     return f"""Add these two lines with `crontab -e` (runs daily at {at}; the PATH line lets the
 job find the LLM CLIs):
 
