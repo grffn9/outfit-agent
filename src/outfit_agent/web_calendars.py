@@ -49,7 +49,15 @@ from pathlib import PurePath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import http
-from .events import CalendarError, Event, _dedupe, _sort_key, parse_calendar, parse_events
+from .events import (
+    CalendarError,
+    Event,
+    _dedupe,
+    _sort_key,
+    over_by_morning,
+    parse_calendar,
+    parse_events,
+)
 from .http import FetchError
 from .secrets_box import SecretError, SecretRedactingFilter, mask_secret
 from .web_store import UserStorage
@@ -381,8 +389,10 @@ def _parse_moment(text: str, zone: str | None, tz: tzinfo) -> datetime:
 
 def _overlaps(begin: datetime | date, finish, lo: datetime, hi: datetime, day: date) -> bool:
     if isinstance(begin, datetime):
-        if isinstance(finish, datetime) and finish <= begin:
-            return False  # zero-length reminders, like the ICS reader
+        if isinstance(finish, datetime) and (
+            finish <= begin or over_by_morning(begin, finish, day)
+        ):
+            return False  # zero-length reminders and late tails, like the ICS reader
         end = finish if isinstance(finish, datetime) else begin + timedelta(minutes=1)
         return begin < hi and end > lo
     last = finish if isinstance(finish, date) and finish > begin else begin + timedelta(days=1)

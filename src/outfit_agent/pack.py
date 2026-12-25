@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 from .db import Outfit
-from .events import Event
+from .events import Event, over_by_morning
 from .items import Item
 from .llm import Chain, LLMError
 from .recommend import (
@@ -19,9 +19,6 @@ from .recommend import (
     rules_outfit,
 )
 from .weather import DayWeather, unit_note
-
-# A late event's tail this short doesn't count for the next day; `events.parse_events` drops it too.
-LATE_TAIL = timedelta(hours=6)
 
 
 @dataclass
@@ -71,8 +68,7 @@ class Trip:
             elif start == day:
                 out.append(e)
             elif start < day and not e.all_day and isinstance(e.end, datetime):
-                # The end is in the user's timezone already, so its clock time is what counts.
-                if e.end.replace(tzinfo=None) - datetime.combine(day, time()) > LATE_TAIL:
+                if not over_by_morning(e.start, e.end, day):
                     out.append(e)
         return out
 

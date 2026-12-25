@@ -59,6 +59,17 @@ def _midnight(day: date, tz: tzinfo | None) -> datetime:
     return moment.replace(tzinfo=tz) if tz else moment.astimezone()
 
 
+# A late event's tail this short doesn't count for the next day.
+LATE_TAIL = timedelta(hours=6)
+
+
+def over_by_morning(begin: datetime, finish: datetime, day: date) -> bool:
+    """Whether a timed event from before `day` was over by early that day, like last night's
+    party running past midnight. Times are in the user's timezone, so clock times count."""
+    tail = finish.replace(tzinfo=None) - datetime.combine(day, time())
+    return begin.date() < day and tail <= LATE_TAIL
+
+
 # The expander walks every repeat from an event's first day, so a rule is judged by how many
 # repeats that is. This allows hourly for over 5 years and daily for over 130.
 MAX_REPEATS = 50_000
@@ -207,9 +218,8 @@ def _expand(cal: icalendar.Component, start: date, end: date, tz: tzinfo | None)
         if isinstance(begin, datetime) and (finish is None or finish == begin):
             continue
         if isinstance(begin, datetime) and isinstance(finish, datetime):
-            first = lo.replace(tzinfo=None) if begin.tzinfo is None else lo
-            if begin < first and finish - first <= timedelta(hours=6):
-                continue  # last night's party running past midnight
+            if over_by_morning(begin, finish, start):
+                continue
         title = re.sub(r"\s+", " ", str(comp.get("SUMMARY", "") or "(no title)")).strip()
         location = re.sub(r"\s+", " ", str(comp.get("LOCATION", "") or "")).strip()
         events.append(Event(title=title, start=begin, end=finish, location=location))
