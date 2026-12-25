@@ -83,17 +83,20 @@ def _runaway(rule: icalendar.vRecur, first: date, end: date) -> bool:
 
 
 def _expandable(comp: icalendar.Component, end: date) -> bool:
-    """False for an event with no single start or with a runaway repeat rule."""
+    """False for an event with no single start, or with an unreadable or runaway repeat rule."""
     if comp.name != "VEVENT":
         return True
-    first = getattr(comp.get("DTSTART"), "dt", None)  # a repeated DTSTART is a list
-    if not isinstance(first, date):
+    # A repeated property is a list, and an unreadable one is a type that raises when used.
+    dtstart = comp.get("DTSTART")
+    if not isinstance(dtstart, icalendar.vDDDTypes) or not isinstance(dtstart.dt, date):
         return False
+    first = dtstart.dt
     if isinstance(first, datetime):
         first = first.date()
     rules = comp.get("RRULE", [])
     return not any(
-        _runaway(rule, first, end) for rule in (rules if isinstance(rules, list) else [rules])
+        not isinstance(rule, icalendar.vRecur) or _runaway(rule, first, end)
+        for rule in (rules if isinstance(rules, list) else [rules])
     )
 
 

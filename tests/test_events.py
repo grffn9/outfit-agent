@@ -101,6 +101,7 @@ def expanded(monkeypatch):
         repeating("FREQ=HOURLY;BYSETPOS=5"),
         repeating(f"FREQ=YEARLY;BYDAY=MO,TU;BYMINUTE={','.join(map(str, range(60)))}", "19000101"),
         repeating("FREQ=DAILY", "00010101"),
+        repeating("FREQ=WEEKLY;BYDAY=XX"),
     ],
 )
 def test_runaway_repeats_are_dropped_before_expansion(expanded, event):
@@ -125,6 +126,7 @@ def test_ordinary_repeats_are_kept(rule, first):
     [
         "SUMMARY:Odd\nDTEND:20261124T110000",
         "SUMMARY:Odd\nDTSTART:20261124T090000\nDTSTART:20261124T100000\nDTEND:20261124T110000",
+        "SUMMARY:Odd\nDTSTART:soon\nDTEND:20261124T110000",
         "SUMMARY:Odd\nDTSTART;VALUE=PERIOD:20261124T090000Z/PT1H",
     ],
 )
