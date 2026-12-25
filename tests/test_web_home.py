@@ -51,6 +51,32 @@ def test_home_shows_the_pick_and_the_closet_in_numbers(
     assert "Navy Oxford Shirt" not in client.get("/", headers=as_user(rsa_key, BOB)).text
 
 
+def test_home_says_a_picked_day_was_skipped_until_undone(client, rsa_key, data_dir):  # noqa: F811
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    _post(client, alice, "/today/pick", {"date": _today().isoformat()})
+    picked = _outfits(data_dir).for_day(_today())
+    assert picked is not None and picked.outfit.items
+
+    _post(client, alice, f"/outfits/{picked.ref}/skip", {"next": "today"})
+    page = client.get("/", headers=alice).text
+    assert "You skipped today" in page and "undo the skip" in page
+    assert "See today's outfit" not in page and "Navy Oxford Shirt" not in page
+
+    _post(client, alice, f"/outfits/{picked.ref}/unlog", {"next": "today"})
+    page = client.get("/", headers=alice).text
+    assert "You skipped today" not in page and "Navy Oxford Shirt" in page
+
+
+def test_home_says_a_day_without_an_outfit_was_skipped(client, rsa_key, data_dir):  # noqa: F811
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    _post(client, alice, "/today/skip", {"date": _today().isoformat()})
+    page = client.get("/", headers=alice).text
+    assert "You skipped today" in page and "Open today to pick an outfit" in page
+    assert "undo the skip" not in page  # there is no earlier pick to go back to
+
+
 def test_home_names_the_next_trip(client, rsa_key, data_dir):  # noqa: F811
     _seed(data_dir)
     start = _today() + timedelta(days=30)

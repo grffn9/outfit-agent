@@ -64,11 +64,13 @@ class HomePage:
 
     @staticmethod
     def _outfit(entry: OutfitEntry | None, items: dict[str, Item], can_pick: bool) -> str:
-        if entry is None or not entry.outfit.items:
-            skipped = entry is not None and entry.status == "skipped"
+        skipped = entry is not None and entry.status == "skipped"
+        if entry is None or skipped or not entry.outfit.items:
             title = "You skipped today" if skipped else "No outfit picked yet"
             text = (
-                "Changed your mind? Open today to pick an outfit."
+                "Changed your mind? Open today to undo the skip or pick another outfit."
+                if skipped and entry.outfit.items  # a skipped pick keeps its items
+                else "Changed your mind? Open today to pick an outfit."
                 if skipped
                 else "Get one from your closet, matched to the weather and your day."
                 if can_pick
