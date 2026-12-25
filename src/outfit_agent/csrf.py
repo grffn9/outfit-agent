@@ -20,7 +20,7 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 
 from .access import ASGIApp, Identity, Receive, Scope, Send, header_value, send_forbidden
 
@@ -122,7 +122,8 @@ class CSRFGuard:
     """ASGI middleware refusing state-changing requests that fail the origin or token check.
 
     The body is always read here, up to `max_body` (413 beyond it), to find a form token when
-    there is no header token, then handed on unchanged."""
+    there is no header token, then handed on unchanged. A body cut off by a dropped connection is
+    never handed on: half a form would otherwise be saved as if it were the whole one."""
 
     def __init__(self, app: ASGIApp, tokens: CSRFTokens, max_body: int = MAX_BODY):
         self.app = app
@@ -143,7 +144,11 @@ class CSRFGuard:
 
         # The body is capped however the token arrives, so a valid header token can't be used
         # to stream an unbounded body past this guard.
-        body = await self._read_body(receive)
+        try:
+            body = await self._read_body(receive)
+        except ClientDisconnect:  # nobody is left to answer
+            log.info("Dropped %s %s: client disconnected", scope.get("method"), scope["path"])
+            return
         if body is None:
             await self._refuse(scope, send, "body_too_large", status=413)
             return
@@ -157,12 +162,14 @@ class CSRFGuard:
         await self.app(scope, replay, send)
 
     async def _read_body(self, receive: Receive) -> bytes | None:
+        """The whole body, or None if it is over `max_body`. Raises ClientDisconnect if the
+        connection drops before the last chunk."""
         chunks: list[bytes] = []
         size = 0
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
-                break
+                raise ClientDisconnect
             chunk = message.get("body", b"")
             size += len(chunk)
             if size > self.max_body:
