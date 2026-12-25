@@ -639,6 +639,22 @@ def test_full_key_lifecycle_masking_log_redaction_and_cross_user_isolation(
         assert raw not in caplog.text
 
 
+@pytest.mark.parametrize("position", ["\u00b2", "9" * 5000])
+def test_odd_key_positions_get_a_friendly_error(tmp_path: Path, position):
+    rsa_key = Key("k1")
+    client, _, data_dir = _make_client(tmp_path, rsa_key)
+    store = _user_store(data_dir)
+    ids = [store.add_key("openai", f"sk-test-{n}").id for n in range(2)]
+    headers = {**as_user(rsa_key, ALICE), "Origin": ORIGIN}
+    form = {"csrf_token": csrf_token(client, headers), "position": position}
+
+    edit = client.post(f"/keys/{ids[1]}", data=form, headers=headers)
+    assert edit.status_code == 422 and "Position must be a positive number." in edit.text
+    move = client.post(f"/keys/{ids[1]}/move", data=form, headers=headers)
+    assert move.status_code == 422 and "Specify direction" in move.text
+    assert [k.id for k in store.list_keys()] == ids
+
+
 def test_user_storage_key_validation_errors(tmp_path: Path):
     storage = WebStorage(tmp_path / "web-data", SecretBox(SECRET))
     alice = storage.for_user(Identity(kind="user", email=ALICE))

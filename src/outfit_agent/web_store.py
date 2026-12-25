@@ -189,6 +189,12 @@ def _clean_timezone(text: object, errors: dict[str, str]) -> str:
     return value
 
 
+def small_number(text: str) -> int | None:
+    """A whole number of up to 6 plain digits from a form or URL, else None. `str.isdigit()` alone
+    also accepts characters such as "\u00b2", and numbers so long that `int()` refuses them."""
+    return int(text) if text.isascii() and text.isdigit() and len(text) < 7 else None
+
+
 def _clean_morning(text: object, errors: dict[str, str]) -> str:
     value = str(text or "").strip() or DEFAULT_MORNING
     m = _MORNING.fullmatch(value)

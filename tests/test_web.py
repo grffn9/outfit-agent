@@ -573,6 +573,31 @@ def test_forged_or_tokenless_posts_are_refused(client, key, caplog):
     assert token not in caplog.text
 
 
+@pytest.mark.parametrize("as_header", [False, True])
+def test_odd_csrf_tokens_are_refused_and_logged(client, key, caplog, as_header):
+    headers = {**as_user(key), "Origin": ORIGIN}
+    issued, nonce, mac = csrf_token(client, headers).split(".")
+    odd = [
+        "\u00b2.a.b",
+        f"{issued}.{nonce}.{mac[:-1]}\u00e9",
+        f"{issued}.{nonce}\u00e9.{mac}",
+        f"{'9' * 400}.a.b",  # too big for a float
+        f"{'9' * 5000}.a.b",  # more digits than int() reads
+    ]
+    for token in odd:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="outfit_agent.csrf"):
+            if as_header:
+                res = client.post(
+                    "/signout", headers={**headers, "X-CSRF-Token": token.encode("latin-1")}
+                )
+            else:
+                res = client.post("/signout", data={"csrf_token": token}, headers=headers)
+        assert res.status_code == 403, token[:40]
+        assert "bad_token" in caplog.text
+        assert token not in caplog.text
+
+
 def test_csrf_accepts_header_referer_multipart_and_forwarded_https(client, key):
     headers = as_user(key)
     token = csrf_token(client, headers)

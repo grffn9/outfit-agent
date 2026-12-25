@@ -45,7 +45,7 @@ from .web_outfits import (
     UserOutfits,
     parse_day,
 )
-from .web_store import UserContext
+from .web_store import UserContext, small_number
 
 STATUS_TEXT = {"planned": "Picked", "worn": "Worn", "skipped": "Skipped"}
 STATUS_CLASS = {"planned": "status-planned", "worn": "status-available", "skipped": "status-away"}
@@ -323,10 +323,13 @@ class OutfitPages:
 
     def _day_nav(self, day: date, today: date) -> str:
         next_label = "Tomorrow" if day == today else "Next day"
-        links = [f'<a href="{self._day_url(day - timedelta(days=1))}">Previous day</a>']
+        links = []
+        if day > date.min:
+            links.append(f'<a href="{self._day_url(day - timedelta(days=1))}">Previous day</a>')
         if day != today:
             links.append('<a href="/today">Today</a>')
-        links.append(f'<a href="{self._day_url(day + timedelta(days=1))}">{next_label}</a>')
+        if day < date.max:
+            links.append(f'<a href="{self._day_url(day + timedelta(days=1))}">{next_label}</a>')
         return f'<nav class="day-nav" aria-label="Other days">{"".join(links)}</nav>'
 
     @staticmethod
@@ -748,8 +751,7 @@ weather and your preferences.</p></div>
         user = self._user(request)
         if user is None or self._other_user(request):
             return forbidden()
-        raw_page = request.query_params.get("page", "1")
-        number = int(raw_page) if raw_page.isdigit() and len(raw_page) < 7 else 1
+        number = small_number(request.query_params.get("page", "")) or 1
         result = await run_in_threadpool(user.history_page, number)
         entries = result.entries
         items = await run_in_threadpool(user.items_by_id)

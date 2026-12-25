@@ -30,6 +30,7 @@ FIELD = "csrf_token"
 HEADER = "x-csrf-token"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 TOKEN_SECONDS = 12 * 3600
+MAX_ISSUED_DIGITS = 12  # seconds since 1970, with room to spare
 MAX_BODY = 32 * 1024 * 1024
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 
@@ -66,10 +67,13 @@ class CSRFTokens:
         return f"{issued}.{nonce}.{self._mac(identity, issued, nonce)}"
 
     def valid(self, token: str | None, identity: Identity) -> bool:
-        parts = (token or "").strip().split(".")
-        if len(parts) != 3 or not parts[0].isdigit():
+        token = (token or "").strip()
+        parts = token.split(".")
+        if not token.isascii() or len(parts) != 3:
             return False
         issued, nonce, mac = parts
+        if not issued.isdigit() or len(issued) > MAX_ISSUED_DIGITS:
+            return False
         age = self._clock() - int(issued)
         if age < -60 or age > self._max_age:
             return False
