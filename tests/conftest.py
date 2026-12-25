@@ -106,23 +106,26 @@ def stocked(closet) -> Closet:
 @pytest.fixture
 def run_together(monkeypatch):
     """Run writers at once, one thread each, and return their results or errors. Each is held
-    just after it first reads an item until the others have read it too, or until it's clear
-    they are waiting for their turn."""
+    just after it first reads an item or picks an ID until the others have done so too, or until
+    it's clear they are waiting for their turn."""
 
     def run(*writers: Callable[[], object]) -> list[object]:
         all_read = threading.Barrier(len(writers))
-        get = Closet.get
 
-        def slow_get(self, item_id):
-            item = get(self, item_id)
-            try:
-                all_read.wait(timeout=1)
-            except threading.BrokenBarrierError:
-                pass
-            return item
+        def hold_after(read):
+            def held(self, key):
+                value = read(self, key)
+                try:
+                    all_read.wait(timeout=1)
+                except threading.BrokenBarrierError:
+                    pass
+                return value
+
+            return held
 
         with monkeypatch.context() as patch:
-            patch.setattr(Closet, "get", slow_get)
+            patch.setattr(Closet, "get", hold_after(Closet.get))
+            patch.setattr(Closet, "next_id", hold_after(Closet.next_id))
             with ThreadPoolExecutor(len(writers)) as pool:
                 futures = [pool.submit(writer) for writer in writers]
         return [f.exception() or f.result() for f in futures]
