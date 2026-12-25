@@ -1,9 +1,12 @@
+import sqlite3
+from contextlib import closing, contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 
 from outfit_agent import intake
+from outfit_agent.db import Closet
 from outfit_agent.events import Event
 from outfit_agent.intake import add_item, merge_update, propose, save_photos, update_item
 from outfit_agent.items import ItemError
@@ -239,3 +242,77 @@ def test_failed_update_removes_the_photos_it_copied(stocked, tmp_path, monkeypat
     with pytest.raises(OSError, match="locked"):
         update_item(stocked, match, {"name": match.name, "category": "top"}, [photo], photos)
     assert not list(photos.iterdir())
+
+
+def photo_named(folder: Path, name: str) -> Path:
+    photo = folder / f"{name}.jpg"
+    photo.write_bytes(name.encode())
+    return photo
+
+
+def test_items_added_at_the_same_time_keep_their_own_photos(closet, tmp_path, run_together):
+    photos = tmp_path / "photos"
+
+    def add(name):
+        with closing(Closet(closet.path)) as mine:
+            image = photo_named(tmp_path, name)
+            return add_item(mine, {"name": name, "category": "top"}, [image], photos)
+
+    results = run_together(lambda: add("blue"), lambda: add("red"))
+    assert [r for r in results if isinstance(r, Exception)] == []
+    items = closet.items(None)
+    assert [it.id for it in items] == ["TOP-001", "TOP-002"]
+    assert {it.name for it in items} == {"blue", "red"}
+    for item in items:
+        assert item.photos == [f"{item.id}-1.jpg"]
+        assert (photos / item.photos[0]).read_bytes() == item.name.encode()
+
+
+def test_updates_at_the_same_time_keep_all_photos_and_notes(stocked, tmp_path, run_together):
+    photos = tmp_path / "photos"
+    before = stocked.get("LYR-001")
+
+    def update(name):
+        with closing(Closet(stocked.path)) as mine:
+            match = mine.get("LYR-001")
+            image = photo_named(tmp_path, name)
+            return update_item(mine, match, {"notes": name}, [image], photos)
+
+    results = run_together(lambda: update("front"), lambda: update("tag"))
+    assert [r for r in results if isinstance(r, Exception)] == []
+    item = stocked.get("LYR-001")
+    assert item.photos == ["LYR-001-1.jpg", "LYR-001-2.jpg"]
+    assert {(photos / name).read_bytes() for name in item.photos} == {b"front", b"tag"}
+    assert sorted(item.notes.split("; ")) == sorted([before.notes, "front", "tag"])
+
+
+@pytest.mark.parametrize("action", ["add", "update"])
+@pytest.mark.parametrize("step", ["write", "commit"])
+def test_a_failed_save_leaves_no_photos_or_changes(stocked, tmp_path, monkeypatch, action, step):
+    before = stocked.items(None)
+    if step == "write":
+        for event in ("INSERT", "UPDATE"):
+            stocked.conn.execute(
+                f"CREATE TRIGGER refuse_{event} AFTER {event} ON items "
+                "BEGIN SELECT RAISE(FAIL, 'refused'); END"
+            )
+    else:
+        transaction = stocked.transaction
+
+        @contextmanager
+        def refused_commit():
+            with transaction():
+                yield
+                raise sqlite3.OperationalError("refused")
+
+        monkeypatch.setattr(stocked, "transaction", refused_commit)
+    photos = tmp_path / "photos"
+    image = photo_named(tmp_path, "tag")
+    with pytest.raises(sqlite3.Error, match="refused"):
+        if action == "add":
+            add_item(stocked, {"name": "Blue shirt", "category": "top"}, [image], photos)
+        else:
+            update_item(stocked, before[0], {"brand": "Acme"}, [image], photos)
+    assert not list(photos.iterdir())
+    assert stocked.items(None) == before
+    assert not stocked.conn.in_transaction

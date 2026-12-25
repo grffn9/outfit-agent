@@ -157,12 +157,15 @@ def save_photos(images: list[Path], item_id: str, photos_dir: Path, start: int =
 
 def add_item(closet: Closet, fields: dict, images: list[Path], photos_dir: Path) -> Item:
     """Check the fields, copy photos, then save the new item. Bad fields touch no files, and a
-    failed copy or save leaves neither an item nor its photos behind."""
+    failed copy or save leaves neither an item nor its photos behind. The write lock is held
+    throughout, so no other process can take the ID the photos are named after."""
     fields = clean_fields(fields)
-    item_id = closet.next_id(fields["category"])
-    photos = save_photos(images, item_id, photos_dir) if images else []
+    photos: list[str] = []
     try:
-        return closet.add(fields, photos)
+        with closet.transaction():
+            if images:
+                photos = save_photos(images, closet.next_id(fields["category"]), photos_dir)
+            return closet.add(fields, photos, commit=False)
     except Exception:
         _remove_photos(photos, photos_dir)
         raise
@@ -177,13 +180,17 @@ def update_item(
     edits: dict | None = None,
 ) -> Item:
     """Merge a proposal and the user's own `edits` (see merge_update) into the item it matched
-    and add the new photos after its old ones.
+    and add the new photos after its old ones. The item is read again under the write lock, so
+    photos and notes saved since `match` was read are kept.
     A failed save removes the photos it copied."""
-    update = merge_update(match, fields, edits)
-    photos = save_photos(images, match.id, photos_dir, start=len(match.photos) + 1)
-    update["photos"] = match.photos + photos
+    photos: list[str] = []
     try:
-        return closet.update(match.id, update)
+        with closet.transaction():
+            item = closet.get(match.id)
+            update = merge_update(item, fields, edits)
+            photos = save_photos(images, item.id, photos_dir, start=len(item.photos) + 1)
+            update["photos"] = item.photos + photos
+            return closet.update(item.id, update)
     except Exception:
         _remove_photos(photos, photos_dir)
         raise
