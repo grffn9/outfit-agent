@@ -360,6 +360,83 @@ def test_add_with_review_and_edit(home, capsys, monkeypatch, tmp_path):
     assert (home / "data" / "photos" / "BTM-004-1.jpg").exists()
 
 
+SHELL_ANSWER = {
+    "name": "Navy rain shell",
+    "category": "outerwear",
+    "brand": "REI",
+    "colors": ["navy"],
+    "warmth": 2,
+    "formality": 2,
+    "waterproof": True,
+    "match_id": "OUT-001",
+}
+
+
+@pytest.fixture
+def add_to_shell(home, capsys, monkeypatch):
+    """Run `outfit add` with a description the model matches to OUT-001, giving `answers` at
+    the prompts; returns the exit code, output, errors and the item as saved afterwards."""
+
+    def add(*argv, answers=(), before=None, **model):
+        closet = Closet(home / "data" / "closet.db")
+        closet.update("OUT-001", {"size": "M", "notes": "tight hood"} | (before or {}))
+        closet.close()
+        chain = FakeChain(SHELL_ANSWER | model)
+        monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
+        replies = iter(answers)
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+        code, out, err = run(capsys, "add", "--text", "my rain shell", *argv)
+        closet = Closet(home / "data" / "closet.db")
+        item = closet.get("OUT-001")
+        closet.close()
+        return code, out, err, item
+
+    return add
+
+
+def test_add_updates_a_match_with_the_set_fields(add_to_shell):
+    sets = ("waterproof=no", "status=laundry", "size=", "colors=", "notes=")
+    code, out, err, item = add_to_shell("--yes", *(a for s in sets for a in ("--set", s)))
+    assert code == 0, err
+    assert "Updated OUT-001" in out and "status     laundry" in out
+    assert (item.waterproof, item.status, item.size, item.colors, item.notes) == (
+        False,
+        "laundry",
+        "",
+        [],
+        "",
+    )
+    assert item.brand == "REI"
+
+
+def test_add_updates_a_match_with_fields_typed_at_the_edit_prompt(add_to_shell):
+    answers = ["e", "waterproof=no", "status=away", "", "e", "size=", "", "u"]
+    code, _, err, item = add_to_shell("--set", "status=laundry", answers=answers)
+    assert code == 0, err
+    assert (item.waterproof, item.status, item.size) == (False, "away", "")
+
+
+def test_add_keeps_a_matched_item_from_false_empty_and_status_guesses(add_to_shell):
+    guesses = {"waterproof": False, "size": "", "colors": [], "status": "retired"}
+    code, _, err, item = add_to_shell(
+        "--yes", "--set", "notes=runs large", before={"colors": ["navy"]}, category="top", **guesses
+    )
+    assert code == 0, err
+    assert (item.waterproof, item.size, item.colors) == (True, "M", ["navy"])
+    assert (item.status, item.category) == ("available", "outerwear")
+    assert item.notes == "tight hood; runs large"
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [("category=top", "changing an item's category"), ("name=", "an item needs a name")],
+)
+def test_add_refuses_an_edit_the_matched_item_cannot_take(add_to_shell, field, message):
+    code, out, err, item = add_to_shell("--yes", "--set", field)
+    assert code == 1 and message in err and "Updated" not in out
+    assert (item.name, item.category, item.brand) == ("Navy rain shell", "outerwear", "")
+
+
 def test_add_without_llm_needs_name_and_category(home, capsys):
     code, _, err = run(capsys, "add", "--no-llm", "--set", "name=Red scarf")
     assert code == 1 and "category" in err

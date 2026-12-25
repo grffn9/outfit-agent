@@ -156,6 +156,8 @@ Proposed item (from gemini):
 
 `e` lets you fix fields (`size=33x32`, `notes=runs a bit large`). If the photos look like an
 item you already have (say, a later photo of its tag), it offers to update that item instead.
+Fields you set yourself (with `e` or `--set`) then replace the item's own, even with `no` or
+nothing (`size=`); new notes are added after the old ones, and `notes=` clears them.
 Without photos, describe it: `--text "grey Uniqlo hoodie, size M"`. Without any LLM:
 `--no-llm --set name="Grey hoodie" --set category=layer --set warmth=3`. HEIC photos (from
 iPhones and some Android phones) need exporting as JPEG first.

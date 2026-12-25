@@ -274,17 +274,19 @@ def _ask(prompt: str) -> str:
         return ""
 
 
-def _edit_loop(fields: dict) -> dict:
+def _edit_loop() -> dict:
+    """The fields the user typed, checked."""
+    edits: dict = {}
     print("Type field=value lines (e.g. size=L or notes=runs large); a blank line when done.")
     while True:
         try:
             line = input("> ").strip()
         except EOFError:
-            return fields
+            return edits
         if not line:
-            return fields
+            return edits
         try:
-            fields.update(clean_fields(parse_assignments([line]), partial=True))
+            edits.update(clean_fields(parse_assignments([line]), partial=True))
         except ItemError as e:
             print(f"  {e}")
 
@@ -292,7 +294,7 @@ def _edit_loop(fields: dict) -> dict:
 def cmd_add(args, cfg: Config, closet: Closet) -> None:
     images = check_images([Path(p) for p in args.photos])
     overrides = parse_assignments(args.set or [])
-    checked = clean_fields(overrides, partial=True)  # catches typos before any model call
+    edits = clean_fields(overrides, partial=True)  # catches typos before any model call
     if args.no_llm:
         fields = clean_fields(overrides)
         proposal = None
@@ -300,7 +302,7 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
         chain = make_chain(cfg, False)
         print(f"Reading {len(images)} photo(s)..." if images else "Reading the description...")
         proposal = propose(images, args.text or "", closet.items(None), chain)  # type: ignore[arg-type]
-        fields = proposal.fields | checked
+        fields = proposal.fields | edits
     match = closet.get(proposal.match_id) if proposal and proposal.match_id else None
     while True:
         new_id = None if match else closet.next_id(fields["category"])
@@ -322,13 +324,15 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
         else:
             choice = "a" if args.yes else _ask("[a]dd, [e]dit, or [c]ancel? ")
         if choice in ("e", "edit"):
-            fields = _edit_loop(fields)
+            typed = _edit_loop()
+            fields |= typed
+            edits |= typed
             continue
         if choice in ("n", "new") and match:
             match = None
             continue
         if choice in ("u", "update") and match:
-            item = update_item(closet, match, fields, images, cfg.photos)
+            item = update_item(closet, match, fields, images, cfg.photos, edits)
             print(f"Updated {item.label()}.")
             return
         if choice in ("a", "add", "y", "yes") and not match:
