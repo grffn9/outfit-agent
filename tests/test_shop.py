@@ -300,6 +300,33 @@ def test_parse_money_refuses_another_currencys_code_or_word(cur, text):
         shop.parse_money(text, cur)
 
 
+NEW_ZEALAND = shop.market_for("NZ").currency
+SINGAPORE = shop.custom_market("SG", currency="SGD 1.3").currency
+
+
+@pytest.mark.parametrize(
+    ("cur", "text"),
+    [(NEW_ZEALAND, t) for t in ("200 dollars", "200 bucks", "$200 dollars", "NZ$200 dollars",
+                                "200 NZD", "NZD 200", "NZ$200", "NZD 200 dollars")]
+    + [(SINGAPORE, t) for t in ("200 dollars", "200 bucks", "$200 dollars", "S$200 dollars",
+                                "200 SGD", "SGD 200", "S$200")],
+)  # fmt: skip
+def test_parse_money_takes_dollars_beside_a_marked_dollar_code(cur, text):
+    assert shop.parse_money(text, cur) == 20000
+
+
+@pytest.mark.parametrize(
+    ("cur", "text"),
+    [(NEW_ZEALAND, "200 AUD"), (NEW_ZEALAND, "US$200 dollars"), (NEW_ZEALAND, "€200 dollars"),
+     (NEW_ZEALAND, "200 AUD dollars"), (NEW_ZEALAND, "dollars"), (SINGAPORE, "200 AUD"),
+     (SINGAPORE, "US$200 dollars"), (shop.market_for("MX").currency, "200 dollars"),
+     (shop.custom_market("PL", currency="PLN 3.8").currency, "200 dollars")],
+)  # fmt: skip
+def test_parse_money_with_a_marked_code_refuses_another_currencys_name(cur, text):
+    with pytest.raises(shop.ShopError):
+        shop.parse_money(text, cur)
+
+
 def test_money_errors_show_an_example_in_the_markets_own_style():
     with pytest.raises(shop.ShopError, match=r"like 200 or 49,90, got 'abc'"):
         shop.parse_money("abc", EURO)

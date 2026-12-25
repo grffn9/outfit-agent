@@ -39,6 +39,7 @@ _SPACE = "[ \u00a0\u202f]"  # plain, no-break and narrow no-break
 _DASH = r"[.,:/][-–—]"  # stands for no cents on a tag: 299:-  299,-  49.–  1,299/-
 _SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€¥￥₹])"  # $, £, €, ¥, ₹, C$, A$, CA$, AU$
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
+_DOLLAR_WORDS = r"dollars?|bucks"
 _TWO_WAY_MARK = re.compile(r"(?:[€£]|euro?|gbp)$", re.I)  # written before or after an amount
 _NUMBER_NEXT = re.compile(r"\s*[.,]?\d")
 # Plurals ending in "s" or "es" are found from the singular. Two-word names are written with a
@@ -111,12 +112,12 @@ class Currency:
     lakhs: bool = False  # and 1,29,990, as in India
     whole: bool = False  # prices have no cents, as in Japan
     marks: str = ""  # regex of what is also written before or after an amount: kr, CHF, 円
-    words: str = ""  # regex of its code and names, where `marks` is empty: usd, dollars
+    words: str = ""  # regex of its code and names, or just names beside `marks`: dollars
 
     @property
     def sign(self) -> str:
         """Regex of the currency's own sign: €, or $, C$ and CA$ for Canadian dollars."""
-        if self.symbol != "$":
+        if self.symbol not in ("$", f"{self.code} "):  # a code for a symbol may be a dollar's
             return re.escape(self.symbol)
         return rf"(?:{self.code[0]}{self.code[1]}?)?\$"
 
@@ -622,7 +623,7 @@ MARKETS = {
     ),
     "NZ": Market(
         "New Zealand",
-        Currency("NZD", "$", "New Zealand dollars", marks="nzd"),
+        Currency("NZD", "$", "New Zealand dollars", marks="nzd", words=_DOLLAR_WORDS),
         1.7,
         (
             Store(
@@ -701,6 +702,10 @@ _KNOWN_CURRENCIES = {m.currency.code: m for m in (US_MARKET, *MARKETS.values())}
 _WORD_CODES = frozenset("ALL BOB CUP GEL MAD MOP PEN TOP TRY".split())
 # '4.500' is four and a half of these, so a point there never groups thousands.
 _THREE_DECIMALS = frozenset("BHD JOD KWD OMR".split())
+# Codes OUTFIT_CURRENCY can name whose amounts are also called dollars.
+_DOLLAR_CODES = frozenset(
+    "BBD BMD BND BSD BZD FJD GYD HKD JMD KYD LRD NAD SBD SGD SRD TTD TWD XCD".split()
+)
 _TIER_WORDS = {"budget": 1, "mid": 2, "premium": 3}
 
 
@@ -725,6 +730,7 @@ def _custom_currency(text: str) -> tuple[Currency, float]:
         decimal_comma=code not in _THREE_DECIMALS,
         spaces=True,
         marks=f"(?-i:{code})" if code in _WORD_CODES else code,
+        words=_DOLLAR_WORDS if code in _DOLLAR_CODES else "",
     )
     return currency, rate
 
