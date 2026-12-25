@@ -114,6 +114,33 @@ def test_presenting_is_formal_but_a_present_is_not(title, big):
         ("Marathon training", True),
         ("Strength training", True),
         ("Cross-training", True),
+        ("Grocery pickup", False),
+        ("Pickup truck inspection", False),
+        ("Pickup bike from the shop", False),
+        ("Pick up football tickets", False),
+        ("Return skis", False),
+        ("Gymboree party", False),
+        ("Return swimsuit", False),
+        ("Hitchhiking documentary", False),
+        ("Rate hike webinar", False),
+        ("Run errands", False),
+        ("Running late", False),
+        ("Dry run", False),
+        ("Grocery run", False),
+        ("Pickup basketball", True),
+        ("Pickup volleyball", True),
+        ("Pick-up game", True),
+        ("Hiking", True),
+        ("Hike", True),
+        ("Morning run", True),
+        ("Trail running", True),
+        ("Work out with Sam", True),
+        ("Workouts", True),
+        ("Gymnastics", True),
+        ("Rock climbing", True),
+        ("Swimming", True),
+        ("Skiing", True),
+        ("Intramurals", True),
     ],
 )
 def test_only_exercise_calls_for_workout_clothes(stocked, title, active):
@@ -121,6 +148,40 @@ def test_only_exercise_calls_for_workout_clothes(stocked, title, active):
     sug = rules_outfit(ctx_for(TUE, 60, events=[event]), stocked.items(), [])
     assert bool(sug.bring) is active
     assert any("workout clothes" in tip for tip in sug.tips) is active
+
+
+@pytest.mark.parametrize(
+    ("title", "kind"),
+    [
+        ("Makeshift theater", "day out"),
+        ("Redshift demo", "day out"),
+        ("Work out with Sam", "day out"),
+        ("Finalize taxes", "day out"),
+        ("Classical concert", "day out"),
+        ("Classic car show", "day out"),
+        ("Example gallery", "day out"),
+        ("Informal dinner", "day out"),
+        ("Evening shift", "work day"),
+        ("Shifts", "work day"),
+        ("Night-shift", "work day"),
+        ("Work", "work day"),
+        ("Team meetings", "work day"),
+        ("Advisory board", "work day"),
+        ("Final exam", "class day"),
+        ("Finals", "class day"),
+        ("Exams", "class day"),
+        ("Quizzes", "class day"),
+        ("Yoga class", "class day"),
+        ("Classes", "class day"),
+        ("Masterclass", "class day"),
+        ("Lectures", "class day"),
+        ("Interviews", "big day"),
+        ("Meet the clients", "big day"),
+    ],
+)
+def test_event_words_set_the_kind_of_day(title, kind):
+    event = Event(title, datetime(2026, 11, 24, 12), datetime(2026, 11, 24, 13))
+    assert day_needs(ctx_for(TUE, 60, events=[event])).day_kind == kind
 
 
 @pytest.mark.parametrize(
@@ -133,6 +194,10 @@ def test_only_exercise_calls_for_workout_clothes(stocked, title, active):
         ("Sport hoodie", True),
         ("Sports pullover", True),
         ("Sportswear zip-up", True),
+        ("Passport travel vest", False),
+        ("Soundtrack sweater", False),
+        ("Tracksuit top", True),
+        ("Gymshark hoodie", True),
     ],
 )
 def test_sport_coat_is_not_athletic_wear(name, athletic):
