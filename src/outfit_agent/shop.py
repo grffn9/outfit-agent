@@ -1219,10 +1219,18 @@ def check_verdict(answer: object, req: ShopRequest) -> Verdict:
     )
 
 
+def _has_color(words: set[str], colors: list[str]) -> bool:
+    """Whether every word of one of the colors ('light blue') is among the words."""
+    names = (set(re.findall(r"[a-z]+", color)) for color in colors)
+    return any(name and name <= words for name in names)
+
+
 def rules_verdict(find: str, price: int, req: ShopRequest) -> Verdict:
     category = want_category(find)
     words = set(re.findall(r"[a-z]+", find.lower()))
-    similar = [it.id for it in req.items if it.category == category and words & set(it.colors)]
+    similar = [
+        it.id for it in req.items if it.category == category and _has_color(words, it.colors)
+    ]
     asked = any(
         w.category == category
         and (words & set(w.kind.split()) or w.kind in (category, f"{category}s"))
