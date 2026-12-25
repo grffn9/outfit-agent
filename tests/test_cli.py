@@ -1,5 +1,6 @@
 """End to end through `outfit ...` with a temporary closet; no network or LLM calls."""
 
+import sqlite3
 import ssl
 from datetime import date, timedelta
 from pathlib import Path
@@ -289,6 +290,31 @@ def test_with_only_my_items(home, capsys):
         "BTM-001",
         "LYR-002",
     }
+
+
+@pytest.mark.parametrize("days", ["999999999", "-999999999", "9999999999999"])
+def test_history_days_out_of_range_is_an_error(home, capsys, days):
+    code, out, err = run(capsys, "history", "--days", days)
+    assert code == 1 and not out
+    assert err.startswith("error: ") and "--days" in err
+
+
+def test_a_locked_closet_is_an_error(home, capsys, monkeypatch):
+    class ImpatientCloset(Closet):
+        """Fails at once on a lock instead of waiting out SQLite's 5 seconds."""
+
+        def __init__(self, path):
+            super().__init__(path)
+            self.conn.execute("PRAGMA busy_timeout = 0")
+
+    monkeypatch.setattr(cli, "Closet", ImpatientCloset)
+    other = sqlite3.connect(home / "data" / "closet.db")
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        code, _, err = run(capsys, "wore", "TOP-001")
+    finally:
+        other.close()
+    assert code == 1 and err == "error: database is locked\n"
 
 
 def test_statuses_and_errors(home, capsys):

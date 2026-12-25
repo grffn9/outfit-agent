@@ -243,11 +243,15 @@ def cmd_skip(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_history(args, cfg: Config, closet: Closet) -> None:
+    try:
+        since = today(cfg) - timedelta(days=args.days)
+    except OverflowError as e:
+        raise CLIError(f"--days {args.days} is out of range") from e
     items = _by_id(closet)
     rows = closet.conn.execute(
         "SELECT day, status, items, source FROM outfits WHERE kind != 'trip' AND day >= ? "
         "ORDER BY day DESC",
-        ((today(cfg) - timedelta(days=args.days)).isoformat(),),
+        (since.isoformat(),),
     ).fetchall()
     if not rows:
         print("No outfits logged yet.")
@@ -835,6 +839,7 @@ def main(argv: list[str] | None = None) -> int:
         FetchError,
         serve.ServeError,
         OSError,
+        sqlite3.Error,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
