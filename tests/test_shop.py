@@ -1324,6 +1324,23 @@ def test_offline_rules_mention_the_style(stocked):
     assert "preppy" in got.reason
 
 
+@pytest.mark.parametrize(
+    ("color", "find", "matches"),
+    [("light blue", "light blue shirt", True), ("light blue", "light-blue shirt", True),
+     ("light-blue", "light blue shirt", True), ("light blue", "blue shirt", False),
+     ("light blue", "light shirt", False), ("blue", "light blue shirt", True),
+     ("blue", "navy shirt", False), ("青", "blue shirt", False)],
+)  # fmt: skip
+def test_offline_verdict_finds_similar_clothes_by_every_word_of_a_color(
+    closet, color, find, matches
+):
+    for name in ("Shirt one", "Shirt two"):
+        closet.add({"name": name, "category": "top", "colors": [color]})
+    got = shop.rules_verdict(find, 30_00, request(items=closet.items()))
+    assert got.similar == (["TOP-001", "TOP-002"] if matches else [])
+    assert (got.verdict == "skip") == matches
+
+
 def test_shop_style_option_reaches_the_model(home, capsys, monkeypatch):
     chain = FakeChain({"picks": [pick()]}, name="claude")
     monkeypatch.setattr(cli, "make_chain", lambda cfg, no_llm: chain)
