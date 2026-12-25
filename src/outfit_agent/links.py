@@ -41,9 +41,20 @@ def on_domain(url: str, domain: str) -> bool:
     return (host == domain or host.endswith(f".{domain}")) and bool(parts.path.strip("/"))
 
 
+def _redirect_url(url: str, location: str) -> str:
+    """Where a redirect leads, with raw spaces percent-encoded; ValueError if it's malformed.
+
+    A space in the host is left alone, so `on_domain` still turns it down.
+    """
+    parts = urllib.parse.urlsplit(urllib.parse.urljoin(url, location.strip()))
+    _ = parts.port  # reading it raises ValueError for a bad port
+    path, query, fragment = (part.replace(" ", "%20") for part in parts[2:])
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, fragment))
+
+
 def fetch_page(url: str, domain: str, opener=None) -> tuple[int, str, str]:
     """(status, final URL, start of the page). Leaving the store counts as 404; a network
-    failure or redirect loop is status 0."""
+    failure, malformed redirect or redirect loop is status 0."""
     opener = opener or NO_REDIRECT_OPENER
     for _ in range(MAX_REDIRECTS + 1):
         if not on_domain(url, domain):
@@ -59,7 +70,10 @@ def fetch_page(url: str, domain: str, opener=None) -> tuple[int, str, str]:
             e.close()
             if code not in REDIRECTS or not location:
                 return code, url, ""
-            url = urllib.parse.urljoin(url, location)
+            try:
+                url = _redirect_url(url, location)
+            except ValueError:
+                return 0, url, ""
         except (OSError, ValueError, http.client.HTTPException):  # URLError is an OSError
             return 0, url, ""
     return 0, url, ""
