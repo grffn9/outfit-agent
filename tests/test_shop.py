@@ -384,6 +384,26 @@ def test_store_search_links_encode_the_query():
         ("wool beanie", "accessory"),
         ("chelsea boots", "shoes"),
         ("navy blazer", "outerwear"),
+        ("trainers", "shoes"),
+        ("boot", "shoes"),
+        ("white sneaker", "shoes"),
+        ("sandal", "shoes"),
+        ("loafer", "shoes"),
+        ("high tops", "shoes"),
+        ("flip flops", "shoes"),
+        ("jean", "bottom"),
+        ("chino", "bottom"),
+        ("sweatpants", "bottom"),
+        ("raincoats", "outerwear"),
+        ("trench", "outerwear"),
+        ("puffer", "outerwear"),
+        ("puffer vest", "layer"),
+        ("suit", "outerwear"),
+        ("dress watches", "accessory"),
+        ("wool scarves", "accessory"),
+        ("short sleeve polo", "top"),
+        ("boots to wear with a dress", "shoes"),
+        ("slip in shoes", "shoes"),
         ("mystery thing", "top"),
     ],
 )
@@ -398,6 +418,24 @@ def test_parse_wants_splits_and_dedupes():
         ("rain jacket", "outerwear"),
         ("boots", "shoes"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "kinds"),
+    [
+        ("black and white sneakers", ["black and white sneakers"]),
+        ("jeans, striped blue and off-white shirt", ["jeans", "striped blue and off-white shirt"]),
+        ("red and dark green dress", ["red and dark green dress"]),
+        ("black-and-white scarf", ["black-and-white scarf"]),
+        ("sneakers in black and white", ["sneakers in black and white"]),
+        ("boots and black and white sneakers", ["boots", "black and white sneakers"]),
+        ("jeans in black and white sneakers", ["jeans in black", "white sneakers"]),
+        ("black jeans and white sneakers", ["black jeans", "white sneakers"]),
+        ("rain jacket and boots", ["rain jacket", "boots"]),
+    ],
+)
+def test_parse_wants_keeps_color_pairs_together(text, kinds):
+    assert [w.kind for w in shop.parse_wants(text)] == kinds
 
 
 def test_gaps_in_a_full_closet_and_an_empty_one(stocked):
@@ -508,6 +546,22 @@ def test_model_plan_problems_are_rejected(stocked, answer, message):
     req = request(wants="jeans", items=stocked.items())
     with pytest.raises(shop.SuggestionError, match=message):
         shop.check_plan_answer(answer, req)
+
+
+@pytest.mark.parametrize(
+    "wants", ["mystery thing", "dress whatsits", "suit", "jeans, espadrilloes"]
+)
+def test_a_guessed_category_never_rejects_a_model_plan(wants):
+    answer = {"picks": [pick(category="shoes", store="Quince", pairs_with=[])]}
+    plan = shop.check_plan_answer(answer, request(wants=wants))
+    assert [p.category for p in plan.picks] == ["shoes"]
+
+
+@pytest.mark.parametrize("wants", ["trench", "boots for work", "black and white sneakers"])
+def test_a_known_garment_still_rejects_other_categories(wants):
+    answer = {"picks": [pick(category="top", pairs_with=[])]}
+    with pytest.raises(shop.SuggestionError, match="didn't ask"):
+        shop.check_plan_answer(answer, request(wants=wants))
 
 
 def test_a_link_off_the_store_is_dropped_before_any_fetch(stocked):
