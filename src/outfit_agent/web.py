@@ -74,6 +74,7 @@ from .web_store import (
     UserContext,
     UserStorage,
     WebStorage,
+    small_number,
 )
 
 log = logging.getLogger("outfit_agent.web")
@@ -1063,13 +1064,13 @@ the server.</p>
 
         pos: int | None = None
         if raw_pos:
-            if not raw_pos.isdigit():
+            pos = small_number(raw_pos)
+            if pos is None:
                 keys = await run_in_threadpool(store.list_keys)
                 err = '<p class="card err" role="alert">Position must be a positive number.</p>'
                 return self._render_edit_page(
                     request, existing, keys, error_html=err, status_code=422
                 )
-            pos = int(raw_pos)
 
         new_secret = str(api_key) if isinstance(api_key, str) else None
         try:
@@ -1144,7 +1145,7 @@ the server.</p>
         finally:
             await form.close()
 
-        position = int(raw_pos) if raw_pos.isdigit() else None
+        position = small_number(raw_pos)
         store = self._user_storage(identity)
         try:
             await run_in_threadpool(store.move_key, key_id, direction=direction, position=position)

@@ -477,7 +477,26 @@ def test_history_pages_through_every_record_with_overall_totals(client, rsa_key,
     assert not set(first_refs) & set(second_refs)
     assert (_today() - timedelta(days=55)).isoformat() in second
     assert _refs(client.get("/history?page=99", headers=alice).text) == second_refs
-    assert _refs(client.get("/history?page=x", headers=alice).text) == first_refs
+    for odd in ("x", "\u00b2", "9" * 5000):
+        page = client.get("/history", params={"page": odd}, headers=alice)
+        assert page.status_code == 200 and _refs(page.text) == first_refs
+
+
+@pytest.mark.parametrize(
+    ("day", "shown", "missing"),
+    [
+        ("0001-01-01", "/today?date=0001-01-02", "Previous day"),
+        ("9999-12-31", "/today?date=9999-12-30", "Next day"),
+    ],
+)
+def test_first_and_last_possible_days_link_only_to_real_days(
+    client, rsa_key, data_dir, day, shown, missing
+):
+    _seed(data_dir)
+    res = client.get("/today", params={"date": day}, headers=as_user(rsa_key))
+    assert res.status_code == 200
+    assert f'href="{shown}"' in res.text and '<a href="/today">Today</a>' in res.text
+    assert missing not in res.text
 
 
 def test_skipped_days_do_not_count_as_worn(data_dir):

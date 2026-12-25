@@ -45,6 +45,7 @@ from .web_closet import (
     check_photo_count,
     check_upload,
 )
+from .web_store import small_number
 
 CATEGORY_LABELS = {
     "top": "Top (shirt, tee, blouse)",
@@ -361,10 +362,9 @@ tags). iPhone HEIC photos need converting to JPEG first.</p>
 
     @staticmethod
     def _reset_notice(request: Request) -> str:
-        raw = request.query_params.get("reset", "")
-        if not raw.isdigit():
+        n = small_number(request.query_params.get("reset", ""))
+        if n is None:
             return ""
-        n = int(raw)
         return (
             f'<p class="card ok" role="status">{n} item{"" if n == 1 else "s"} moved from the '
             "laundry back to available.</p>"

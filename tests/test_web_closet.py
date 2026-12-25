@@ -491,6 +491,13 @@ def test_edit_fields_notes_and_statuses(client, rsa_key, data_dir):
     )
 
 
+@pytest.mark.parametrize("value", ["\u00b2", "9" * 5000])
+def test_odd_reset_counts_show_the_closet_without_a_notice(client, rsa_key, value):
+    res = client.get("/closet", params={"reset": value}, headers=as_user(rsa_key))
+    assert res.status_code == 200
+    assert "moved from the laundry" not in res.text
+
+
 def test_notes_added_at_the_same_time_cannot_pass_the_limit(data_dir, run_together):
     limit = web_closet.LIMITS["notes"]
     closet = UserCloset(_storage(data_dir))
