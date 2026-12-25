@@ -1,8 +1,10 @@
 from datetime import UTC, date, datetime, timedelta
 
+import icalendar
 import pytest
 
 from outfit_agent import events, http
+from outfit_agent.web_calendars import CalendarInputError, read_upload
 from tests.conftest import FIXTURES
 
 ICS = (FIXTURES / "school.ics").read_text(encoding="utf-8")
@@ -147,3 +149,93 @@ def test_unexpected_expansion_failure_skips_only_that_calendar(tmp_path):
     )
     assert [e.title for e in found] == ["Good"]
     assert len(warnings) == 1 and "calendar 1 skipped" in warnings[0]
+
+
+def zoned(tzid: str, standard: str, first: str = "16010101T020000", offset: str = "-0100") -> str:
+    """A feed with a class at 10:00 in a custom timezone, Outlook style: the Windows epoch as
+    the first change, and summer an hour ahead of winter."""
+    zone = f"""BEGIN:VTIMEZONE
+TZID:{tzid}
+BEGIN:STANDARD
+DTSTART:{first}
+TZOFFSETFROM:+0000
+TZOFFSETTO:{offset}
+{standard}
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:{first}
+TZOFFSETFROM:{offset}
+TZOFFSETTO:+0000
+RRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3
+END:DAYLIGHT
+END:VTIMEZONE
+"""
+    event = f"SUMMARY:Class\nDTSTART;TZID={tzid}:20261124T100000\nDURATION:PT1H"
+    return feed(event).replace("BEGIN:VEVENT", zone + "BEGIN:VEVENT", 1)
+
+
+@pytest.fixture
+def zones_built(monkeypatch):
+    """TZIDs icalendar builds a timezone for. Each is a plain UTC, so a regression fails, not
+    hangs. Use a TZID no other test does: icalendar keeps them for the whole process."""
+    built = []
+
+    def to_tz(zone, *args, **kwargs):
+        built.append(str(zone["TZID"]))
+        return UTC
+
+    monkeypatch.setattr(icalendar.Timezone, "to_tz", to_tz)
+    return built
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "RRULE:FREQ=YEARLY;INTERVAL=0",
+        "RRULE:FREQ=YEARLY;INTERVAL=-1",
+        "RRULE:FREQ=SECONDLY",
+        "RRULE:FREQ=MINUTELY;COUNT=2",
+        "RRULE:FREQ=HOURLY;INTERVAL=9000",
+        "RRULE:FREQ=YEARLY\nRRULE:FREQ=SECONDLY",
+        "RRULE:FREQ=YEARLY\nEXRULE:FREQ=SECONDLY",
+        "rrule:freq=secondly",
+        "COMMENT:x\u2028RRULE:FREQ=SECONDLY",  # a line break to the timezone reader only
+        f"RRULE:FREQ=DAILY;BYMINUTE={','.join(map(str, range(60)))}",
+    ],
+)
+def test_runaway_timezone_rules_are_refused_before_use(zones_built, rule):
+    text = zoned("Runaway Zone", rule)
+    with pytest.raises(events.CalendarError):
+        events.parse_events(text, *TUESDAY)
+    with pytest.raises(CalendarInputError):  # an upload is parsed too, in the same process
+        read_upload("feed.ics", text.encode())
+    assert zones_built == []
+
+
+def test_a_runaway_timezone_does_not_reach_a_later_feed(monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(icalendar.Timezone, "to_tz", lambda *args, **kwargs: UTC)
+        with pytest.raises(events.CalendarError):
+            events.parse_events(zoned("Shared Zone", "RRULE:FREQ=SECONDLY"), *TUESDAY, UTC)
+    good = zoned("Shared Zone", "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11")
+    assert [e.when() for e in events.parse_events(good, *TUESDAY, UTC)] == ["11:00-12:00"]
+
+
+@pytest.mark.parametrize(
+    "tzid, standard, first",
+    [
+        ("Outlook Zone", "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11", "16010101T020000"),
+        ("Exchange Zone", "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11", "00010101T000000"),
+        ("Google Zone", "TZNAME:EST\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU", "19701101T020000"),
+        (
+            "Apple Zone",
+            "RRULE:FREQ=YEARLY;UNTIL=20301103T060000Z;BYMONTH=11",
+            "20071104T020000",
+        ),
+        ("Dated Zone", "RDATE:20261101T020000", "20251102T020000"),
+        ("Fixed Zone", "TZNAME:X", "20261101T020000"),
+    ],
+)
+def test_ordinary_custom_timezones_are_kept(tzid, standard, first):
+    found = events.parse_events(zoned(tzid, standard, first), *TUESDAY, UTC)
+    assert [e.when() for e in found] == ["11:00-12:00"]
