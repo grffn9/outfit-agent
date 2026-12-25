@@ -102,8 +102,8 @@ def _colors(value: object) -> list[str]:
 
 def clean_fields(raw: dict, partial: bool = False) -> dict:
     """Validated item fields from model output or user edits. With partial=True, only the
-    fields present are returned (for edits); otherwise name and category are required and
-    the rest get defaults."""
+    fields present are returned (for edits), and a name can't be blanked; otherwise name and
+    category are required and the rest get defaults."""
     out: dict = {}
     for key in TEXT_FIELDS:
         if key in raw and raw[key] is not None:
@@ -128,11 +128,10 @@ def clean_fields(raw: dict, partial: bool = False) -> dict:
         raise ItemError(
             f"unknown field(s): {', '.join(sorted(unknown))} (fields: {', '.join(FIELDS)})"
         )
-    if not partial:
-        if not out.get("name"):
-            raise ItemError("an item needs a name")
-        if "category" not in out:
-            raise ItemError("an item needs a category")
+    if (not partial or "name" in raw) and not out.get("name"):
+        raise ItemError("an item needs a name")
+    if not partial and "category" not in out:
+        raise ItemError("an item needs a category")
     return out
 
 

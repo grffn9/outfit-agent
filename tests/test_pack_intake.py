@@ -229,6 +229,12 @@ def test_add_item_cleans_fields_before_copying_photos(closet, tmp_path):
     assert closet.get("TOP-001").photos == ["TOP-001-1.jpg"]
 
 
+def test_an_update_keeps_the_name_when_the_model_leaves_it_empty(stocked, tmp_path):
+    match = stocked.get("OUT-001")
+    item = update_item(stocked, match, {"name": "", "brand": "Acme"}, [], tmp_path / "photos")
+    assert (item.name, item.brand) == (match.name, "Acme")
+
+
 def test_failed_update_removes_the_photos_it_copied(stocked, tmp_path, monkeypatch):
     photo = tmp_path / "tag.jpg"
     photo.write_bytes(b"tag")
