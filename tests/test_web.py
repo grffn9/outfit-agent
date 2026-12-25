@@ -262,6 +262,33 @@ def test_run_logs_the_development_warning(monkeypatch, caplog):
     assert "Development mode" in caplog.text
 
 
+def test_run_serves_the_app_with_the_morning_scheduler_on(monkeypatch, tmp_path):
+    import uvicorn
+
+    built, served = [], []
+    create_app = web.create_app
+
+    def spy(settings, **kw):
+        app = create_app(settings, **kw)
+        built.append((app, settings, kw))
+        return app
+
+    monkeypatch.setattr(web, "create_app", spy)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append((app, kw)))
+    env = {"APP_ENV": "development", "DEV_AUTH_EMAIL": ALICE}
+    settings = web.load_settings(env, root=tmp_path)
+    web.run(settings, "127.0.0.9", 8123)
+
+    [(app, used, options)] = built
+    assert used is settings
+    assert options.get("morning_every") == web.MORNING_EVERY
+    [(served_app, server)] = served
+    assert served_app is app
+    assert (server["host"], server["port"]) == ("127.0.0.9", 8123)
+    assert server["access_log"] is False
+    assert server["server_header"] is False
+
+
 # ---- JWT verification ----------------------------------------------------------------------
 
 
