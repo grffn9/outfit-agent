@@ -111,8 +111,6 @@ def merge_update(item: Item, fields: dict, edits: dict | None = None) -> dict:
     win (tags are more reliable than an earlier guess), notes are appended. `edits` are the
     fields the user set themselves: they apply as given, though new notes are still appended."""
     edits = edits or {}
-    if edits.get("name") == "":
-        raise ItemError("an item needs a name")
     update = {}
     for key, value in (fields | edits).items():
         if key in edits and (key != "notes" or not value):

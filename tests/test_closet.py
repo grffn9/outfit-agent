@@ -50,6 +50,17 @@ def test_bad_fields_are_rejected():
         parse_assignments(["warmth"])
 
 
+@pytest.mark.parametrize("name", ["", "  \t ", None])
+def test_a_blank_name_is_refused_in_an_edit(stocked, name):
+    with pytest.raises(ItemError, match="needs a name"):
+        clean_fields({"name": name}, partial=True)
+    with pytest.raises(ItemError, match="needs a name"):
+        stocked.update("TOP-002", {"name": name, "size": "L"})
+    item = stocked.get("TOP-002")
+    assert (item.name, item.size) == ("Grey crew tee", "")
+    assert clean_fields({"size": ""}, partial=True) == {"size": ""}
+
+
 @pytest.mark.parametrize("field", ["warmth", "formality"])
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity", float("nan"), "NaN"])
 def test_non_finite_levels_are_rejected(field, value):
