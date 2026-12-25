@@ -1045,7 +1045,7 @@ class UserOutfits:
                 conn.execute(
                     "INSERT OR REPLACE INTO web_morning_runs "
                     "(owner, day, created, token, lease_until, done, closet) "
-                    "VALUES (?, ?, ?, ?, ?, ?, '')",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         self.owner,
                         day.isoformat(),
@@ -1053,6 +1053,7 @@ class UserOutfits:
                         token,
                         _later(MORNING_LEASE),
                         RUNNING,
+                        self._closet_mark(conn),  # before the pick reads the closet
                     ),
                 )
                 conn.commit()
@@ -1095,8 +1096,8 @@ class UserOutfits:
 
     def _end_claim(self, day: date, token: str, *, outcome: str) -> None:
         """'done' (the day has an outfit), 'nothing' (nothing suited: retry after
-        `MORNING_RETRY` or a closet change), 'wait' (for the AI profile; the next pass tries) or
-        'retry' (let it go; the next pass tries)."""
+        `MORNING_RETRY` or once the closet differs from when the claim was taken), 'wait' (for
+        the AI profile; the next pass tries) or 'retry' (let it go; the next pass tries)."""
         with self._db() as closet:
             conn = closet.conn
             key = (self.owner, day.isoformat(), token, RUNNING)
@@ -1108,9 +1109,9 @@ class UserOutfits:
                 )
             elif outcome == "nothing":
                 conn.execute(
-                    "UPDATE web_morning_runs SET done = ?, lease_until = ?, closet = ? "
+                    "UPDATE web_morning_runs SET done = ?, lease_until = ? "
                     "WHERE owner = ? AND day = ? AND token = ? AND done = ?",
-                    (NOTHING_SUITED, _later(MORNING_RETRY), self._closet_mark(conn), *key),
+                    (NOTHING_SUITED, _later(MORNING_RETRY), *key),
                 )
             elif outcome == "wait":
                 conn.execute(
