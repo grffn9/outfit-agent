@@ -158,6 +158,8 @@ def test_malformed_and_repeated_connections_are_ignored():
             {"provider": "openai"},
             connection("openai", ""),
             connection("openai", "sk-line\r\nbreak"),
+            connection("openai", "sk-made-up\u2026wxyz"),
+            connection("openai", "sk-made-up-key\u200b"),
             {"provider": 7, "key": "sk-number"},
             connection("gemini", GEMINI_KEY),
             connection("gemini", "AIza-a-second-one"),

@@ -666,6 +666,34 @@ def test_user_storage_key_validation_errors(tmp_path: Path):
         alice.add_key("openai", "sk-valid-key-123", model="x" * 201)
 
 
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "sk-made-up\u2026wxyz",  # shortened by a provider's dashboard
+        "sk-made-up-key\u200b",  # a trailing zero-width space, which strip() keeps
+        "sk-made-up key",
+        "sk-made-up\nkey",
+        "sk-made-up\x7fkey",
+    ],
+)
+def test_key_that_cannot_go_in_a_header_is_refused(tmp_path: Path, bad_key):
+    rsa_key = Key("k1")
+    client, fake_http, data_dir = _make_client(tmp_path, rsa_key)
+    store = _user_store(data_dir)
+    saved = store.add_key("openai", GOOD_KEY)
+    headers = {**as_user(rsa_key, ALICE), "Origin": ORIGIN}
+    form = {"csrf_token": csrf_token(client, headers), "api_key": bad_key}
+
+    added = client.post("/keys", data={**form, "provider": "openai"}, headers=headers)
+    edited = client.post(f"/keys/{saved.id}", data=form, headers=headers)
+    for page in (added, edited):
+        assert page.status_code == 422
+        assert "Copy the whole key again" in page.text
+        assert "sk-made-up" not in page.text
+    assert [c.api_key for c in store.credentials()] == [GOOD_KEY]
+    assert fake_http.calls == []
+
+
 OTHER_SECRET = "an-older-app-secret-key-of-32-chars-or-more"
 GOOD_KEY = "sk-proj-readable-key-1234567890"
 
