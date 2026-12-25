@@ -13,9 +13,11 @@ import json
 import logging
 import re
 import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -100,6 +102,8 @@ class FakeCalendarNet:
         self.refresh_tokens: set[str] = set()
         self.issued = 0
         self.refreshes = 0
+        self.rotate = False  # each refresh token works once and is replaced, as Microsoft may do
+        self.token_lock = threading.Lock()  # the provider spends a refresh token only once
         self.revoked: list[str] = []
         self.events: list[dict] = [{"title": "Design Review", "hour": 15, "where": "Studio 2"}]
         # the account's other calendars, by ID: name, events and optionally the status to answer
@@ -203,12 +207,18 @@ class FakeCalendarNet:
             body = {"access_token": access, "refresh_token": refresh, "expires_in": self.ttl}
             return 200, json.dumps(body).encode()
         if form.get("grant_type") == "refresh_token":
-            if form.get("refresh_token") not in self.refresh_tokens:
-                return 400, b'{"error": "invalid_grant"}'
-            self.refreshes += 1
-            access = f"ya29.refreshed-{self.refreshes}-xyz"
-            self.valid.add(access)
-            return 200, json.dumps({"access_token": access, "expires_in": 3600}).encode()
+            with self.token_lock:
+                if form.get("refresh_token") not in self.refresh_tokens:
+                    return 400, b'{"error": "invalid_grant"}'
+                self.refreshes += 1
+                access = f"ya29.refreshed-{self.refreshes}-xyz"
+                self.valid.add(access)
+                body = {"access_token": access, "expires_in": 3600}
+                if self.rotate:
+                    self.refresh_tokens.remove(form["refresh_token"])
+                    body["refresh_token"] = f"1//rotated-{self.refreshes}-xyz"
+                    self.refresh_tokens.add(body["refresh_token"])
+            return 200, json.dumps(body).encode()
         return 400, b'{"error": "unsupported_grant_type"}'
 
     def api_calls(self) -> list[dict]:
@@ -549,6 +559,41 @@ def test_a_401_refreshes_once_and_a_dead_refresh_token_is_reported(data_dir, net
     day = cals.day_events(_today(), UTC)
     assert day.events == [] and "connect again" in day.notes[0]
     assert cals.sources()[0].status == "error"
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_overlapping_reads_share_one_refresh_of_a_rotating_token(data_dir, net, provider):
+    _linked(data_dir, net, provider)
+    net.rotate = True
+    net.valid.clear()  # revoked early on the provider's side
+    both_refused = threading.Barrier(2)
+    both_refreshing = threading.Barrier(2)
+
+    def overlapping(url: str, **kwargs):
+        if urllib.parse.urlsplit(url).path.endswith("/token"):
+            # Give the other read time to send the same refresh token. When it waits its turn, as
+            # it should, it never gets here and this one goes on alone.
+            try:
+                both_refreshing.wait(timeout=1)
+            except threading.BrokenBarrierError:
+                pass
+        answer = net(url, **kwargs)
+        if answer[0] == 401:  # neither read may refresh until both hold the refused token
+            both_refused.wait(timeout=30)
+        return answer
+
+    # one per web request, as in the app
+    readers = [_calendars(data_dir, overlapping) for _ in range(2)]
+    with ThreadPoolExecutor(2) as pool:
+        days = list(pool.map(lambda cals: cals.day_events(_today(), UTC), readers))
+
+    assert [day.notes for day in days] == [[], []]
+    assert [[e.title for e in day.events] for day in days] == [["Design Review"]] * 2
+    assert len([c for c in net.calls if c.get("grant_type") == "refresh_token"]) == 1
+    # the replacement refresh token was saved, so the calendar stays connected
+    net.valid.clear()
+    assert _titles(_calendars(data_dir, net)) == ["Design Review"]
+    assert net.refreshes == 2
 
 
 def test_disconnect_revokes_and_stops_imports(client, rsa_key, net, data_dir):
