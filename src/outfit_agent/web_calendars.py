@@ -22,6 +22,12 @@ A connected account reads its main calendar until its owner chooses which of its
 (`list_calendars`, `choose_calendars`). The choice is stored encrypted next to the tokens, and
 only IDs the provider lists for that account are accepted.
 
+Connections are named after their account, so two from one provider can be told apart. The
+address comes with the calendar list, so it needs no further permission: the ID of Google's main
+calendar, or the owner of Outlook's. It is stored encrypted next to the tokens, shown only to the
+connection's owner and never logged. Until the provider says (`learn_accounts` asks for
+connections made before addresses were kept), a connection is named by when it was made.
+
 Calendar text is written by other people (anyone can send an invite), so event titles and
 places are cleaned to one short line each and treated as data: the outfit prompt says so, and
 web picks never give the model tools.
@@ -74,6 +80,7 @@ CREATE TABLE IF NOT EXISTS calendar_sources (
     host TEXT NOT NULL DEFAULT '',
     secret TEXT NOT NULL DEFAULT '',
     chosen TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL DEFAULT '',
     checked TEXT NOT NULL DEFAULT '',
@@ -92,6 +99,8 @@ CREATE TABLE IF NOT EXISTS calendar_oauth_states (
 """
 
 ICS_URL, ICS_FILE, GOOGLE, MICROSOFT = "ics_url", "ics_file", "google", "microsoft"
+# Columns added after the table was first created.
+ADDED_COLUMNS = ("chosen", "account")
 KINDS = (ICS_URL, ICS_FILE, GOOGLE, MICROSOFT)
 SOURCE_ID = re.compile(r"cal_[0-9a-f]{16}")
 STATE_TTL = timedelta(minutes=10)
@@ -106,6 +115,8 @@ MAX_PLACE = 120
 MAX_EVENTS = 30  # events of one day given to a pick
 MAX_CHOSEN = 20  # calendars read from one connected account
 MAX_LIST_PAGES = 10  # pages of an account's calendar list
+MAX_ACCOUNT = 254  # an account's address
+LEARN_BUDGET = 10  # seconds after which a page asks no further connection for its account
 REFRESH_EARLY = 60  # seconds before expiry an access token is refreshed
 TIMEOUT = 20
 _CONTROL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
@@ -479,6 +490,14 @@ class AccountCalendar:
     id: str
     name: str
     main: bool = False
+    account: str = ""  # the account's address, when this is its main calendar and it says
+
+
+def _address(text: object) -> str:
+    """An account address from a provider, or empty when it isn't one."""
+    value = text if isinstance(text, str) else ""
+    plain = "@" in value and not _CONTROL.search(value) and not any(c.isspace() for c in value)
+    return value if plain and len(value) <= MAX_ACCOUNT else ""
 
 
 def account_calendars(provider: str, answer: object) -> list[AccountCalendar]:
@@ -491,10 +510,18 @@ def account_calendars(provider: str, answer: object) -> list[AccountCalendar]:
             continue
         if provider == GOOGLE:
             name, main = row.get("summaryOverride") or row.get("summary"), row.get("primary")
+            account = row["id"]
         else:
             name, main = row.get("name"), row.get("isDefaultCalendar")
+            owner = row.get("owner")
+            account = owner.get("address") if isinstance(owner, dict) else ""
         out.append(
-            AccountCalendar(row["id"], _one_line(name, MAX_LABEL) or "(no name)", main is True)
+            AccountCalendar(
+                row["id"],
+                _one_line(name, MAX_LABEL) or "(no name)",
+                main is True,
+                _address(account) if main is True else "",
+            )
         )
     return out
 
@@ -516,6 +543,14 @@ class CalendarSource:
     checked: str = ""
     created: str = ""
     chosen: tuple[str, ...] = ()  # names of the account's chosen calendars; empty = main only
+    account: str = ""  # the connected account's address, when the provider said
+
+    @property
+    def name(self) -> str:
+        """The label, with what tells a connected account from another of the same provider."""
+        if not self.is_oauth:
+            return self.label
+        return f"{self.label} ({self.account or f'connected {_moment_text(self.created)}'})"
 
     @property
     def is_oauth(self) -> bool:
@@ -539,6 +574,15 @@ class DayEvents:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _moment_text(stamp: str) -> str:
+    """Like "Dec 3, 2026, 09:05:00 UTC", from a saved UTC time."""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return "earlier"
+    return f"{moment:%b} {moment.day}, {moment:%Y, %H:%M:%S} UTC"
 
 
 def _hash(state: str) -> str:
@@ -581,22 +625,22 @@ class UserCalendars:
     def _connect(self) -> sqlite3.Connection:
         conn = self.store._connect()
         conn.executescript(SCHEMA)
-        if not self._has_chosen(conn):  # a database from before calendars could be chosen
+        for column in ADDED_COLUMNS:
+            if self._has_column(conn, column):
+                continue
             try:
                 conn.execute(
-                    "ALTER TABLE calendar_sources ADD COLUMN chosen TEXT NOT NULL DEFAULT ''"
+                    f"ALTER TABLE calendar_sources ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                 )
             except sqlite3.OperationalError:
-                if not self._has_chosen(conn):  # else another request just added it
+                if not self._has_column(conn, column):  # else another request just added it
                     conn.close()
                     raise
         return conn
 
     @staticmethod
-    def _has_chosen(conn: sqlite3.Connection) -> bool:
-        return any(
-            r["name"] == "chosen" for r in conn.execute("PRAGMA table_info(calendar_sources)")
-        )
+    def _has_column(conn: sqlite3.Connection, column: str) -> bool:
+        return any(r["name"] == column for r in conn.execute("PRAGMA table_info(calendar_sources)"))
 
     def _aad(self, source_id: str) -> str:
         return f"{self.owner}:calendar:{source_id}"
@@ -616,6 +660,18 @@ class UserCalendars:
             return []
         saved = self.store.crypto.decrypt(row["chosen"], context=self._chosen_aad(row["id"]))
         return [AccountCalendar(c["id"], c["name"], c["main"]) for c in json.loads(saved)]
+
+    def _account_aad(self, source_id: str) -> str:
+        return f"{self.owner}:calendar_account:{source_id}"
+
+    def _open_account(self, row: sqlite3.Row) -> str:
+        """The saved address of a connected account; empty when it isn't known."""
+        if not row["account"]:
+            return ""
+        try:
+            return self.store.crypto.decrypt(row["account"], context=self._account_aad(row["id"]))
+        except SecretError:
+            return ""
 
     # ---- listing -----------------------------------------------------------------------------
 
@@ -642,6 +698,7 @@ class UserCalendars:
             checked=row["checked"],
             created=row["created"],
             chosen=chosen,
+            account=self._open_account(row),
         )
 
     def sources(self) -> list[CalendarSource]:
@@ -938,6 +995,7 @@ class UserCalendars:
                     self._revoke_google(secret_text)
                 raise
             self._record(source_id, "ok", "Connected (read-only).")
+            self._learn_account(source_id)
         log.info("%s connected (read-only)", client.spec.label)
         return self.get(source_id)
 
@@ -1027,7 +1085,7 @@ class UserCalendars:
             query = {"maxResults": "250", "minAccessRole": "reader"}
             base = f"{GOOGLE_API}/users/me/calendarList"
         else:
-            query = {"$top": "100", "$select": "id,name,isDefaultCalendar"}
+            query = {"$top": "100", "$select": "id,name,isDefaultCalendar,owner"}
             base = f"{GRAPH_API}/me/calendars"
         url = f"{base}?{urllib.parse.urlencode(query)}"
         found: dict[str, AccountCalendar] = {}
@@ -1046,7 +1104,56 @@ class UserCalendars:
                         break
         except (FetchError, SecretError) as e:
             raise OAuthError(_safe_message(e, provider_spec(provider).api_host)) from None
+        for main in (c for c in found.values() if c.main):
+            self._save_account(source_id, main.account)
         return sorted(found.values(), key=lambda c: (not c.main, c.name.casefold()))
+
+    def _save_account(self, source_id: str, account: str) -> None:
+        """Keep the account's address, encrypted. An empty one is kept too, unless an address is
+        known: it was asked for, and the provider doesn't say."""
+        conn = self._connect()
+        try:
+            row = self._row(conn, source_id)
+            if row["account"] and account in ("", self._open_account(row)):
+                return
+            conn.execute(
+                "UPDATE calendar_sources SET account = ? WHERE id = ? AND owner = ?",
+                (
+                    self.store.crypto.encrypt(account, context=self._account_aad(source_id)),
+                    source_id,
+                    self.owner,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _learn_account(self, source_id: str) -> None:
+        """Ask whose account a connection is; listing its calendars saves the answer. Not
+        knowing changes only its name, so a failure is left for the next time."""
+        try:
+            self.list_calendars(source_id)
+        except (OAuthError, CalendarNotFoundError, ValueError) as e:
+            log.info("A calendar account couldn't be named: %s", type(e).__name__)
+
+    def learn_accounts(self) -> None:
+        """Name the connections made before their account was kept."""
+        if not self.store.db_path.is_file():
+            return
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id FROM calendar_sources WHERE owner = ? AND account = '' "
+                "AND kind IN (?, ?) ORDER BY created, id",
+                (self.owner, GOOGLE, MICROSOFT),
+            ).fetchall()
+        finally:
+            conn.close()
+        give_up = clock.monotonic() + LEARN_BUDGET
+        for row in rows:
+            if clock.monotonic() > give_up:
+                break
+            self._learn_account(row["id"])
 
     def chosen_ids(self, source_id: str) -> set[str]:
         """IDs of the calendars chosen for an account; empty when only its main one is read."""
@@ -1226,6 +1333,13 @@ class UserCalendars:
             except FetchError as e:
                 log.info("Google token revoke failed: %s", type(e).__name__)
 
+    def _name(self, row: sqlite3.Row) -> str:
+        """A source's name for a note, with an account learned since `row` was read."""
+        try:
+            return self.get(row["id"]).name
+        except CalendarNotFoundError:  # removed meanwhile
+            return self._view(row).name
+
     # ---- a day's events ------------------------------------------------------------------------
 
     def day_events(self, day: date, tz: tzinfo) -> DayEvents:
@@ -1244,7 +1358,7 @@ class UserCalendars:
             conn.close()
         found: list[Event] = []
         for row in rows:
-            kind, host, label = row["kind"], row["host"], row["label"]
+            kind, host = row["kind"], row["host"]
             failed: list[str] = []
             try:
                 if kind == ICS_URL:
@@ -1255,6 +1369,8 @@ class UserCalendars:
                     events = parse_events(self._open(row), day, day + timedelta(days=1), tz)
                 elif kind in (GOOGLE, MICROSOFT):
                     events, failed = self._oauth_events(row, day, tz)
+                    if not row["account"]:
+                        self._learn_account(row["id"])
                 else:
                     continue
             except (
@@ -1268,14 +1384,17 @@ class UserCalendars:
                 log.info("Calendar %s (%s) skipped: %s", kind, host or "file", type(e).__name__)
                 message = _safe_message(e, host)
                 self._record(row["id"], "error", message)
-                result.notes.append(f"{label} couldn't be read ({message}), so it was left out.")
+                result.notes.append(
+                    f"{self._name(row)} couldn't be read ({message}), so it was left out."
+                )
                 continue
             if failed:
                 self._record(
                     row["id"], "error", f"Couldn't read {len(failed)} of the chosen calendars."
                 )
+                name = self._name(row)
                 result.notes.append(
-                    f"{label}: couldn't read {', '.join(failed)}; the rest was used."
+                    f"{name}: couldn't read {', '.join(failed)}; the rest was used."
                 )
             elif row["status"] != "ok":
                 self._record(row["id"], "ok", "Read for a pick.")
