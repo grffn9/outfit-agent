@@ -26,6 +26,7 @@ from .items import _CATEGORY_WORDS, CATEGORIES, Item, ItemError, normalize_categ
 from .links import check_link, on_domain
 from .llm import _HOSTNAME, Chain, LLMError
 from .recommend import SuggestionError, _ids, _texts, item_lines, style_hint
+from .theme import COLORS
 
 MODES = ("in-person", "online")
 MAX_PICKS = 8
@@ -40,15 +41,44 @@ _SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€¥￥₹])"  # $, £, €, ¥, ₹, C$, A$, C
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
 _TWO_WAY_MARK = re.compile(r"(?:[€£]|euro?|gbp)$", re.I)  # written before or after an amount
 _NUMBER_NEXT = re.compile(r"\s*[.,]?\d")
+# Plurals ending in "s" or "es" are found from the singular. Two-word names are written with a
+# hyphen here and found with a space too.
 _MORE_CATEGORY_WORDS = {
     "parka": "outerwear", "blazer": "outerwear", "windbreaker": "outerwear", "anorak": "outerwear",
-    "vest": "layer", "pullover": "layer", "crewneck": "layer", "quarter-zip": "layer",
+    "raincoat": "outerwear", "overcoat": "outerwear", "topcoat": "outerwear",
+    "peacoat": "outerwear", "trench": "outerwear", "puffer": "outerwear", "bomber": "outerwear",
+    "poncho": "outerwear",
+    "suit": "outerwear", "tuxedo": "outerwear", "tracksuit": "outerwear", "shacket": "outerwear",
+    "vest": "layer", "gilet": "layer", "pullover": "layer", "crewneck": "layer", "jumper": "layer",
+    "turtleneck": "layer", "quarter-zip": "layer", "half-zip": "layer",
     "polo": "top", "henley": "top", "tank": "top", "tshirt": "top", "oxford": "top",
-    "chinos": "bottom", "joggers": "bottom", "leggings": "bottom", "slacks": "bottom",
-    "loafers": "shoes", "sandals": "shoes", "heels": "shoes", "flats": "shoes", "slippers": "shoes",
-    "beanie": "accessory", "tie": "accessory", "socks": "accessory", "cap": "accessory",
-    "bag": "accessory", "backpack": "accessory", "sunglasses": "accessory",
+    "camisole": "top", "tunic": "top", "bodysuit": "top", "flannel": "top", "button-down": "top",
+    "button-up": "top", "swimsuit": "top",
+    "jean": "bottom", "pant": "bottom", "trouser": "bottom", "chino": "bottom",
+    "jogger": "bottom", "legging": "bottom", "slacks": "bottom", "khakis": "bottom",
+    "sweatpant": "bottom", "culottes": "bottom", "overalls": "bottom", "dungarees": "bottom",
+    "gown": "dress", "sundress": "dress",
+    "sneaker": "shoes", "trainer": "shoes", "boot": "shoes", "loafer": "shoes",
+    "sandal": "shoes", "heel": "shoes", "flat": "shoes", "slipper": "shoes", "pump": "shoes",
+    "mule": "shoes", "clog": "shoes", "brogue": "shoes", "moccasin": "shoes",
+    "espadrille": "shoes", "high-top": "shoes", "flip-flop": "shoes",
+    "beanie": "accessory", "tie": "accessory", "necktie": "accessory", "sock": "accessory",
+    "cap": "accessory", "glove": "accessory", "mitten": "accessory", "scarves": "accessory",
+    "bag": "accessory", "handbag": "accessory", "purse": "accessory", "tote": "accessory",
+    "backpack": "accessory", "wallet": "accessory", "watch": "accessory", "tights": "accessory",
+    "sunglasses": "accessory", "necklace": "accessory", "bracelet": "accessory",
+    "earring": "accessory", "umbrella": "accessory",
 }  # fmt: skip
+_GARMENTS = {**_CATEGORY_WORDS, **_MORE_CATEGORY_WORDS, **{c: c for c in CATEGORIES}}
+# These fit more than one category, so theirs is only a guess.
+_LOOSE_GARMENTS = frozenset(
+    "suit tuxedo tracksuit swimsuit shacket vest gilet turtleneck jumper oxford flannel overalls "
+    "dungarees tights".split()
+)
+_WORD = re.compile(r"[a-z]+(?:-[a-z]+)*")
+# What follows one of these describes the garment: 'boots to wear with a dress'.
+_DETAILS = re.compile(r"\s(?:for|with|without|in|to|under|size)\s")
+_SHADES = ("light", "dark", "pale", "bright", "deep", "off")
 # Typical price in dollars by store tier (budget, mid, premium).
 TYPICAL = {
     "top": (15, 30, 70),
@@ -734,6 +764,7 @@ class Want:
     category: str
     reason: str = ""
     keywords: tuple[str, ...] = ()  # a find must mention one to fill this gap; empty: any piece
+    guessed: bool = False  # the category is a guess, so a model may answer with another
 
 
 def _clean(value: object) -> str:
@@ -741,19 +772,58 @@ def _clean(value: object) -> str:
     return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", str(value or "")).strip()
 
 
+def _find_garment(text: str) -> tuple[str, bool]:
+    """The category of the last garment named in the text ("" if none), and whether it's sure:
+    the garment is the text's last word and fits only one category."""
+    words = _WORD.findall(text)
+    for i in range(len(words) - 1, -1, -1):
+        names = ["-".join(words[i - 1 : i + 1])] if i else []  # 'high tops' before 'tops'
+        for name in (*names, words[i]):
+            for form in (name, name.removesuffix("s"), name.removesuffix("es")):
+                if form in _GARMENTS:
+                    return _GARMENTS[form], i == len(words) - 1 and form not in _LOOSE_GARMENTS
+    return "", False
+
+
+def _garment(text: str) -> tuple[str, bool]:
+    """`_find_garment` in what comes before any details, else a guess from the whole text."""
+    text = text.lower()
+    category, sure = _find_garment(_DETAILS.split(text, maxsplit=1)[0])
+    return (category, sure) if category else (_find_garment(text)[0], False)
+
+
 def want_category(text: str) -> str:
     """The closet category of a free-text kind; the last word is the noun ('dress shoes')."""
-    words = {**_CATEGORY_WORDS, **_MORE_CATEGORY_WORDS, **{c: c for c in CATEGORIES}}
-    for word in reversed(re.findall(r"[a-z-]+", text.lower())):
-        for form in (word, word.removesuffix("s"), word.removesuffix("es")):
-            if form in words:
-                return words[form]
-    return "top"
+    return _garment(text)[0] or "top"
+
+
+def _is_color_pair(left: str, right: str) -> bool:
+    """Whether the 'and' between these joins two colors of one piece ('black' and 'white
+    sneakers') rather than two pieces ('black jeans' and 'white sneakers')."""
+    before, after = _WORD.findall(left), _WORD.findall(right)
+    if len(after) > 1 and after[0] in _SHADES:
+        after = after[1:]
+    if not before or not after or before[-1] not in COLORS or after[0] not in COLORS:
+        return False
+    return not (_garment(left)[0] and _garment(right)[0])
 
 
 def parse_wants(text: str) -> list[Want]:
-    kinds = [_clean(k).lower() for k in re.split(r"[,;\n]|\band\b", text)]
-    return [Want(k, want_category(k)) for k in dict.fromkeys(k for k in kinds if k)]
+    kinds: list[str] = []
+    for part in re.split(r"[,;\n]", text.lower()):
+        pieces: list[str] = []
+        for piece in re.split(r"(?<!-)\band\b(?!-)", part):
+            piece = _clean(piece)
+            if pieces and _is_color_pair(pieces[-1], piece):
+                pieces[-1] += f" and {piece}"
+            else:
+                pieces.append(piece)
+        kinds += pieces
+    wants = []
+    for kind in dict.fromkeys(k for k in kinds if k):
+        category, sure = _garment(kind)
+        wants.append(Want(kind, category or "top", guessed=not sure))
+    return wants
 
 
 def wardrobe_gaps(items: list[Item]) -> list[Want]:
@@ -998,7 +1068,8 @@ def check_plan_answer(answer: object, req: ShopRequest) -> ShopPlan:
     if not isinstance(raw, list) or not raw:
         raise ShopError("no picks")
     stores = {_store_key(s.name): s for s in req.stores}
-    asked = {w.category for w in req.wants}
+    # A guessed category can't say what the user didn't ask for.
+    asked = set() if any(w.guessed for w in req.wants) else {w.category for w in req.wants}
     picks = []
     for entry in raw[:MAX_PICKS]:
         if not isinstance(entry, dict):
