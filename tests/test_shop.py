@@ -194,6 +194,50 @@ def test_fetch_stops_at_a_redirect_off_the_store_or_to_the_home_page(location):
     assert opener.urls == [URL]
 
 
+@pytest.mark.parametrize(
+    "location", ["https://[bad/p", "//[bad/p", "https://www.uniqlo.com:bad/products/E2"]
+)
+def test_a_malformed_redirect_leaves_the_link_unchecked(location):
+    opener = FakeOpener(redirect(URL, location))
+    assert links.fetch_page(URL, "uniqlo.com", opener) == (0, URL, "")
+    assert opener.urls == [URL]
+
+    def fetch(url, domain):
+        return links.fetch_page(url, domain, FakeOpener(redirect(URL, location)))
+
+    assert links.check_link(URL, "uniqlo.com", NAME, fetch) == "unchecked"
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("/us/en/crew neck/E2?color=dark blue", "/us/en/crew%20neck/E2?color=dark%20blue"),
+        ("https://www.uniqlo.com/crew neck%20tee#size m", "/crew%20neck%20tee#size%20m"),
+        (" /us/en/products/E2 ", "/us/en/products/E2"),
+    ],
+)
+def test_fetch_percent_encodes_spaces_in_a_redirect(location, expected):
+    opener = FakeOpener(redirect(URL, location), Page(b"<title>Crew</title>"))
+    status, final, _ = links.fetch_page(URL, "uniqlo.com", opener)
+    assert (status, final) == (200, f"https://www.uniqlo.com{expected}")
+    assert opener.urls == [URL, final]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://evil.example/crew neck",
+        "https://evil.example .uniqlo.com/p",  # a space in the host is never encoded away
+        "https://www.uniqlo.com\\@evil.example/crew neck",
+        "https://www.uniqlo.com/ ",
+    ],
+)
+def test_encoding_a_redirect_does_not_loosen_the_domain_check(location):
+    opener = FakeOpener(redirect(URL, location))
+    assert links.fetch_page(URL, "uniqlo.com", opener)[0] == 404
+    assert opener.urls == [URL]
+
+
 def test_fetch_gives_up_on_a_redirect_loop_and_network_errors():
     opener = FakeOpener(*[redirect(URL, URL) for _ in range(10)])
     assert links.fetch_page(URL, "uniqlo.com", opener)[0] == 0
@@ -671,6 +715,16 @@ def test_online_plan_searches_the_web_and_checks_each_link(stocked):
     assert [p.link for p in plan.picks] == ["ok", "search", "unchecked"]
     assert plan.picks[1].url == "https://www.quince.com/search?q=Leather+boots"
     assert any("Leather boots" in w for w in plan.warnings)
+
+
+def test_a_malformed_redirect_does_not_lose_the_plan(stocked, monkeypatch):
+    req = request(wants="jeans", items=stocked.items())
+    monkeypatch.setattr(
+        links, "NO_REDIRECT_OPENER", FakeOpener(redirect(PRODUCT, "https://[bad/p"))
+    )
+    plan = shop.plan_shopping(req, FakeChain({"picks": [pick()]}, name="gemini"))
+    assert plan.source == "gemini"
+    assert [(p.url, p.link) for p in plan.picks] == [(PRODUCT, "unchecked")]
 
 
 def test_in_person_plan_does_not_search_the_web_or_claim_stock(stocked):
