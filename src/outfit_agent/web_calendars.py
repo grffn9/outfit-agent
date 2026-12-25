@@ -48,10 +48,8 @@ from http.client import HTTPException, InvalidURL
 from pathlib import PurePath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import icalendar
-
 from . import http
-from .events import CalendarError, Event, _dedupe, _sort_key, parse_events
+from .events import CalendarError, Event, _dedupe, _sort_key, parse_calendar, parse_events
 from .http import FetchError
 from .secrets_box import SecretError, SecretRedactingFilter, mask_secret
 from .web_store import UserStorage
@@ -340,7 +338,7 @@ def read_upload(name: str, data: bytes) -> str:
         raise CalendarInputError("Upload a calendar file ending in .ics.")
     text = data.decode("utf-8-sig", errors="replace")
     try:
-        cal = icalendar.Calendar.from_ical(text)
+        cal = parse_calendar(text)
     except ValueError:
         raise CalendarInputError("That file isn't a calendar (.ics) file.") from None
     if getattr(cal, "name", "") != "VCALENDAR":

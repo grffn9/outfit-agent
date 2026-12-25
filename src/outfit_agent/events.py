@@ -11,6 +11,7 @@ from pathlib import Path
 
 import icalendar
 import recurring_ical_events
+from icalendar.parser.ical.calendar import CalendarIcalParser
 
 from . import http
 
@@ -100,13 +101,52 @@ def _expandable(comp: icalendar.Component, end: date) -> bool:
     )
 
 
+# Timezone rules are judged over these dates wherever they start: Outlook's begin in 1601 or year 1.
+ZONE_SPAN = (date(1601, 1, 1), date(2100, 1, 1))
+
+
+def _check_zone(zone: icalendar.Component) -> None:
+    """ValueError for a timezone whose repeat rule would hang any time lookup in it."""
+    for line in zone.content_lines():
+        if len(line.splitlines()) > 1:  # icalendar's timezone reader would see a second property
+            raise ValueError("line break inside a timezone property")
+        name, _, value = line.partition(":")
+        if name.split(";")[0].upper() not in ("RRULE", "EXRULE"):
+            continue
+        rule = icalendar.vRecur.from_ical(value)
+        if str(rule.get("FREQ", [""])[0]).upper() == "HOURLY" or _runaway(rule, *ZONE_SPAN):
+            raise ValueError("timezone with a runaway repeat rule")
+
+
+class _Parser(CalendarIcalParser):
+    def handle_end_component(self, vals: str) -> None:
+        # Checked here, not after parsing: icalendar keeps each timezone it finishes for the whole
+        # process, by TZID, and uses it for every later feed.
+        if vals.upper() == "VTIMEZONE" and self.component is not None:
+            _check_zone(self.component)
+        super().handle_end_component(vals)
+
+
+class _Calendar(icalendar.Calendar):
+    @classmethod
+    def _get_ical_parser(cls, st):
+        return _Parser(st, cls._get_component_factory(), cls.types_factory)
+
+
+def parse_calendar(ics_text: str) -> icalendar.Component:
+    """The calendar in untrusted ICS text; use this, never icalendar's own `from_ical`. Raises
+    ValueError for a runaway timezone, or whatever icalendar raises for bad text."""
+    return _Calendar.from_ical(ics_text)
+
+
 def parse_events(ics_text: str, start: date, end: date, tz: tzinfo | None = None) -> list[Event]:
     """Events overlapping [start, end) in the user's timezone, with recurring events (weekly
     classes) expanded. Zero-length timed events (Canvas assignment due times, reminders) and
     the tail of last night's late events are skipped, and so are events with no single start or
-    a repeat rule too costly to expand. Any other failure is a CalendarError."""
+    a repeat rule too costly to expand. Any other failure, including a runaway timezone rule, is
+    a CalendarError."""
     try:
-        cal = icalendar.Calendar.from_ical(ics_text.lstrip("\ufeff"))  # drop a UTF-8 BOM
+        cal = parse_calendar(ics_text.lstrip("\ufeff"))  # drop a UTF-8 BOM
     except Exception as e:  # feeds are untrusted and the parser's failures are open-ended
         raise CalendarError(f"not a valid calendar file: {e}") from e
     try:
