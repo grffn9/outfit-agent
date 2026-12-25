@@ -79,6 +79,9 @@ FAILED_NOTE = "Your AI keys didn't give a usable answer, so the offline rules pa
 NO_WEATHER_NOTE = (
     "The weather for these dates was unavailable, so this plan doesn't account for it."
 )
+SOME_WEATHER_NOTE = (
+    "There was no weather for {days}, so this plan doesn't account for it on those days."
+)
 
 
 class TripInputError(ValueError):
@@ -291,7 +294,7 @@ class UserTrips:
         return self.redactor.protect(*(k.api_key for k in keys))
 
     def _place(self, destination: str, country: str) -> weather.Place:
-        key = f"geo:{country}:{destination.lower()}"
+        key = weather.place_key(destination, country)
         with self._db() as closet:
             cached = closet.cache_get(key)
         if cached:
@@ -304,8 +307,8 @@ class UserTrips:
     def _weather(
         self, context: UserContext, destination: str, start: date, end: date, today: date
     ) -> tuple[str, list[weather.DayWeather], str]:
-        """(the place name, one DayWeather per trip day it could find, a note when there's no
-        weather). Forecast within the 16-day horizon, past years' weather beyond it."""
+        """(the place name, one DayWeather per trip day it could find, a note when some or all
+        days have no weather). Forecast within the 16-day horizon, past years' weather beyond it."""
         try:
             place = self._place(destination, context.country or "US")
         except (weather.WeatherError, FetchError, KeyError, IndexError, TypeError, ValueError) as e:
@@ -318,7 +321,13 @@ class UserTrips:
         except (weather.WeatherError, FetchError, KeyError, IndexError, TypeError, ValueError) as e:
             log.info("Trip weather unavailable: %s", type(e).__name__)
             return place.name, [], NO_WEATHER_NOTE
-        return place.name, days, "" if days else NO_WEATHER_NOTE
+        if not days:
+            return place.name, [], NO_WEATHER_NOTE
+        missing = weather.missing_days_text(days, start, end)
+        if not missing:
+            return place.name, days, ""
+        log.info("Trip weather is missing some days")
+        return place.name, days, SOME_WEATHER_NOTE.format(days=missing)
 
     def plan(self, raw: dict[str, object]) -> SavedTrip:
         """Plan a trip from the trip form and save it."""

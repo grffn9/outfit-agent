@@ -15,7 +15,18 @@ user's database (forged, expired, used already, or started by someone else) is r
 read-only scopes are requested: `calendar.readonly` from Google and `Calendars.Read` (plus
 `offline_access` for a refresh token) from Microsoft. Access tokens are refreshed when they are
 about to expire or a calendar API answers 401; disconnecting deletes the tokens (and asks Google
-to revoke them), so nothing is imported afterwards.
+to revoke them, unless another connection may use the same account), so nothing is imported
+afterwards.
+
+A connected account reads its main calendar until its owner chooses which of its calendars count
+(`list_calendars`, `choose_calendars`). The choice is stored encrypted next to the tokens, and
+only IDs the provider lists for that account are accepted.
+
+Connections are named after their account, so two from one provider can be told apart. The
+address comes with the calendar list, so it needs no further permission: the ID of Google's main
+calendar, or the owner of Outlook's. It is stored encrypted next to the tokens, shown only to the
+connection's owner and never logged. Until the provider says (`learn_accounts` asks for
+connections made before addresses were kept), a connection is named by when it was made.
 
 Calendar text is written by other people (anyone can send an invite), so event titles and
 places are cleaned to one short line each and treated as data: the outfit prompt says so, and
@@ -26,7 +37,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import http.client
 import ipaddress
 import json
 import logging
@@ -41,13 +51,20 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from http.client import HTTPException, InvalidURL
 from pathlib import PurePath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import icalendar
-
 from . import http
-from .events import CalendarError, Event, _dedupe, _sort_key, parse_events
+from .events import (
+    CalendarError,
+    Event,
+    _dedupe,
+    _sort_key,
+    over_by_morning,
+    parse_calendar,
+    parse_events,
+)
 from .http import FetchError
 from .secrets_box import SecretError, SecretRedactingFilter, mask_secret
 from .web_store import UserStorage
@@ -62,6 +79,8 @@ CREATE TABLE IF NOT EXISTS calendar_sources (
     label TEXT NOT NULL DEFAULT '',
     host TEXT NOT NULL DEFAULT '',
     secret TEXT NOT NULL DEFAULT '',
+    chosen TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL DEFAULT '',
     checked TEXT NOT NULL DEFAULT '',
@@ -80,6 +99,8 @@ CREATE TABLE IF NOT EXISTS calendar_oauth_states (
 """
 
 ICS_URL, ICS_FILE, GOOGLE, MICROSOFT = "ics_url", "ics_file", "google", "microsoft"
+# Columns added after the table was first created.
+ADDED_COLUMNS = ("chosen", "account")
 KINDS = (ICS_URL, ICS_FILE, GOOGLE, MICROSOFT)
 SOURCE_ID = re.compile(r"cal_[0-9a-f]{16}")
 STATE_TTL = timedelta(minutes=10)
@@ -92,6 +113,10 @@ MAX_FEED = 5 * 1024 * 1024  # a downloaded ICS feed or API answer
 MAX_TITLE = 160
 MAX_PLACE = 120
 MAX_EVENTS = 30  # events of one day given to a pick
+MAX_CHOSEN = 20  # calendars read from one connected account
+MAX_LIST_PAGES = 10  # pages of an account's calendar list
+MAX_ACCOUNT = 254  # an account's address
+LEARN_BUDGET = 10  # seconds after which a page asks no further connection for its account
 REFRESH_EARLY = 60  # seconds before expiry an access token is refreshed
 TIMEOUT = 20
 _CONTROL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
@@ -115,6 +140,18 @@ class OAuthError(RuntimeError):
     """The provider refused or couldn't be reached; the message names no secret."""
 
 
+class ConnectionEndedError(OAuthError):
+    """The saved connection no longer works; only connecting again helps."""
+
+
+class ApiStatusError(OAuthError):
+    """A calendar API answered something other than 200."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
 # ---- providers -----------------------------------------------------------------------------
 
 
@@ -132,8 +169,8 @@ class ProviderSpec:
 
 GOOGLE_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 MICROSOFT_SCOPE = "offline_access Calendars.Read"
-GOOGLE_EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
-GRAPH_CALENDAR_VIEW = "https://graph.microsoft.com/v1.0/me/calendarView"
+GOOGLE_API = "https://www.googleapis.com/calendar/v3"
+GRAPH_API = "https://graph.microsoft.com/v1.0"
 
 
 def provider_spec(provider: str, tenant: str = "common") -> ProviderSpec:
@@ -235,20 +272,21 @@ def fetch(
     hdrs = {"User-Agent": http.USER_AGENT, **(headers or {})}
     try:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-        with _OPENER.open(req, timeout=timeout) as resp:
-            status, body = resp.status, resp.read(limit + 1)
-    except urllib.error.HTTPError as e:
         try:
-            body = e.read(64 * 1024) if e.fp else b""
-        finally:
-            e.close()
-        return e.code, body
-    except (ValueError, http.client.InvalidURL):
+            with _OPENER.open(req, timeout=timeout) as resp:
+                status, body = resp.status, resp.read(limit + 1)
+        except urllib.error.HTTPError as e:
+            # Inside the outer try: reading the error's body can fail like any other read.
+            try:
+                return e.code, e.read(64 * 1024) if e.fp else b""
+            finally:
+                e.close()
+    except (ValueError, InvalidURL):
         raise FetchError(f"not a valid URL (host: {host})") from None
     except urllib.error.URLError as e:
         reason = e.reason if isinstance(e.reason, str) else type(e.reason).__name__
         raise FetchError(f"could not reach {host}: {reason}") from None
-    except (TimeoutError, OSError, http.client.HTTPException) as e:
+    except (OSError, HTTPException) as e:
         raise FetchError(f"could not reach {host}: {type(e).__name__}") from None
     if len(body) > limit:
         raise FetchError(f"{host} sent more than {limit // (1024 * 1024)} MB")
@@ -324,7 +362,7 @@ def read_upload(name: str, data: bytes) -> str:
         raise CalendarInputError("Upload a calendar file ending in .ics.")
     text = data.decode("utf-8-sig", errors="replace")
     try:
-        cal = icalendar.Calendar.from_ical(text)
+        cal = parse_calendar(text)
     except ValueError:
         raise CalendarInputError("That file isn't a calendar (.ics) file.") from None
     if getattr(cal, "name", "") != "VCALENDAR":
@@ -367,8 +405,10 @@ def _parse_moment(text: str, zone: str | None, tz: tzinfo) -> datetime:
 
 def _overlaps(begin: datetime | date, finish, lo: datetime, hi: datetime, day: date) -> bool:
     if isinstance(begin, datetime):
-        if isinstance(finish, datetime) and finish <= begin:
-            return False  # zero-length reminders, like the ICS reader
+        if isinstance(finish, datetime) and (
+            finish <= begin or over_by_morning(begin, finish, day)
+        ):
+            return False  # zero-length reminders and late tails, like the ICS reader
         end = finish if isinstance(finish, datetime) else begin + timedelta(minutes=1)
         return begin < hi and end > lo
     last = finish if isinstance(finish, date) and finish > begin else begin + timedelta(days=1)
@@ -443,6 +483,49 @@ def graph_events(answer: object, day: date, tz: tzinfo) -> list[Event]:
     return out
 
 
+@dataclass(frozen=True)
+class AccountCalendar:
+    """One calendar of a connected account."""
+
+    id: str
+    name: str
+    main: bool = False
+    account: str = ""  # the account's address, when this is its main calendar and it says
+
+
+def _address(text: object) -> str:
+    """An account address from a provider, or empty when it isn't one."""
+    value = text if isinstance(text, str) else ""
+    plain = "@" in value and not _CONTROL.search(value) and not any(c.isspace() for c in value)
+    return value if plain and len(value) <= MAX_ACCOUNT else ""
+
+
+def account_calendars(provider: str, answer: object) -> list[AccountCalendar]:
+    """The calendars in one page of a Google `calendarList` or Graph `calendars` answer."""
+    key = "items" if provider == GOOGLE else "value"
+    rows = answer.get(key) if isinstance(answer, dict) else None
+    out = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+            continue
+        if provider == GOOGLE:
+            name, main = row.get("summaryOverride") or row.get("summary"), row.get("primary")
+            account = row["id"]
+        else:
+            name, main = row.get("name"), row.get("isDefaultCalendar")
+            owner = row.get("owner")
+            account = owner.get("address") if isinstance(owner, dict) else ""
+        out.append(
+            AccountCalendar(
+                row["id"],
+                _one_line(name, MAX_LABEL) or "(no name)",
+                main is True,
+                _address(account) if main is True else "",
+            )
+        )
+    return out
+
+
 # ---- storage -------------------------------------------------------------------------------
 
 
@@ -459,6 +542,15 @@ class CalendarSource:
     message: str = ""
     checked: str = ""
     created: str = ""
+    chosen: tuple[str, ...] = ()  # names of the account's chosen calendars; empty = main only
+    account: str = ""  # the connected account's address, when the provider said
+
+    @property
+    def name(self) -> str:
+        """The label, with what tells a connected account from another of the same provider."""
+        if not self.is_oauth:
+            return self.label
+        return f"{self.label} ({self.account or f'connected {_moment_text(self.created)}'})"
 
     @property
     def is_oauth(self) -> bool:
@@ -482,6 +574,15 @@ class DayEvents:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _moment_text(stamp: str) -> str:
+    """Like "Dec 3, 2026, 09:05:00 UTC", from a saved UTC time."""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return "earlier"
+    return f"{moment:%b} {moment.day}, {moment:%Y, %H:%M:%S} UTC"
 
 
 def _hash(state: str) -> str:
@@ -524,7 +625,22 @@ class UserCalendars:
     def _connect(self) -> sqlite3.Connection:
         conn = self.store._connect()
         conn.executescript(SCHEMA)
+        for column in ADDED_COLUMNS:
+            if self._has_column(conn, column):
+                continue
+            try:
+                conn.execute(
+                    f"ALTER TABLE calendar_sources ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                )
+            except sqlite3.OperationalError:
+                if not self._has_column(conn, column):  # else another request just added it
+                    conn.close()
+                    raise
         return conn
+
+    @staticmethod
+    def _has_column(conn: sqlite3.Connection, column: str) -> bool:
+        return any(r["name"] == column for r in conn.execute("PRAGMA table_info(calendar_sources)"))
 
     def _aad(self, source_id: str) -> str:
         return f"{self.owner}:calendar:{source_id}"
@@ -535,16 +651,40 @@ class UserCalendars:
     def _open(self, row: sqlite3.Row) -> str:
         return self.store.crypto.decrypt(row["secret"], context=self._aad(row["id"]))
 
+    def _chosen_aad(self, source_id: str) -> str:
+        return f"{self.owner}:calendar_choice:{source_id}"
+
+    def _open_chosen(self, row: sqlite3.Row) -> list[AccountCalendar]:
+        """The calendars chosen for a connected account; none means its main calendar."""
+        if not row["chosen"]:
+            return []
+        saved = self.store.crypto.decrypt(row["chosen"], context=self._chosen_aad(row["id"]))
+        return [AccountCalendar(c["id"], c["name"], c["main"]) for c in json.loads(saved)]
+
+    def _account_aad(self, source_id: str) -> str:
+        return f"{self.owner}:calendar_account:{source_id}"
+
+    def _open_account(self, row: sqlite3.Row) -> str:
+        """The saved address of a connected account; empty when it isn't known."""
+        if not row["account"]:
+            return ""
+        try:
+            return self.store.crypto.decrypt(row["account"], context=self._account_aad(row["id"]))
+        except SecretError:
+            return ""
+
     # ---- listing -----------------------------------------------------------------------------
 
     def _view(self, row: sqlite3.Row) -> CalendarSource:
         masked = ""
+        chosen: tuple[str, ...] = ()
         try:
             if row["kind"] == ICS_URL:
                 masked = masked_link(self._open(row))
             elif row["kind"] in (GOOGLE, MICROSOFT):
                 tokens = json.loads(self._open(row))
                 masked = mask_secret(tokens.get("refresh_token") or tokens.get("access_token", ""))
+                chosen = tuple(c.name for c in self._open_chosen(row))
         except (SecretError, ValueError, AttributeError):
             masked = "•••••••• (can't be read with this server's APP_SECRET_KEY)"
         return CalendarSource(
@@ -557,6 +697,8 @@ class UserCalendars:
             message=row["message"],
             checked=row["checked"],
             created=row["created"],
+            chosen=chosen,
+            account=self._open_account(row),
         )
 
     def sources(self) -> list[CalendarSource]:
@@ -591,20 +733,23 @@ class UserCalendars:
         finally:
             conn.close()
 
+    def _check_room(self, conn: sqlite3.Connection) -> None:
+        """Raise CalendarInputError when this user can't save another calendar."""
+        count = conn.execute(
+            "SELECT COUNT(*) FROM calendar_sources WHERE owner = ?", (self.owner,)
+        ).fetchone()[0]
+        if count >= MAX_SOURCES:
+            raise CalendarInputError(
+                f"You can have up to {MAX_SOURCES} calendars; remove one first."
+            )
+
     def _insert(self, kind: str, label: str, host: str, secret_text: str) -> str:
         source_id = f"cal_{secrets.token_hex(8)}"
         now = _now()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            count = conn.execute(
-                "SELECT COUNT(*) FROM calendar_sources WHERE owner = ?", (self.owner,)
-            ).fetchone()[0]
-            if count >= MAX_SOURCES:
-                conn.rollback()
-                raise CalendarInputError(
-                    f"You can have up to {MAX_SOURCES} calendars; remove one first."
-                )
+            self._check_room(conn)
             conn.execute(
                 "INSERT INTO calendar_sources (id, owner, kind, label, host, secret, created, "
                 "updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -681,7 +826,8 @@ class UserCalendars:
         return client
 
     def start_oauth(self, provider: str, redirect_uri: str) -> str:
-        """The provider's consent URL for a new read-only connection; remembers its state."""
+        """The provider's consent URL for a new read-only connection; remembers its state.
+        Raises CalendarInputError when there is no room for another calendar."""
         client = self.client(provider)
         spec = client.spec
         state = secrets.token_urlsafe(32)
@@ -692,6 +838,7 @@ class UserCalendars:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_room(conn)
             conn.execute(
                 "DELETE FROM calendar_oauth_states WHERE owner = ? AND expires <= ?",
                 (self.owner, _now()),
@@ -792,7 +939,9 @@ class UserCalendars:
             code = answer.get("error", "") if isinstance(answer, dict) else ""
             log.info("%s token request refused: HTTP %s %s", spec.label, status, _word(code))
             if code == "invalid_grant":
-                raise OAuthError(f"{spec.label} no longer accepts this connection; connect again.")
+                raise ConnectionEndedError(
+                    f"{spec.label} no longer accepts this connection; connect again."
+                )
             raise OAuthError(f"{spec.label} didn't accept the sign-in (HTTP {status}).")
         return answer
 
@@ -815,7 +964,7 @@ class UserCalendars:
     ) -> CalendarSource | None:
         """Complete a consent callback for this user. None when the user cancelled; raises
         OAuthStateError for a state this user wasn't given, OAuthError when the provider
-        refuses."""
+        refuses, and CalendarInputError when the calendar limit was reached during the sign-in."""
         verifier, redirect_uri = self._take_state(provider, state)
         if error:
             log.info("Calendar connection cancelled at %s: %s", provider, _word(error))
@@ -834,10 +983,19 @@ class UserCalendars:
         )
         tokens = self._tokens_from(answer)
         with self.redactor.protect(tokens["access_token"], tokens["refresh_token"]):
-            source_id = self._insert(
-                provider, client.spec.label, client.spec.api_host, json.dumps(tokens)
-            )
+            secret_text = json.dumps(tokens)
+            try:
+                source_id = self._insert(
+                    provider, client.spec.label, client.spec.api_host, secret_text
+                )
+            except CalendarInputError:
+                # Revoking one token ends all of that Google account's tokens for this app, which
+                # would break a connection the user already has to the same account.
+                if provider == GOOGLE and not any(s.kind == GOOGLE for s in self.sources()):
+                    self._revoke_google(secret_text)
+                raise
             self._record(source_id, "ok", "Connected (read-only).")
+            self._learn_account(source_id)
         log.info("%s connected (read-only)", client.spec.label)
         return self.get(source_id)
 
@@ -870,7 +1028,7 @@ class UserCalendars:
             if tokens["access_token"] != stale and tokens.get("expires_at", 0) > clock.time():
                 return tokens
             if not tokens.get("refresh_token"):
-                raise OAuthError("The connection has expired; connect again.")
+                raise ConnectionEndedError("The connection has expired; connect again.")
             client = self.client(provider)
             form = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
             if provider == MICROSOFT:
@@ -880,7 +1038,173 @@ class UserCalendars:
             log.info("%s access token refreshed", client.spec.label)
             return fresh
 
-    def _api_get(self, provider: str, token: str, day: date, tz: tzinfo) -> tuple[int, bytes]:
+    def _api_get(
+        self, provider: str, source_id: str, url: str, headers: Mapping[str, str] | None = None
+    ) -> object:
+        """One calendar API answer, refreshing the access token when it is about to expire or is
+        refused. Raises ApiStatusError for any other answer than 200."""
+        tokens = self._load_tokens(source_id)
+        if float(tokens.get("expires_at") or 0) - REFRESH_EARLY <= clock.time():
+            tokens = self._refresh(provider, source_id, tokens["access_token"])
+        status, body = self._send(url, tokens["access_token"], headers)
+        if status == 401:  # revoked or expired early: refresh once and try again
+            tokens = self._refresh(provider, source_id, tokens["access_token"])
+            status, body = self._send(url, tokens["access_token"], headers)
+        label = provider_spec(provider).label
+        if status != 200:
+            raise ApiStatusError(f"{label} answered HTTP {status}.", status)
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise OAuthError(f"{label} sent an answer that couldn't be read.") from None
+
+    def _send(self, url: str, token: str, headers: Mapping[str, str] | None) -> tuple[int, bytes]:
+        with self.redactor.protect(token):
+            return self.transport(
+                url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json",
+                    **(headers or {}),
+                },
+            )
+
+    # ---- choosing an account's calendars -------------------------------------------------------
+
+    def _account(self, source_id: str) -> CalendarSource:
+        source = self.get(source_id)
+        if not source.is_oauth:
+            raise CalendarNotFoundError(source_id)
+        return source
+
+    def list_calendars(self, source_id: str) -> list[AccountCalendar]:
+        """The calendars of a connected account, asked from the provider, main one first."""
+        provider = self._account(source_id).kind
+        if provider == GOOGLE:
+            # reader: calendars shared as free/busy only have no titles to dress for
+            query = {"maxResults": "250", "minAccessRole": "reader"}
+            base = f"{GOOGLE_API}/users/me/calendarList"
+        else:
+            query = {"$top": "100", "$select": "id,name,isDefaultCalendar,owner"}
+            base = f"{GRAPH_API}/me/calendars"
+        url = f"{base}?{urllib.parse.urlencode(query)}"
+        found: dict[str, AccountCalendar] = {}
+        try:
+            for _ in range(MAX_LIST_PAGES):
+                answer = self._api_get(provider, source_id, url)
+                found.update((c.id, c) for c in account_calendars(provider, answer))
+                more = answer if isinstance(answer, dict) else {}
+                if provider == GOOGLE:
+                    if not (page := more.get("nextPageToken")):
+                        break
+                    url = f"{base}?{urllib.parse.urlencode({**query, 'pageToken': str(page)})}"
+                else:
+                    url = str(more.get("@odata.nextLink") or "")
+                    if not url.startswith(f"{GRAPH_API}/"):  # only Graph may see the token
+                        break
+        except (FetchError, SecretError) as e:
+            raise OAuthError(_safe_message(e, provider_spec(provider).api_host)) from None
+        for main in (c for c in found.values() if c.main):
+            self._save_account(source_id, main.account)
+        return sorted(found.values(), key=lambda c: (not c.main, c.name.casefold()))
+
+    def _save_account(self, source_id: str, account: str) -> None:
+        """Keep the account's address, encrypted. An empty one is kept too, unless an address is
+        known: it was asked for, and the provider doesn't say."""
+        conn = self._connect()
+        try:
+            row = self._row(conn, source_id)
+            if row["account"] and account in ("", self._open_account(row)):
+                return
+            conn.execute(
+                "UPDATE calendar_sources SET account = ? WHERE id = ? AND owner = ?",
+                (
+                    self.store.crypto.encrypt(account, context=self._account_aad(source_id)),
+                    source_id,
+                    self.owner,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _learn_account(self, source_id: str) -> None:
+        """Ask whose account a connection is; listing its calendars saves the answer. Not
+        knowing changes only its name, so a failure is left for the next time."""
+        try:
+            self.list_calendars(source_id)
+        except (OAuthError, CalendarNotFoundError, ValueError) as e:
+            log.info("A calendar account couldn't be named: %s", type(e).__name__)
+
+    def learn_accounts(self) -> None:
+        """Name the connections made before their account was kept."""
+        if not self.store.db_path.is_file():
+            return
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id FROM calendar_sources WHERE owner = ? AND account = '' "
+                "AND kind IN (?, ?) ORDER BY created, id",
+                (self.owner, GOOGLE, MICROSOFT),
+            ).fetchall()
+        finally:
+            conn.close()
+        give_up = clock.monotonic() + LEARN_BUDGET
+        for row in rows:
+            if clock.monotonic() > give_up:
+                break
+            self._learn_account(row["id"])
+
+    def chosen_ids(self, source_id: str) -> set[str]:
+        """IDs of the calendars chosen for an account; empty when only its main one is read."""
+        conn = self._connect()
+        try:
+            return {c.id for c in self._open_chosen(self._row(conn, source_id))}
+        except (SecretError, ValueError):
+            return set()
+        finally:
+            conn.close()
+
+    def choose_calendars(self, source_id: str, ids: Iterable[str]) -> CalendarSource:
+        """Read only these calendars of a connected account from now on."""
+        wanted = set(ids)
+        self._account(source_id)
+        if not wanted:
+            raise CalendarInputError(
+                "Tick at least one calendar, or disconnect the account to stop reading it."
+            )
+        if len(wanted) > MAX_CHOSEN:
+            raise CalendarInputError(f"Choose up to {MAX_CHOSEN} calendars from one account.")
+        picked = [c for c in self.list_calendars(source_id) if c.id in wanted]
+        if len(picked) != len(wanted):
+            raise CalendarInputError(
+                "A calendar you ticked is no longer in this account. Check the list and save again."
+            )
+        saved = json.dumps([{"id": c.id, "name": c.name, "main": c.main} for c in picked])
+        conn = self._connect()
+        try:
+            changed = conn.execute(
+                "UPDATE calendar_sources SET chosen = ?, updated = ? WHERE id = ? AND owner = ?",
+                (
+                    self.store.crypto.encrypt(saved, context=self._chosen_aad(source_id)),
+                    _now(),
+                    source_id,
+                    self.owner,
+                ),
+            ).rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        if not changed:  # disconnected while the provider was answering
+            raise CalendarNotFoundError(source_id)
+        log.info("Calendars chosen for a connected account (%d)", len(picked))
+        return self.get(source_id)
+
+    @staticmethod
+    def _events_request(
+        provider: str, calendar_id: str, day: date, tz: tzinfo
+    ) -> tuple[str, dict[str, str]]:
+        """(URL, extra headers) for a day of one calendar; an empty ID is the main calendar."""
         lo = datetime.combine(day, time(), tz).astimezone(UTC)
         hi = datetime.combine(day + timedelta(days=1), time(), tz).astimezone(UTC)
         stamp = "%Y-%m-%dT%H:%M:%SZ"
@@ -892,45 +1216,53 @@ class UserCalendars:
                 "orderBy": "startTime",
                 "maxResults": "100",
             }
-            url, extra = f"{GOOGLE_EVENTS}?{urllib.parse.urlencode(query)}", {}
-        else:
-            query = {
-                "startDateTime": lo.strftime(stamp),
-                "endDateTime": hi.strftime(stamp),
-                "$select": "subject,start,end,location,isAllDay,isCancelled",
-                "$top": "100",
-            }
-            url = f"{GRAPH_CALENDAR_VIEW}?{urllib.parse.urlencode(query)}"
-            extra = {"Prefer": 'outlook.timezone="UTC"'}
-        with self.redactor.protect(token):
-            return self.transport(
-                url,
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json", **extra},
-            )
+            path = urllib.parse.quote(calendar_id or "primary", safe="")
+            url = f"{GOOGLE_API}/calendars/{path}/events?{urllib.parse.urlencode(query)}"
+            return url, {}
+        query = {
+            "startDateTime": lo.strftime(stamp),
+            "endDateTime": hi.strftime(stamp),
+            "$select": "subject,start,end,location,isAllDay,isCancelled",
+            "$top": "100",
+        }
+        path = f"/calendars/{urllib.parse.quote(calendar_id, safe='')}" if calendar_id else ""
+        url = f"{GRAPH_API}/me{path}/calendarView?{urllib.parse.urlencode(query)}"
+        return url, {"Prefer": 'outlook.timezone="UTC"'}
 
-    def _oauth_events(self, provider: str, source_id: str, day: date, tz: tzinfo) -> list[Event]:
-        tokens = self._load_tokens(source_id)
-        if float(tokens.get("expires_at") or 0) - REFRESH_EARLY <= clock.time():
-            tokens = self._refresh(provider, source_id, tokens["access_token"])
-        status, body = self._api_get(provider, tokens["access_token"], day, tz)
-        if status == 401:  # revoked or expired early: refresh once and try again
-            tokens = self._refresh(provider, source_id, tokens["access_token"])
-            status, body = self._api_get(provider, tokens["access_token"], day, tz)
-        label = provider_spec(provider).label
-        if status != 200:
-            raise OAuthError(f"{label} answered HTTP {status}.")
-        try:
-            answer = json.loads(body)
-        except ValueError:
-            raise OAuthError(f"{label} sent an answer that couldn't be read.") from None
+    def _oauth_events(
+        self, row: sqlite3.Row, day: date, tz: tzinfo
+    ) -> tuple[list[Event], list[str]]:
+        """(the day's events of an account's chosen calendars, what couldn't be read). One
+        calendar the provider won't give costs only its own events; anything wrong with the
+        whole account (or its only calendar) raises."""
+        provider = row["kind"]
         reader = google_events if provider == GOOGLE else graph_events
-        return reader(answer, day, tz)
+        calendars = self._open_chosen(row) or [AccountCalendar("", "", True)]
+        events: list[Event] = []
+        failed: list[str] = []
+        for calendar in calendars:
+            url, headers = self._events_request(provider, calendar.id, day, tz)
+            try:
+                answer = self._api_get(provider, row["id"], url, headers)
+            except ApiStatusError as e:
+                if not calendar.id:
+                    raise
+                log.info("One chosen %s calendar skipped: HTTP %s", provider, e.status)
+                failed.append(f"{calendar.name} (HTTP {e.status})")
+                continue
+            events.extend(reader(answer, day, tz))
+        return events, failed
 
     def remove(self, source_id: str) -> CalendarSource:
         """Delete a source and its secrets so nothing more is imported from it. A Google
-        connection's token is also revoked (best effort)."""
-        if not SOURCE_ID.fullmatch(source_id or "") or not self.store.db_path.is_file():
-            raise CalendarNotFoundError(source_id)
+        connection's token is also revoked (best effort), unless another connection uses, or may
+        use, the same account: Google would end that one too."""
+        account = ""  # unknown
+        if self.get(source_id).kind == GOOGLE and self._google_ids(besides=source_id):
+            try:
+                account = self._google_account(source_id)  # asked while its token is still here
+            except (OAuthError, CalendarNotFoundError, ValueError):
+                pass  # it is removed all the same
         conn = self._connect()
         try:
             row = self._row(conn, source_id)
@@ -948,9 +1280,36 @@ class UserCalendars:
         finally:
             conn.close()
         if secret_text:
-            self._revoke_google(secret_text)
+            if self._google_account_in_use(account):
+                log.info("Google token not revoked: another connection may use its account")
+            else:
+                self._revoke_google(secret_text)
         log.info("Calendar source removed (%s)", view.kind)
         return view
+
+    def _google_ids(self, besides: str = "") -> list[str]:
+        return [s.id for s in self.sources() if s.kind == GOOGLE and s.id != besides]
+
+    def _google_account(self, source_id: str) -> str:
+        """The ID of a Google connection's main calendar, which is the same for every connection
+        to that account; empty when Google doesn't say. It is private: never log it."""
+        return next((c.id for c in self.list_calendars(source_id) if c.main), "")
+
+    def _google_account_in_use(self, account: str) -> bool:
+        """Whether revoking a removed connection to `account` (empty = unknown) could end one of
+        the remaining Google connections. When in doubt, it could."""
+        for source_id in self._google_ids():
+            if not account:
+                return True
+            try:
+                other = self._google_account(source_id)
+            except (ConnectionEndedError, CalendarNotFoundError):
+                continue  # nothing left to end
+            except (OAuthError, ValueError):
+                return True
+            if other in ("", account):
+                return True
+        return False
 
     def _revoke_google(self, secret_text: str) -> None:
         try:
@@ -974,6 +1333,13 @@ class UserCalendars:
             except FetchError as e:
                 log.info("Google token revoke failed: %s", type(e).__name__)
 
+    def _name(self, row: sqlite3.Row) -> str:
+        """A source's name for a note, with an account learned since `row` was read."""
+        try:
+            return self.get(row["id"]).name
+        except CalendarNotFoundError:  # removed meanwhile
+            return self._view(row).name
+
     # ---- a day's events ------------------------------------------------------------------------
 
     def day_events(self, day: date, tz: tzinfo) -> DayEvents:
@@ -992,7 +1358,8 @@ class UserCalendars:
             conn.close()
         found: list[Event] = []
         for row in rows:
-            kind, host, label = row["kind"], row["host"], row["label"]
+            kind, host = row["kind"], row["host"]
+            failed: list[str] = []
             try:
                 if kind == ICS_URL:
                     url = self._open(row)
@@ -1001,7 +1368,9 @@ class UserCalendars:
                 elif kind == ICS_FILE:
                     events = parse_events(self._open(row), day, day + timedelta(days=1), tz)
                 elif kind in (GOOGLE, MICROSOFT):
-                    events = self._oauth_events(kind, row["id"], day, tz)
+                    events, failed = self._oauth_events(row, day, tz)
+                    if not row["account"]:
+                        self._learn_account(row["id"])
                 else:
                     continue
             except (
@@ -1015,9 +1384,19 @@ class UserCalendars:
                 log.info("Calendar %s (%s) skipped: %s", kind, host or "file", type(e).__name__)
                 message = _safe_message(e, host)
                 self._record(row["id"], "error", message)
-                result.notes.append(f"{label} couldn't be read ({message}), so it was left out.")
+                result.notes.append(
+                    f"{self._name(row)} couldn't be read ({message}), so it was left out."
+                )
                 continue
-            if row["status"] != "ok":
+            if failed:
+                self._record(
+                    row["id"], "error", f"Couldn't read {len(failed)} of the chosen calendars."
+                )
+                name = self._name(row)
+                result.notes.append(
+                    f"{name}: couldn't read {', '.join(failed)}; the rest was used."
+                )
+            elif row["status"] != "ok":
                 self._record(row["id"], "ok", "Read for a pick.")
             found.extend(clean_event(e) for e in events)
         result.events = sorted(_dedupe(found), key=_sort_key)[:MAX_EVENTS]

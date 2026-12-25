@@ -7,10 +7,13 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
+from functools import cache
 from pathlib import Path
+from zoneinfo import available_timezones
 
 import icalendar
 import recurring_ical_events
+from icalendar.parser.ical.calendar import CalendarIcalParser
 
 from . import http
 
@@ -56,19 +59,152 @@ def _midnight(day: date, tz: tzinfo | None) -> datetime:
     return moment.replace(tzinfo=tz) if tz else moment.astimezone()
 
 
+# A late event's tail this short doesn't count for the next day.
+LATE_TAIL = timedelta(hours=6)
+
+
+def over_by_morning(begin: datetime, finish: datetime, day: date) -> bool:
+    """Whether a timed event from before `day` was over by early that day, like last night's
+    party running past midnight. Times are in the user's timezone, so clock times count."""
+    tail = finish.replace(tzinfo=None) - datetime.combine(day, time())
+    return begin.date() < day and tail <= LATE_TAIL
+
+
+# The expander walks every repeat from an event's first day, so a rule is judged by how many
+# repeats that is. This allows hourly for over 5 years and daily for over 130.
+MAX_REPEATS = 50_000
+
+
+def _runaway(rule: icalendar.vRecur, first: date, end: date) -> bool:
+    """Whether expanding a repeat rule up to `end` would never finish or take too long."""
+    freq = str(rule.get("FREQ", [""])[0]).upper()
+    intervals = rule.get("INTERVAL", [1])
+    if min(intervals) < 1 or freq in ("SECONDLY", "MINUTELY"):
+        return True
+    if freq == "HOURLY" and "BYSETPOS" in rule:
+        return True  # an unreachable position is searched for hour by hour until year 9999
+    repeats = float((end - first).days)
+    if freq == "HOURLY":
+        repeats *= 24 / intervals[0]
+    elif freq == "DAILY":
+        repeats /= intervals[0]
+    else:
+        repeats /= 7  # roughly weekly; yearly birthdays may start in 1604
+    parts = ("BYMINUTE", "BYSECOND") if freq == "HOURLY" else ("BYHOUR", "BYMINUTE", "BYSECOND")
+    for part in parts:
+        repeats *= len(rule.get(part, [None]))
+    return repeats > MAX_REPEATS
+
+
+def _expandable(comp: icalendar.Component, end: date) -> bool:
+    """False for an event with no single start, or with an unreadable or runaway repeat rule."""
+    if comp.name != "VEVENT":
+        return True
+    # A repeated property is a list, and an unreadable one is a type that raises when used.
+    dtstart = comp.get("DTSTART")
+    if not isinstance(dtstart, icalendar.vDDDTypes) or not isinstance(dtstart.dt, date):
+        return False
+    first = dtstart.dt
+    if isinstance(first, datetime):
+        first = first.date()
+    rules = comp.get("RRULE", [])
+    return not any(
+        not isinstance(rule, icalendar.vRecur) or _runaway(rule, first, end)
+        for rule in (rules if isinstance(rules, list) else [rules])
+    )
+
+
+# Timezone rules are judged over these dates wherever they start: Outlook's begin in 1601 or year 1.
+ZONE_SPAN = (date(1601, 1, 1), date(2100, 1, 1))
+
+
+def _check_zone(zone: icalendar.Component) -> None:
+    """ValueError for a timezone whose repeat rule would hang any time lookup in it."""
+    for line in zone.content_lines():
+        if len(line.splitlines()) > 1:  # icalendar's timezone reader would see a second property
+            raise ValueError("line break inside a timezone property")
+        name, _, value = line.partition(":")
+        if name.split(";")[0].upper() not in ("RRULE", "EXRULE"):
+            continue
+        rule = icalendar.vRecur.from_ical(value)
+        if str(rule.get("FREQ", [""])[0]).upper() == "HOURLY" or _runaway(rule, *ZONE_SPAN):
+            raise ValueError("timezone with a runaway repeat rule")
+
+
+@cache
+def _standard_zones() -> set[str]:
+    return available_timezones()
+
+
+# A date with no time, alone or in a list or period.
+BARE_DATE = re.compile(r"(?<![^,/])([0-9]{8})(?![^,/])")
+
+
+class _Parser(CalendarIcalParser):
+    """Keeps the timezones a feed defines to that feed. icalendar would keep them for the whole
+    process by TZID, first definition wins, so one feed's would be used for another's events."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        # Kept when icalendar parses a second time, for timezones defined after their events.
+        self._zones: dict[str, tzinfo] = {}
+
+    def handle_end_component(self, vals: str) -> None:
+        zone = self.component
+        if vals.upper() != "VTIMEZONE" or zone is None:
+            super().handle_end_component(vals)
+            return
+        _check_zone(zone)  # before anything looks up a time in it
+        if isinstance(zone, icalendar.Timezone) and "TZID" in zone:
+            tzid = str(zone["TZID"]).strip("/")
+            if tzid not in _standard_zones() and tzid not in self._zones:
+                self._zones[tzid] = zone.to_tz(lookup_tzid=False)
+        # The name only tells icalendar to store the timezone for the process, so leave it out.
+        super().handle_end_component("")
+
+    def parse_and_add_property(self, name, params, val, tzid, line) -> None:
+        zone = self._zones.get(tzid.strip("/")) if isinstance(tzid, str) else None
+        if zone is not None:
+            # icalendar takes a timezone object in place of the TZID, except for bare dates,
+            # which it reads as midnight.
+            tzid, val = zone, BARE_DATE.sub(r"\1T000000", val)
+        super().parse_and_add_property(name, params, val, tzid, line)
+
+
+class _Calendar(icalendar.Calendar):
+    @classmethod
+    def _get_ical_parser(cls, st):
+        return _Parser(st, cls._get_component_factory(), cls.types_factory)
+
+
+def parse_calendar(ics_text: str) -> icalendar.Component:
+    """The calendar in untrusted ICS text, its times read with its own timezones; use this,
+    never icalendar's own `from_ical`. Raises ValueError for a runaway timezone, or
+    whatever icalendar raises for bad text."""
+    return _Calendar.from_ical(ics_text)
+
+
 def parse_events(ics_text: str, start: date, end: date, tz: tzinfo | None = None) -> list[Event]:
     """Events overlapping [start, end) in the user's timezone, with recurring events (weekly
     classes) expanded. Zero-length timed events (Canvas assignment due times, reminders) and
-    the tail of last night's late events are skipped."""
+    the tail of last night's late events are skipped, and so are events with no single start or
+    a repeat rule too costly to expand. Any other failure, including a runaway timezone rule, is
+    a CalendarError."""
     try:
-        cal = icalendar.Calendar.from_ical(ics_text.lstrip("﻿"))  # drop a UTF-8 BOM
-    except ValueError as e:
+        cal = parse_calendar(ics_text.lstrip("\ufeff"))  # drop a UTF-8 BOM
+    except Exception as e:  # feeds are untrusted and the parser's failures are open-ended
         raise CalendarError(f"not a valid calendar file: {e}") from e
-    lo, hi = _midnight(start, tz), _midnight(end, tz)
     try:
-        found = list(recurring_ical_events.of(cal, skip_bad_series=True).between(lo, hi))
-    except (ValueError, TypeError) as e:
+        return _expand(cal, start, end, tz)
+    except Exception as e:  # same for the expander: KeyError, OverflowError, ...
         raise CalendarError(f"could not read the calendar's events: {e}") from e
+
+
+def _expand(cal: icalendar.Component, start: date, end: date, tz: tzinfo | None) -> list[Event]:
+    for parent in cal.walk():
+        parent.subcomponents = [c for c in parent.subcomponents if _expandable(c, end)]
+    lo, hi = _midnight(start, tz), _midnight(end, tz)
+    found = recurring_ical_events.of(cal, skip_bad_series=True).between(lo, hi)
     events = []
     for comp in found:
         if str(comp.get("STATUS", "")).upper() == "CANCELLED":
@@ -82,9 +218,8 @@ def parse_events(ics_text: str, start: date, end: date, tz: tzinfo | None = None
         if isinstance(begin, datetime) and (finish is None or finish == begin):
             continue
         if isinstance(begin, datetime) and isinstance(finish, datetime):
-            first = lo.replace(tzinfo=None) if begin.tzinfo is None else lo
-            if begin < first and finish - first <= timedelta(hours=6):
-                continue  # last night's party running past midnight
+            if over_by_morning(begin, finish, start):
+                continue
         title = re.sub(r"\s+", " ", str(comp.get("SUMMARY", "") or "(no title)")).strip()
         location = re.sub(r"\s+", " ", str(comp.get("LOCATION", "") or "")).strip()
         events.append(Event(title=title, start=begin, end=finish, location=location))

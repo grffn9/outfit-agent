@@ -4,6 +4,7 @@ app runs in-process through Starlette's TestClient: no sockets, network or LLM c
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -23,7 +24,7 @@ from outfit_agent.access import (
     parse_jwks,
     team_issuer,
 )
-from outfit_agent.csrf import CSRFTokens
+from outfit_agent.csrf import CSRFGuard, CSRFTokens
 
 TEAM = "https://testteam.cloudflareaccess.com"
 AUD = "aud-123"
@@ -180,6 +181,14 @@ def test_team_domain_must_be_a_bare_https_host(team):
         web.load_settings(good_env(CF_ACCESS_TEAM_DOMAIN=team))
 
 
+@pytest.mark.parametrize(
+    "url", ["https://[x", "app.example.com", "https://", "https://app.example.com?x=1"]
+)
+def test_base_url_must_be_a_web_origin(url):
+    with pytest.raises(web.WebConfigError, match="APP_BASE_URL"):
+        web.load_settings(good_env(APP_BASE_URL=url))
+
+
 def test_team_domain_forms():
     assert team_issuer("testteam") == TEAM
     assert team_issuer("TestTeam.CloudflareAccess.com") == TEAM
@@ -251,6 +260,33 @@ def test_run_logs_the_development_warning(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="outfit_agent.web"):
         web.run(settings, "127.0.0.1", 8000)
     assert "Development mode" in caplog.text
+
+
+def test_run_serves_the_app_with_the_morning_scheduler_on(monkeypatch, tmp_path):
+    import uvicorn
+
+    built, served = [], []
+    create_app = web.create_app
+
+    def spy(settings, **kw):
+        app = create_app(settings, **kw)
+        built.append((app, settings, kw))
+        return app
+
+    monkeypatch.setattr(web, "create_app", spy)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append((app, kw)))
+    env = {"APP_ENV": "development", "DEV_AUTH_EMAIL": ALICE}
+    settings = web.load_settings(env, root=tmp_path)
+    web.run(settings, "127.0.0.9", 8123)
+
+    [(app, used, options)] = built
+    assert used is settings
+    assert options.get("morning_every") == web.MORNING_EVERY
+    [(served_app, server)] = served
+    assert served_app is app
+    assert (server["host"], server["port"]) == ("127.0.0.9", 8123)
+    assert server["access_log"] is False
+    assert server["server_header"] is False
 
 
 # ---- JWT verification ----------------------------------------------------------------------
@@ -572,6 +608,31 @@ def test_forged_or_tokenless_posts_are_refused(client, key, caplog):
     assert token not in caplog.text
 
 
+@pytest.mark.parametrize("as_header", [False, True])
+def test_odd_csrf_tokens_are_refused_and_logged(client, key, caplog, as_header):
+    headers = {**as_user(key), "Origin": ORIGIN}
+    issued, nonce, mac = csrf_token(client, headers).split(".")
+    odd = [
+        "\u00b2.a.b",
+        f"{issued}.{nonce}.{mac[:-1]}\u00e9",
+        f"{issued}.{nonce}\u00e9.{mac}",
+        f"{'9' * 400}.a.b",  # too big for a float
+        f"{'9' * 5000}.a.b",  # more digits than int() reads
+    ]
+    for token in odd:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="outfit_agent.csrf"):
+            if as_header:
+                res = client.post(
+                    "/signout", headers={**headers, "X-CSRF-Token": token.encode("latin-1")}
+                )
+            else:
+                res = client.post("/signout", data={"csrf_token": token}, headers=headers)
+        assert res.status_code == 403, token[:40]
+        assert "bad_token" in caplog.text
+        assert token not in caplog.text
+
+
 def test_csrf_accepts_header_referer_multipart_and_forwarded_https(client, key):
     headers = as_user(key)
     token = csrf_token(client, headers)
@@ -622,6 +683,79 @@ def test_oversized_post_is_refused(key, certs):
         **as_user(key), "Origin": ORIGIN, "X-CSRF-Token": token,
     }, follow_redirects=False)  # fmt: skip
     assert small.status_code == 303
+
+
+def post_through_guard(
+    messages: list[dict], header_token: bool = False, max_body: int = 1000
+) -> tuple[list[bytes], list[dict]]:
+    """POST a form as raw ASGI messages; returns the bodies the app saw and what was sent back.
+    `TOKEN` in a chunk stands for a valid CSRF token."""
+    tokens = CSRFTokens(SECRET)
+    identity = Identity("user", ALICE)
+    token = tokens.issue(identity).encode()
+    incoming = [
+        {**m, "body": m["body"].replace(b"TOKEN", token)} if "body" in m else m for m in messages
+    ]
+    bodies: list[bytes] = []
+    sent: list[dict] = []
+
+    async def receive():
+        return incoming.pop(0) if incoming else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(scope, receive, send):
+        bodies.append((await receive())["body"].replace(token, b"TOKEN"))
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    headers = [
+        (b"host", b"testserver"),
+        (b"origin", ORIGIN.encode()),
+        (b"content-type", b"application/x-www-form-urlencoded"),
+    ]
+    if header_token:
+        headers.append((b"x-csrf-token", token))
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/settings",
+        "query_string": b"",
+        "headers": headers,
+        "state": {"identity": identity},
+    }
+    asyncio.run(CSRFGuard(inner, tokens, max_body=max_body)(scope, receive, send))
+    return bodies, sent
+
+
+def chunk(body: bytes, more: bool = True) -> dict:
+    return {"type": "http.request", "body": body, "more_body": more}
+
+
+@pytest.mark.parametrize("header_token", [False, True])
+@pytest.mark.parametrize("chunks", [[], [chunk(b"csrf_token=TOKEN&location=Bos")]])
+def test_post_cut_off_by_a_disconnect_never_reaches_the_app(chunks, header_token, caplog):
+    with caplog.at_level(logging.INFO, logger="outfit_agent.csrf"):
+        bodies, sent = post_through_guard([*chunks, {"type": "http.disconnect"}], header_token)
+    assert bodies == []
+    assert sent == []  # nobody is left to answer
+    assert "client disconnected" in caplog.text and "Bos" not in caplog.text
+
+
+def test_complete_chunked_post_reaches_the_app_whole():
+    bodies, sent = post_through_guard(
+        [chunk(b"csrf_token=TOKEN&location=Bos"), chunk(b"ton"), chunk(b"", more=False)]
+    )
+    assert bodies == [b"csrf_token=TOKEN&location=Boston"]
+    assert sent[0]["status"] == 204
+
+
+def test_oversized_chunked_post_is_refused_before_it_ends():
+    bodies, sent = post_through_guard([chunk(b"x" * 8), chunk(b"x" * 8)], max_body=10)
+    assert bodies == []
+    assert sent[0]["status"] == 413
 
 
 def test_csrf_tokens_expire_and_are_bound_to_the_identity():

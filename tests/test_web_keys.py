@@ -639,6 +639,22 @@ def test_full_key_lifecycle_masking_log_redaction_and_cross_user_isolation(
         assert raw not in caplog.text
 
 
+@pytest.mark.parametrize("position", ["\u00b2", "9" * 5000])
+def test_odd_key_positions_get_a_friendly_error(tmp_path: Path, position):
+    rsa_key = Key("k1")
+    client, _, data_dir = _make_client(tmp_path, rsa_key)
+    store = _user_store(data_dir)
+    ids = [store.add_key("openai", f"sk-test-{n}").id for n in range(2)]
+    headers = {**as_user(rsa_key, ALICE), "Origin": ORIGIN}
+    form = {"csrf_token": csrf_token(client, headers), "position": position}
+
+    edit = client.post(f"/keys/{ids[1]}", data=form, headers=headers)
+    assert edit.status_code == 422 and "Position must be a positive number." in edit.text
+    move = client.post(f"/keys/{ids[1]}/move", data=form, headers=headers)
+    assert move.status_code == 422 and "Specify direction" in move.text
+    assert [k.id for k in store.list_keys()] == ids
+
+
 def test_user_storage_key_validation_errors(tmp_path: Path):
     storage = WebStorage(tmp_path / "web-data", SecretBox(SECRET))
     alice = storage.for_user(Identity(kind="user", email=ALICE))
@@ -648,6 +664,94 @@ def test_user_storage_key_validation_errors(tmp_path: Path):
         alice.add_key("openai", "line1\nline2")
     with pytest.raises(KeyValidationError):
         alice.add_key("openai", "sk-valid-key-123", model="x" * 201)
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "sk-made-up\u2026wxyz",  # shortened by a provider's dashboard
+        "sk-made-up-key\u200b",  # a trailing zero-width space, which strip() keeps
+        "sk-made-up key",
+        "sk-made-up\nkey",
+        "sk-made-up\x7fkey",
+    ],
+)
+def test_key_that_cannot_go_in_a_header_is_refused(tmp_path: Path, bad_key):
+    rsa_key = Key("k1")
+    client, fake_http, data_dir = _make_client(tmp_path, rsa_key)
+    store = _user_store(data_dir)
+    saved = store.add_key("openai", GOOD_KEY)
+    headers = {**as_user(rsa_key, ALICE), "Origin": ORIGIN}
+    form = {"csrf_token": csrf_token(client, headers), "api_key": bad_key}
+
+    added = client.post("/keys", data={**form, "provider": "openai"}, headers=headers)
+    edited = client.post(f"/keys/{saved.id}", data=form, headers=headers)
+    for page in (added, edited):
+        assert page.status_code == 422
+        assert "Copy the whole key again" in page.text
+        assert "sk-made-up" not in page.text
+    assert [c.api_key for c in store.credentials()] == [GOOD_KEY]
+    assert fake_http.calls == []
+
+
+OTHER_SECRET = "an-older-app-secret-key-of-32-chars-or-more"
+GOOD_KEY = "sk-proj-readable-key-1234567890"
+
+
+def _user_store(data_dir: Path, secret: str = SECRET) -> UserStorage:
+    return WebStorage(data_dir, SecretBox(secret)).for_user(Identity(kind="user", email=ALICE))
+
+
+def test_readable_keys_are_used_when_another_cannot_be_decrypted(tmp_path):
+    old = _user_store(tmp_path, OTHER_SECRET)
+    store = _user_store(tmp_path)
+    bad = old.add_key("anthropic", "sk-ant-old-first-1234567890")
+    with pytest.raises(SecretError):  # nothing usable: the caller hears why
+        store.credentials()
+    good = store.add_key("openai", GOOD_KEY, "gpt-custom")
+    old.add_key("gemini", "AIza-old-last-1234567890")
+
+    (cred,) = store.credentials()
+    assert (cred.provider, cred.model, cred.api_key) == ("openai", "gpt-custom", GOOD_KEY)
+    assert [k.readable for k in store.list_keys()] == [False, True, False]
+    assert not store.get_key(bad.id).readable and store.get_key(bad.id).masked_key == ""
+    assert store.move_key(good.id, direction="top")[0].id == good.id
+
+
+def test_unreadable_key_can_be_seen_replaced_and_removed(tmp_path):
+    rsa = Key("k1")
+    client, fake_http, data_dir = _make_client(tmp_path, rsa)
+    headers = {**as_user(rsa, ALICE), "Origin": ORIGIN}
+    old = _user_store(data_dir, OTHER_SECRET)
+    replaced = old.add_key("anthropic", "sk-ant-old-one-1234567890")
+    removed = old.add_key("gemini", "AIza-old-two-1234567890")
+    _user_store(data_dir).add_key("openai", GOOD_KEY)
+
+    page = client.get("/keys", headers=headers)
+    assert page.status_code == 200
+    assert page.text.count(">Unreadable</span>") == 2
+    assert mask_secret(GOOD_KEY) in page.text
+    assert f'href="/keys/{replaced.id}">Replace</a>' in page.text
+    assert f'action="/keys/{removed.id}/delete"' in page.text
+    assert f'action="/keys/{replaced.id}/test"' not in page.text
+
+    form = {"csrf_token": csrf_token(client, headers)}
+    tested = client.post(f"/keys/{replaced.id}/test", headers=headers, data=form)
+    assert tested.status_code == 200 and "so it was not tested" in tested.text
+    assert fake_http.calls == []
+
+    edit = client.get(f"/keys/{replaced.id}", headers=headers)
+    assert edit.status_code == 200 and "can&#x27;t be read" in edit.text
+    assert f'action="/keys/{replaced.id}/test"' not in edit.text
+    new_key = "sk-ant-api03-new-key-0987654321"
+    saved = client.post(f"/keys/{replaced.id}", headers=headers, data={**form, "api_key": new_key})
+    assert saved.status_code == 200 and mask_secret(new_key) in saved.text
+    assert saved.text.count(">Unreadable</span>") == 1
+
+    gone = client.post(f"/keys/{removed.id}/delete", headers=headers, data=form)
+    assert gone.status_code == 200 and removed.id not in gone.text
+    assert "Unreadable" not in gone.text
+    assert [c.api_key for c in _user_store(data_dir).credentials()] == [new_key, GOOD_KEY]
 
 
 def test_concurrent_adds_assign_distinct_priorities(tmp_path):

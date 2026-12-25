@@ -1,9 +1,13 @@
-from datetime import date
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 
 from outfit_agent import intake
+from outfit_agent.db import Closet
+from outfit_agent.events import Event
 from outfit_agent.intake import add_item, merge_update, propose, save_photos, update_item
 from outfit_agent.items import ItemError
 from outfit_agent.llm import LLMError, check_images
@@ -46,12 +50,73 @@ def test_trip_plan_brings_anything_worn_on_a_trip_day(stocked):
         check_plan({"pack": ["TOP-999"]}, trip(), allowed)
 
 
+@pytest.mark.parametrize("days", [3, True, "2026-12-18", {"date": "2026-12-18"}, 0])
+def test_trip_plan_rejects_days_that_are_not_a_list(stocked, days):
+    allowed = {i.id: i for i in stocked.items()}
+    with pytest.raises(SuggestionError, match="days"):
+        check_plan({"pack": ["TOP-001"], "days": days}, trip(), allowed)
+
+
+def test_trip_plan_with_malformed_days_retries_then_uses_the_rules(stocked):
+    bad = {"pack": ["TOP-001"], "days": 3}
+    good = {"pack": ["TOP-001"], "days": []}
+    chain = FakeChain(bad, good)
+    plan = plan_trip(trip(), stocked.items(), [], chain)
+    assert plan.pack == ["TOP-001"] and plan.source != "rules"
+    assert len(chain.prompts) == 2 and "days" in plan.warnings[0]
+
+    plan = plan_trip(trip(), stocked.items(), [], FakeChain(bad, bad))
+    assert plan.source == "rules" and plan.days and len(plan.warnings) == 2
+
+
 def test_trip_prompt_has_each_day_and_the_plans(stocked):
     chain = FakeChain({"pack": ["TOP-001", "BTM-001", "SHO-001"]}, name="copilot")
     plan = plan_trip(trip(plans="ski Saturday", carry_on=True), stocked.items(), [], chain)
     assert plan.source == "copilot"
     prompt = chain.prompts[0]
     assert "Sat 2026-12-19" in prompt and "ski Saturday" in prompt and "Carry-on" in prompt
+
+
+def event_days(start, end) -> list[int]:
+    t = trip(events=[Event("Party", start, end)])  # December 18 to 21
+    return [d.day for d in t.dates() if t.events_on(d)]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "days"),
+    [
+        (datetime(2026, 12, 17, 17), datetime(2026, 12, 20, 12), [18, 19, 20]),
+        (datetime(2026, 12, 19, 9), datetime(2026, 12, 23, 9), [19, 20, 21]),
+        (datetime(2026, 12, 18, 17), datetime(2026, 12, 20, 0), [18, 19]),  # ends at midnight
+        (datetime(2026, 12, 18, 21), datetime(2026, 12, 19, 6), [18]),  # a late night's tail
+        (datetime(2026, 12, 18, 21), datetime(2026, 12, 19, 6, 1), [18, 19]),
+        (datetime(2026, 12, 17, 21), datetime(2026, 12, 18, 2), []),
+        (datetime(2026, 12, 19, 1), datetime(2026, 12, 19, 3), [19]),  # short, but not a tail
+        (datetime(2026, 12, 19, 9), None, [19]),
+        (date(2026, 12, 17), date(2026, 12, 20), [18, 19]),  # all-day ends are exclusive
+    ],
+)
+def test_trip_event_counts_on_every_day_it_covers(start, end, days):
+    assert event_days(start, end) == days
+
+
+def test_offline_trip_plans_every_day_of_a_multi_day_event(stocked):
+    wedding = Event("Wedding", datetime(2026, 12, 17, 17), datetime(2026, 12, 20, 12))
+    free = plan_trip(trip(), stocked.items(), [], None)
+    plan = plan_trip(trip(events=[wedding]), stocked.items(), [], None)
+    changed = [a.day for a, b in zip(plan.days, free.days, strict=True) if a.note != b.note]
+    assert changed[:3] == ["2026-12-18", "2026-12-19", "2026-12-20"]
+
+
+def test_trip_prompt_dates_a_multi_day_event(stocked):
+    wedding = Event("Wedding", datetime(2026, 12, 17, 17), datetime(2026, 12, 20, 12))
+    brunch = Event("Brunch", datetime(2026, 12, 21, 10), datetime(2026, 12, 21, 12))
+    chain = FakeChain({"pack": ["TOP-001"]}, name="copilot")
+    plan_trip(trip(events=[wedding, brunch]), stocked.items(), [], chain)
+    lines = chain.prompts[0].splitlines()
+    dated = [ln for ln in lines if "Wedding (runs 2026-12-17 to 2026-12-20)" in ln]
+    assert [ln[:16] for ln in dated] == ["- Fri 2026-12-18", "- Sat 2026-12-19", "- Sun 2026-12-20"]
+    assert any(ln.endswith("10:00-12:00 Brunch") for ln in lines)
 
 
 def test_offline_trip_rewears_bottoms_and_shoes(stocked):
@@ -164,6 +229,12 @@ def test_add_item_cleans_fields_before_copying_photos(closet, tmp_path):
     assert closet.get("TOP-001").photos == ["TOP-001-1.jpg"]
 
 
+def test_an_update_keeps_the_name_when_the_model_leaves_it_empty(stocked, tmp_path):
+    match = stocked.get("OUT-001")
+    item = update_item(stocked, match, {"name": "", "brand": "Acme"}, [], tmp_path / "photos")
+    assert (item.name, item.brand) == (match.name, "Acme")
+
+
 def test_failed_update_removes_the_photos_it_copied(stocked, tmp_path, monkeypatch):
     photo = tmp_path / "tag.jpg"
     photo.write_bytes(b"tag")
@@ -177,3 +248,77 @@ def test_failed_update_removes_the_photos_it_copied(stocked, tmp_path, monkeypat
     with pytest.raises(OSError, match="locked"):
         update_item(stocked, match, {"name": match.name, "category": "top"}, [photo], photos)
     assert not list(photos.iterdir())
+
+
+def photo_named(folder: Path, name: str) -> Path:
+    photo = folder / f"{name}.jpg"
+    photo.write_bytes(name.encode())
+    return photo
+
+
+def test_items_added_at_the_same_time_keep_their_own_photos(closet, tmp_path, run_together):
+    photos = tmp_path / "photos"
+
+    def add(name):
+        with closing(Closet(closet.path)) as mine:
+            image = photo_named(tmp_path, name)
+            return add_item(mine, {"name": name, "category": "top"}, [image], photos)
+
+    results = run_together(lambda: add("blue"), lambda: add("red"))
+    assert [r for r in results if isinstance(r, Exception)] == []
+    items = closet.items(None)
+    assert [it.id for it in items] == ["TOP-001", "TOP-002"]
+    assert {it.name for it in items} == {"blue", "red"}
+    for item in items:
+        assert item.photos == [f"{item.id}-1.jpg"]
+        assert (photos / item.photos[0]).read_bytes() == item.name.encode()
+
+
+def test_updates_at_the_same_time_keep_all_photos_and_notes(stocked, tmp_path, run_together):
+    photos = tmp_path / "photos"
+    before = stocked.get("LYR-001")
+
+    def update(name):
+        with closing(Closet(stocked.path)) as mine:
+            match = mine.get("LYR-001")
+            image = photo_named(tmp_path, name)
+            return update_item(mine, match, {"notes": name}, [image], photos)
+
+    results = run_together(lambda: update("front"), lambda: update("tag"))
+    assert [r for r in results if isinstance(r, Exception)] == []
+    item = stocked.get("LYR-001")
+    assert item.photos == ["LYR-001-1.jpg", "LYR-001-2.jpg"]
+    assert {(photos / name).read_bytes() for name in item.photos} == {b"front", b"tag"}
+    assert sorted(item.notes.split("; ")) == sorted([before.notes, "front", "tag"])
+
+
+@pytest.mark.parametrize("action", ["add", "update"])
+@pytest.mark.parametrize("step", ["write", "commit"])
+def test_a_failed_save_leaves_no_photos_or_changes(stocked, tmp_path, monkeypatch, action, step):
+    before = stocked.items(None)
+    if step == "write":
+        for event in ("INSERT", "UPDATE"):
+            stocked.conn.execute(
+                f"CREATE TRIGGER refuse_{event} AFTER {event} ON items "
+                "BEGIN SELECT RAISE(FAIL, 'refused'); END"
+            )
+    else:
+        transaction = stocked.transaction
+
+        @contextmanager
+        def refused_commit():
+            with transaction():
+                yield
+                raise sqlite3.OperationalError("refused")
+
+        monkeypatch.setattr(stocked, "transaction", refused_commit)
+    photos = tmp_path / "photos"
+    image = photo_named(tmp_path, "tag")
+    with pytest.raises(sqlite3.Error, match="refused"):
+        if action == "add":
+            add_item(stocked, {"name": "Blue shirt", "category": "top"}, [image], photos)
+        else:
+            update_item(stocked, before[0], {"brand": "Acme"}, [image], photos)
+    assert not list(photos.iterdir())
+    assert stocked.items(None) == before
+    assert not stocked.conn.in_transaction

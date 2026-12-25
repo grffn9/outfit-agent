@@ -56,6 +56,10 @@ _PHOTO_NAME = re.compile(r"[0-9a-f]{32}\.(?:jpg|png|webp)")
 EDITABLE = (*TEXT_FIELDS, "colors", "warmth", "formality", "waterproof")
 LIMITS = {"name": 120, "notes": 2000, "note": 500}
 DEFAULT_LIMIT = 200
+KEY_ERROR_NOTE = (
+    "Your saved AI keys can't be read any more, so fill in the details yourself. Replace them "
+    "under AI keys to have your photos read for you."
+)
 UPLOAD_HELP = "Use a JPEG, PNG or WebP photo"
 
 
@@ -290,8 +294,6 @@ class UserCloset:
     def update(self, ref: str, raw: Mapping[str, object]) -> ClosetEntry:
         fields = form_fields(raw)
         fields.pop("category", None)  # changing it would change the item's ID
-        if "name" in fields and not " ".join(str(fields["name"] or "").split()):
-            raise ItemError("an item needs a name")
         with self._closet() as closet:
             item_id = self._item_id(closet, ref)
             return ClosetEntry(closet.update(item_id, fields), ref)
@@ -301,7 +303,7 @@ class UserCloset:
         if not note:
             raise ItemError("write a note first")
         _check_lengths({"note": note})
-        with self._closet() as closet:
+        with self._closet() as closet, closet.transaction():
             item_id = self._item_id(closet, ref)
             current = closet.get(item_id).notes
             if len(current) + len(note) + 2 > LIMITS["notes"]:
@@ -317,7 +319,7 @@ class UserCloset:
         """Mark every item in the laundry as available again; returns how many."""
         if not self.store.db_path.is_file():
             return 0
-        with self._closet() as closet:
+        with self._closet() as closet, closet.transaction():
             ids = [it.id for it in closet.items(("laundry",))]
             return closet.set_status(ids, "available")
 

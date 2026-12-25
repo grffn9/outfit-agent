@@ -158,6 +158,8 @@ def test_malformed_and_repeated_connections_are_ignored():
             {"provider": "openai"},
             connection("openai", ""),
             connection("openai", "sk-line\r\nbreak"),
+            connection("openai", "sk-made-up\u2026wxyz"),
+            connection("openai", "sk-made-up-key\u200b"),
             {"provider": 7, "key": "sk-number"},
             connection("gemini", GEMINI_KEY),
             connection("gemini", "AIza-a-second-one"),
@@ -400,6 +402,17 @@ def test_keys_page_shows_what_comes_from_the_profile(make_client, rsa_key, tmp_p
     assert bad.status_code == 422 and 'id="profile-keys"' in bad.text
     for secret in (ANTHROPIC_KEY, GEMINI_KEY, TOKEN):
         assert secret not in page and secret not in bad.text
+
+
+def test_keys_page_does_not_claim_an_unreadable_key_beats_the_profile(
+    make_client, rsa_key, tmp_path
+):
+    other = "a-different-app-secret-key-of-32-chars-or-more"
+    _store(tmp_path, None, other).add_key("gemini", "AIza-saved-under-another-secret-1234")
+    client = make_client(FakeProfiles(alice=[connection("gemini", GEMINI_KEY)]))
+    page = client.get("/keys", headers=as_user(rsa_key))
+    assert page.status_code == 200 and "Unreadable" in page.text
+    assert "is used instead" not in page.text
 
 
 def test_keys_page_tells_an_outage_from_an_empty_profile(make_client, rsa_key):

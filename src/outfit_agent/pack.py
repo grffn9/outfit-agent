@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from .db import Outfit
-from .events import Event
+from .events import Event, over_by_morning
 from .items import Item
 from .llm import Chain, LLMError
 from .recommend import (
@@ -67,7 +67,19 @@ class Trip:
                     out.append(e)
             elif start == day:
                 out.append(e)
+            elif start < day and not e.all_day and isinstance(e.end, datetime):
+                if not over_by_morning(e.start, e.end, day):
+                    out.append(e)
         return out
+
+
+def _event_line(event: Event) -> str:
+    """The event for the prompt, with its dates when its clock times span several days."""
+    if isinstance(event.start, datetime) and isinstance(event.end, datetime):
+        first, last = event.start.date(), event.end.date()
+        if first != last:
+            return f"{event.line()} (runs {first.isoformat()} to {last.isoformat()})"
+    return event.line()
 
 
 ANSWER_SHAPE = (
@@ -82,7 +94,7 @@ def trip_prompt(trip: Trip, items: list[Item], history: list[Outfit]) -> str:
     lines = []
     for d in trip.dates():
         w = weather.get(d.isoformat())
-        events = "; ".join(e.line() for e in trip.events_on(d))
+        events = "; ".join(_event_line(e) for e in trip.events_on(d))
         lines.append(
             f"- {d.strftime('%a %Y-%m-%d')}: {w.line() if w else 'weather unknown'}"
             + (f" | calendar: {events}" if events else "")
@@ -127,9 +139,12 @@ def check_plan(answer: object, trip: Trip, allowed: dict[str, Item]) -> TripPlan
     if not isinstance(answer, dict):
         raise SuggestionError("answer is not a JSON object")
     pack, travel = _ids(answer.get("pack")), _ids(answer.get("wear_travel"))
+    answer_days = answer.get("days")
+    if answer_days is not None and not isinstance(answer_days, list):
+        raise SuggestionError('"days" is not a list')
     days = []
     trip_days = {d.isoformat() for d in trip.dates()}
-    for d in answer.get("days") or []:
+    for d in answer_days or []:
         if not isinstance(d, dict) or str(d.get("date")) not in trip_days:
             continue
         days.append(TripDay(str(d["date"]), _ids(d.get("items")), str(d.get("note") or "")))

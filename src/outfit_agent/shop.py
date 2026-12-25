@@ -1,7 +1,8 @@
 """Going shopping: spend a budget well, in stores or online, given the closet you have.
 
 Amounts are whole hundredths (cents, pence, öre) of the user's currency, even where prices have
-no cents (yen). Each market in MARKETS has its own stores and way of writing prices; typical
+no cents (yen). Each market in MARKETS has its own stores and way of writing prices, and
+`custom_market` builds one from the stores and currency in .env; typical
 prices are kept in US dollars and scaled to the local currency, so the offline rules can choose
 the best quality a budget can reach.
 Live prices and product pages come from a model with web search.
@@ -10,9 +11,10 @@ Live prices and product pages come from a model with web search.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 from functools import lru_cache
@@ -22,8 +24,9 @@ from urllib.parse import quote_plus
 from .db import Outfit
 from .items import _CATEGORY_WORDS, CATEGORIES, Item, ItemError, normalize_category
 from .links import check_link, on_domain
-from .llm import Chain, LLMError
+from .llm import _HOSTNAME, Chain, LLMError
 from .recommend import SuggestionError, _ids, _texts, item_lines, style_hint
+from .theme import COLORS
 
 MODES = ("in-person", "online")
 MAX_PICKS = 8
@@ -36,15 +39,47 @@ _SPACE = "[ \u00a0\u202f]"  # plain, no-break and narrow no-break
 _DASH = r"[.,:/][-–—]"  # stands for no cents on a tag: 299:-  299,-  49.–  1,299/-
 _SYMBOL = r"(?:[A-Z]{1,2}\$|[$£€¥￥₹])"  # $, £, €, ¥, ₹, C$, A$, CA$, AU$
 _CURRENCY_WORDS = r"dollars?|bucks|usd|cad|aud|pounds?|quid|gbp|euros?|eur"
+_DOLLAR_WORDS = r"dollars?|bucks"
+_TWO_WAY_MARK = re.compile(r"(?:[€£]|euro?|gbp)$", re.I)  # written before or after an amount
+_NUMBER_NEXT = re.compile(r"\s*[.,]?\d")
+# Plurals ending in "s" or "es" are found from the singular. Two-word names are written with a
+# hyphen here and found with a space too.
 _MORE_CATEGORY_WORDS = {
     "parka": "outerwear", "blazer": "outerwear", "windbreaker": "outerwear", "anorak": "outerwear",
-    "vest": "layer", "pullover": "layer", "crewneck": "layer", "quarter-zip": "layer",
+    "raincoat": "outerwear", "overcoat": "outerwear", "topcoat": "outerwear",
+    "peacoat": "outerwear", "trench": "outerwear", "puffer": "outerwear", "bomber": "outerwear",
+    "poncho": "outerwear",
+    "suit": "outerwear", "tuxedo": "outerwear", "tracksuit": "outerwear", "shacket": "outerwear",
+    "vest": "layer", "gilet": "layer", "pullover": "layer", "crewneck": "layer", "jumper": "layer",
+    "turtleneck": "layer", "quarter-zip": "layer", "half-zip": "layer",
     "polo": "top", "henley": "top", "tank": "top", "tshirt": "top", "oxford": "top",
-    "chinos": "bottom", "joggers": "bottom", "leggings": "bottom", "slacks": "bottom",
-    "loafers": "shoes", "sandals": "shoes", "heels": "shoes", "flats": "shoes", "slippers": "shoes",
-    "beanie": "accessory", "tie": "accessory", "socks": "accessory", "cap": "accessory",
-    "bag": "accessory", "backpack": "accessory", "sunglasses": "accessory",
+    "camisole": "top", "tunic": "top", "bodysuit": "top", "flannel": "top", "button-down": "top",
+    "button-up": "top", "swimsuit": "top",
+    "jean": "bottom", "pant": "bottom", "trouser": "bottom", "chino": "bottom",
+    "jogger": "bottom", "legging": "bottom", "slacks": "bottom", "khakis": "bottom",
+    "sweatpant": "bottom", "culottes": "bottom", "overalls": "bottom", "dungarees": "bottom",
+    "gown": "dress", "sundress": "dress",
+    "sneaker": "shoes", "trainer": "shoes", "boot": "shoes", "loafer": "shoes",
+    "sandal": "shoes", "heel": "shoes", "flat": "shoes", "slipper": "shoes", "pump": "shoes",
+    "mule": "shoes", "clog": "shoes", "brogue": "shoes", "moccasin": "shoes",
+    "espadrille": "shoes", "high-top": "shoes", "flip-flop": "shoes",
+    "beanie": "accessory", "tie": "accessory", "necktie": "accessory", "sock": "accessory",
+    "cap": "accessory", "glove": "accessory", "mitten": "accessory", "scarves": "accessory",
+    "bag": "accessory", "handbag": "accessory", "purse": "accessory", "tote": "accessory",
+    "backpack": "accessory", "wallet": "accessory", "watch": "accessory", "tights": "accessory",
+    "sunglasses": "accessory", "necklace": "accessory", "bracelet": "accessory",
+    "earring": "accessory", "umbrella": "accessory",
 }  # fmt: skip
+_GARMENTS = {**_CATEGORY_WORDS, **_MORE_CATEGORY_WORDS, **{c: c for c in CATEGORIES}}
+# These fit more than one category, so theirs is only a guess.
+_LOOSE_GARMENTS = frozenset(
+    "suit tuxedo tracksuit swimsuit shacket vest gilet turtleneck jumper oxford flannel overalls "
+    "dungarees tights".split()
+)
+_WORD = re.compile(r"[a-z]+(?:-[a-z]+)*")
+# What follows one of these describes the garment: 'boots to wear with a dress'.
+_DETAILS = re.compile(r"\s(?:for|with|without|in|to|under|size)\s")
+_SHADES = ("light", "dark", "pale", "bright", "deep", "off")
 # Typical price in dollars by store tier (budget, mid, premium).
 TYPICAL = {
     "top": (15, 30, 70),
@@ -77,6 +112,14 @@ class Currency:
     lakhs: bool = False  # and 1,29,990, as in India
     whole: bool = False  # prices have no cents, as in Japan
     marks: str = ""  # regex of what is also written before or after an amount: kr, CHF, 円
+    words: str = ""  # regex of its code and names, or just names beside `marks`: dollars
+
+    @property
+    def sign(self) -> str:
+        """Regex of the currency's own sign: €, or $, C$ and CA$ for Canadian dollars."""
+        if self.symbol not in ("$", f"{self.code} "):  # a code for a symbol may be a dollar's
+            return re.escape(self.symbol)
+        return rf"(?:{self.code[0]}{self.code[1]}?)?\$"
 
     @property
     def decimal(self) -> str:
@@ -89,7 +132,7 @@ class Currency:
         return "4990" if self.whole else f"49{self.decimal}90"
 
 
-USD = Currency("USD", "$", "US dollars")
+USD = Currency("USD", "$", "US dollars", words=r"usd|dollars?|bucks")
 
 
 def _amount(currency: Currency, *, after_text: bool = False) -> str:
@@ -136,10 +179,15 @@ def _price_pattern(currency: Currency) -> re.Pattern[str]:
 
 def _prices(text: str, currency: Currency) -> list[re.Match[str]]:
     """The prices written in free text. None when a mark has a number on both sides
-    ('size 38 kr 299'), since either could be the price."""
+    ('size 38 kr 299', 'size 38 €49,90'), since either could be the price."""
     if currency.marks and re.search(rf"\d\s*(?:{currency.marks})\s*{_SYMBOL}?\s*\d", text, re.I):
         return []
-    return list(_price_pattern(currency).finditer(text))
+    matches = list(_price_pattern(currency).finditer(text))
+    # Only an amount read as '38 €' can have taken the next one's mark: '€80 €49,90' is clear.
+    if any(m.group(2) and _TWO_WAY_MARK.search(m.group()) and _NUMBER_NEXT.match(text, m.end())
+           for m in matches):  # fmt: skip
+        return []
+    return matches
 
 
 def _cents(amount: str) -> int:
@@ -152,12 +200,22 @@ def _cents(amount: str) -> int:
 
 def parse_money(text: object, currency: Currency = USD) -> int:
     """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted.
-    The currency's own styles ('€1.200,50', '1 299:-', "CHF 1'299.90", '4,990円') are read too."""
-    pattern = rf"{_SYMBOL}?\s*({_amount(currency)})"
+    The currency's own styles ('€1.200,50', '1 299:-', "CHF 1'299.90", '4,990円') are read too,
+    and so are its own € or £ after the amount ('49,90 €') and its own code or word on either
+    side ('200 dollars', 'USD 200')."""
+    raw, sign = str(text).strip(), _SYMBOL
+    if currency.words:
+        word = rf"(?:{currency.words})"
+        if named := re.fullmatch(rf"{word}(.+)|(.+?){word}", raw, re.I):
+            # Beside the currency's name, only its own sign makes sense: not '€200 USD'.
+            raw, sign = (named.group(1) or named.group(2)).strip(), currency.sign
+    pattern = rf"(?:{sign})?\s*({_amount(currency)})"
     if currency.marks:
         mark = rf"(?:{currency.marks})?"
         pattern = rf"{mark}\s*{pattern}(?:{_DASH})?\s*{mark}"
-    match = re.fullmatch(pattern, str(text).strip(), re.I)
+    elif currency.symbol in ("€", "£"):
+        pattern += rf"\s*{currency.symbol}?"
+    match = re.fullmatch(pattern, raw, re.I)
     cents = _cents(match.group(1)) if match else 0
     if cents <= 0:
         raise ShopError(f"enter an amount like 200 or {currency.example}, got '{text}'")
@@ -297,7 +355,7 @@ US_MARKET = Market("the United States", USD, 1.0, STORES)
 MARKETS = {
     "CA": Market(
         "Canada",
-        Currency("CAD", "$", "Canadian dollars"),
+        Currency("CAD", "$", "Canadian dollars", words=r"cad|dollars?|bucks"),
         1.4,
         (
             Store(
@@ -324,7 +382,7 @@ MARKETS = {
     ),
     "GB": Market(
         "the United Kingdom",
-        Currency("GBP", "£", "pounds sterling"),
+        Currency("GBP", "£", "pounds sterling", words=r"gbp|pounds?|quid"),
         0.8,
         (
             Store(
@@ -356,7 +414,7 @@ MARKETS = {
     ),
     "AU": Market(
         "Australia",
-        Currency("AUD", "$", "Australian dollars"),
+        Currency("AUD", "$", "Australian dollars", words=r"aud|dollars?|bucks"),
         1.5,
         (
             Store("Kmart", "kmart.com.au", tier=1, quality=2),
@@ -370,7 +428,7 @@ MARKETS = {
     # No searches here: these stores have one per country, and this list serves them all.
     "EU": Market(
         "the euro area",
-        Currency("EUR", "€", "euros", decimal_comma=True),
+        Currency("EUR", "€", "euros", decimal_comma=True, words=r"euros?|eur"),
         0.9,
         (
             Store("Primark", "primark.com", tier=1, quality=2),
@@ -565,7 +623,7 @@ MARKETS = {
     ),
     "NZ": Market(
         "New Zealand",
-        Currency("NZD", "$", "New Zealand dollars", marks="nzd"),
+        Currency("NZD", "$", "New Zealand dollars", marks="nzd", words=_DOLLAR_WORDS),
         1.7,
         (
             Store(
@@ -584,7 +642,7 @@ MARKETS = {
     ),
 }
 EURO_COUNTRIES = frozenset(
-    "AT BE CY DE EE ES FI FR GR HR IE IT LT LU LV MT NL PT SI SK".split()
+    "AT BE BG CY DE EE ES FI FR GR HR IE IT LT LU LV MT NL PT SI SK".split()
 )  # fmt: skip
 MARKET_ALIASES = {"UK": "GB"}
 
@@ -599,7 +657,8 @@ def market_for(country: str) -> Market | None:
 
 
 def _store_key(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """A name without case, accents, spaces or punctuation, in any alphabet."""
+    return re.sub(r"[\W_]", "", unicodedata.normalize("NFKD", name).lower())
 
 
 def _by_key(stores: tuple[Store, ...]) -> dict[str, Store]:
@@ -636,6 +695,87 @@ def best_store(category: str, share: int, stores: list[Store], rate: float = 1.0
     return max(fits, key=lambda s: (s.quality, -typical_price(s, category, rate)), default=None)
 
 
+# ---- a market from .env ------------------------------------------------------------------
+
+_KNOWN_CURRENCIES = {m.currency.code: m for m in (US_MARKET, *MARKETS.values())}
+# Codes that are also English words count as a price's currency only in capitals: 'try 501 jeans'.
+_WORD_CODES = frozenset("ALL BOB CUP GEL MAD MOP PEN TOP TRY".split())
+# '4.500' is four and a half of these, so a point there never groups thousands.
+_THREE_DECIMALS = frozenset("BHD JOD KWD OMR".split())
+# Codes OUTFIT_CURRENCY can name whose amounts are also called dollars.
+_DOLLAR_CODES = frozenset(
+    "BBD BMD BND BSD BZD FJD GYD HKD JMD KYD LRD NAD SBD SGD SRD TTD TWD XCD".split()
+)
+_TIER_WORDS = {"budget": 1, "mid": 2, "premium": 3}
+
+
+def _custom_currency(text: str) -> tuple[Currency, float]:
+    """OUTFIT_CURRENCY: a code, and about how many of it make a US dollar unless we know."""
+    match = re.fullmatch(r"([A-Z]{3})(?:\s+(\d{1,9}(?:\.\d{1,9})?))?", text.strip(), re.I)
+    code = match.group(1).upper() if match else ""
+    known = _KNOWN_CURRENCIES.get(code)
+    rate = float(match.group(2)) if match and match.group(2) else known.rate if known else 0.0
+    if rate <= 0:
+        raise ShopError(
+            "OUTFIT_CURRENCY should be a currency code and about how many of it make a US "
+            f"dollar, like PLN 3.8, got '{_clean(text)}'"
+        )
+    if known:
+        return known.currency, rate
+    # We don't know how the country writes amounts, so 1,299.90, 1.299,90 and 1 299,90 are read.
+    currency = Currency(
+        code,
+        f"{code} ",
+        code,
+        decimal_comma=code not in _THREE_DECIMALS,
+        spaces=True,
+        marks=f"(?-i:{code})" if code in _WORD_CODES else code,
+        words=_DOLLAR_WORDS if code in _DOLLAR_CODES else "",
+    )
+    return currency, rate
+
+
+def _custom_store(text: str, market: Market | None) -> Store:
+    """One of OUTFIT_STORES: 'Uniqlo' (a store we know), or 'Reserved=reserved.com budget'."""
+    name, equals, rest = text.partition("=")
+    name = _clean(name)
+    if not equals:
+        store = find_store(name, market or US_MARKET)
+        if market and store in market.stores:
+            return store
+        if not store.domain.endswith(".com"):  # unknown, or another country's own site
+            raise ShopError(f"OUTFIT_STORES needs a website for {name}, like {name}=example.com")
+        return replace(store, search="")  # its search page is another country's
+    site, _, tier_word = _clean(rest).lower().partition(" ")
+    domain = re.sub(r"^(?:https?://)?(?:www\.)?", "", site).removesuffix("/")
+    tier = _TIER_WORDS.get(tier_word or "mid")
+    if not _store_key(name) or not _HOSTNAME.fullmatch(domain) or tier is None:
+        raise ShopError(
+            "OUTFIT_STORES entries should look like Name=example.com, with budget, mid or premium "
+            f"after it if you like, got '{_clean(text)}'"
+        )
+    return Store(name, domain, tier=tier, quality=tier + 1)
+
+
+def custom_market(country: str, stores: str = "", currency: str = "") -> Market | None:
+    """`market_for`, with the stores and currency from .env in place of the built-in ones.
+    Where there is no market, a half that isn't set comes from the US."""
+    market = market_for(country)
+    stores, currency = stores.strip(), currency.strip()
+    if not stores and not currency:
+        return market
+    custom = market or replace(US_MARKET, name=f"the country with code {country}")
+    if currency:
+        unit, rate = _custom_currency(currency)
+        custom = replace(custom, currency=unit, rate=rate)
+    if stores:
+        named = [_custom_store(s, market) for s in re.split(r"[,;\n]", stores) if s.strip()]
+        if not named:
+            raise ShopError(f"OUTFIT_STORES names no stores, got '{stores}'")
+        custom = replace(custom, stores=tuple({_store_key(s.name): s for s in named}.values()))
+    return custom
+
+
 # ---- what to buy -------------------------------------------------------------------------
 
 
@@ -645,6 +785,7 @@ class Want:
     category: str
     reason: str = ""
     keywords: tuple[str, ...] = ()  # a find must mention one to fill this gap; empty: any piece
+    guessed: bool = False  # the category is a guess, so a model may answer with another
 
 
 def _clean(value: object) -> str:
@@ -652,19 +793,58 @@ def _clean(value: object) -> str:
     return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", str(value or "")).strip()
 
 
+def _find_garment(text: str) -> tuple[str, bool]:
+    """The category of the last garment named in the text ("" if none), and whether it's sure:
+    the garment is the text's last word and fits only one category."""
+    words = _WORD.findall(text)
+    for i in range(len(words) - 1, -1, -1):
+        names = ["-".join(words[i - 1 : i + 1])] if i else []  # 'high tops' before 'tops'
+        for name in (*names, words[i]):
+            for form in (name, name.removesuffix("s"), name.removesuffix("es")):
+                if form in _GARMENTS:
+                    return _GARMENTS[form], i == len(words) - 1 and form not in _LOOSE_GARMENTS
+    return "", False
+
+
+def _garment(text: str) -> tuple[str, bool]:
+    """`_find_garment` in what comes before any details, else a guess from the whole text."""
+    text = text.lower()
+    category, sure = _find_garment(_DETAILS.split(text, maxsplit=1)[0])
+    return (category, sure) if category else (_find_garment(text)[0], False)
+
+
 def want_category(text: str) -> str:
     """The closet category of a free-text kind; the last word is the noun ('dress shoes')."""
-    words = {**_CATEGORY_WORDS, **_MORE_CATEGORY_WORDS, **{c: c for c in CATEGORIES}}
-    for word in reversed(re.findall(r"[a-z-]+", text.lower())):
-        for form in (word, word.removesuffix("s"), word.removesuffix("es")):
-            if form in words:
-                return words[form]
-    return "top"
+    return _garment(text)[0] or "top"
+
+
+def _is_color_pair(left: str, right: str) -> bool:
+    """Whether the 'and' between these joins two colors of one piece ('black' and 'white
+    sneakers') rather than two pieces ('black jeans' and 'white sneakers')."""
+    before, after = _WORD.findall(left), _WORD.findall(right)
+    if len(after) > 1 and after[0] in _SHADES:
+        after = after[1:]
+    if not before or not after or before[-1] not in COLORS or after[0] not in COLORS:
+        return False
+    return not (_garment(left)[0] and _garment(right)[0])
 
 
 def parse_wants(text: str) -> list[Want]:
-    kinds = [_clean(k).lower() for k in re.split(r"[,;\n]|\band\b", text)]
-    return [Want(k, want_category(k)) for k in dict.fromkeys(k for k in kinds if k)]
+    kinds: list[str] = []
+    for part in re.split(r"[,;\n]", text.lower()):
+        pieces: list[str] = []
+        for piece in re.split(r"(?<!-)\band\b(?!-)", part):
+            piece = _clean(piece)
+            if pieces and _is_color_pair(pieces[-1], piece):
+                pieces[-1] += f" and {piece}"
+            else:
+                pieces.append(piece)
+        kinds += pieces
+    wants = []
+    for kind in dict.fromkeys(k for k in kinds if k):
+        category, sure = _garment(kind)
+        wants.append(Want(kind, category or "top", guessed=not sure))
+    return wants
 
 
 def wardrobe_gaps(items: list[Item]) -> list[Want]:
@@ -909,7 +1089,8 @@ def check_plan_answer(answer: object, req: ShopRequest) -> ShopPlan:
     if not isinstance(raw, list) or not raw:
         raise ShopError("no picks")
     stores = {_store_key(s.name): s for s in req.stores}
-    asked = {w.category for w in req.wants}
+    # A guessed category can't say what the user didn't ask for.
+    asked = set() if any(w.guessed for w in req.wants) else {w.category for w in req.wants}
     picks = []
     for entry in raw[:MAX_PICKS]:
         if not isinstance(entry, dict):
@@ -1059,10 +1240,18 @@ def check_verdict(answer: object, req: ShopRequest) -> Verdict:
     )
 
 
+def _has_color(words: set[str], colors: list[str]) -> bool:
+    """Whether every word of one of the colors ('light blue') is among the words."""
+    names = (set(re.findall(r"[a-z]+", color)) for color in colors)
+    return any(name and name <= words for name in names)
+
+
 def rules_verdict(find: str, price: int, req: ShopRequest) -> Verdict:
     category = want_category(find)
     words = set(re.findall(r"[a-z]+", find.lower()))
-    similar = [it.id for it in req.items if it.category == category and words & set(it.colors)]
+    similar = [
+        it.id for it in req.items if it.category == category and _has_color(words, it.colors)
+    ]
     asked = any(
         w.category == category
         and (words & set(w.kind.split()) or w.kind in (category, f"{category}s"))

@@ -505,6 +505,15 @@ def _item_form(values: dict) -> str:
     )
 
 
+def _user_edits(proposed: dict, sent: dict) -> dict:
+    """The sent fields that differ from what the form first showed. It sends every field, so one
+    left as it was is still the model's guess; a field the model left out showed as blank."""
+    edits = {k: v for k, v in sent.items() if (v or None) != (proposed.get(k) or None)}
+    if not edits.get("notes"):  # the form shows only the note to add, not the item's own notes
+        edits.pop("notes", None)
+    return edits
+
+
 class App:
     """The page's request handling, separate from the socket so it can be tested directly."""
 
@@ -786,7 +795,8 @@ class App:
                 return add_item(closet, fields, draft.images, self.photos_dir), "added"
             if action == "update" and draft.match_id:
                 match = closet.get(draft.match_id)
-                item = update_item(closet, match, fields, draft.images, self.photos_dir)
+                edits = _user_edits(draft.fields, fields)
+                item = update_item(closet, match, fields, draft.images, self.photos_dir, edits)
                 return item, "updated"
         raise ItemError("choose add, update or cancel")
 

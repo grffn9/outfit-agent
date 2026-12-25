@@ -1,8 +1,10 @@
+import sqlite3
+from contextlib import closing
 from datetime import date
 
 import pytest
 
-from outfit_agent.db import Outfit, last_worn
+from outfit_agent.db import Closet, Outfit, last_worn
 from outfit_agent.items import ItemError, clean_fields, parse_assignments
 
 
@@ -48,6 +50,17 @@ def test_bad_fields_are_rejected():
         parse_assignments(["warmth"])
 
 
+@pytest.mark.parametrize("name", ["", "  \t ", None])
+def test_a_blank_name_is_refused_in_an_edit(stocked, name):
+    with pytest.raises(ItemError, match="needs a name"):
+        clean_fields({"name": name}, partial=True)
+    with pytest.raises(ItemError, match="needs a name"):
+        stocked.update("TOP-002", {"name": name, "size": "L"})
+    item = stocked.get("TOP-002")
+    assert (item.name, item.size) == ("Grey crew tee", "")
+    assert clean_fields({"size": ""}, partial=True) == {"size": ""}
+
+
 @pytest.mark.parametrize("field", ["warmth", "formality"])
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity", float("nan"), "NaN"])
 def test_non_finite_levels_are_rejected(field, value):
@@ -71,6 +84,58 @@ def test_notes_append_and_edits_keep_the_id(stocked):
     assert (item.size, item.warmth) == ("L", 4)
     with pytest.raises(ItemError, match="category"):
         stocked.update("LYR-001", {"category": "top"})
+
+
+def test_an_edit_keeps_a_status_set_at_the_same_time(stocked, run_together):
+    def edit(fields):
+        with closing(Closet(stocked.path)) as closet:
+            return closet.update("LYR-001", fields)
+
+    results = run_together(lambda: edit({"size": "XL"}), lambda: edit({"status": "laundry"}))
+    assert [r.id for r in results] == ["LYR-001", "LYR-001"]
+    item = stocked.get("LYR-001")
+    assert (item.size, item.status) == ("XL", "laundry")
+
+
+def test_notes_added_at_the_same_time_are_all_kept(stocked, run_together):
+    def add(note):
+        with closing(Closet(stocked.path)) as closet:
+            return closet.add_note("TOP-002", note)
+
+    notes = ["one", "two", "three", "four"]
+    before = stocked.get("TOP-002").notes
+    run_together(*[lambda note=note: add(note) for note in notes])
+    after = stocked.get("TOP-002").notes
+    assert sorted(after.split("; ")) == sorted([*([before] if before else []), *notes])
+
+
+def test_a_status_change_that_fails_partway_changes_nothing(stocked):
+    with pytest.raises(ItemError, match="no item"):
+        stocked.set_status(["TOP-002", "TOP-999"], "laundry")
+    assert stocked.get("TOP-002").status == "available"
+    assert not stocked.conn.in_transaction
+
+
+def test_a_failed_write_is_rolled_back_and_releases_the_lock(stocked):
+    stocked.conn.execute(
+        "CREATE TRIGGER refuse AFTER UPDATE ON items BEGIN SELECT RAISE(FAIL, 'refused'); END"
+    )
+    with pytest.raises(sqlite3.Error, match="refused"):
+        stocked.update("TOP-002", {"size": "XL"})
+    stocked.conn.execute("DROP TRIGGER refuse")
+    with closing(Closet(stocked.path)) as other:
+        assert other.update("TOP-002", {"brand": "Acme"}).size != "XL"
+
+
+def test_edits_join_the_callers_transaction(stocked):
+    before = stocked.get("TOP-002")
+    stocked.conn.execute("BEGIN IMMEDIATE")
+    stocked.update("TOP-002", {"size": "XL"})
+    stocked.add_note("TOP-002", "loose")
+    stocked.set_status(["TOP-002"], "laundry")
+    assert stocked.conn.in_transaction
+    stocked.conn.rollback()
+    assert stocked.get("TOP-002") == before
 
 
 def test_history_counts_planned_outfits_but_not_skipped(closet):

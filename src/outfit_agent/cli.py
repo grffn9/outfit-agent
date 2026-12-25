@@ -27,6 +27,7 @@ from .shop import (
     US_MARKET,
     ShopError,
     ShopRequest,
+    custom_market,
     judge_find,
     market_for,
     parse_money,
@@ -71,7 +72,7 @@ def resolve_place(cfg: Config, closet: Closet, query: str | None) -> weather.Pla
     query = (query or cfg.zip).strip()
     if not query:
         raise CLIError("set OUTFIT_ZIP in .env (or pass --zip)")
-    key = f"geo:{cfg.country}:{query.lower()}"
+    key = weather.place_key(query, cfg.country)
     cached = closet.cache_get(key)
     if cached:
         return weather.Place(**cached)
@@ -242,11 +243,15 @@ def cmd_skip(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_history(args, cfg: Config, closet: Closet) -> None:
+    try:
+        since = today(cfg) - timedelta(days=args.days)
+    except OverflowError as e:
+        raise CLIError(f"--days {args.days} is out of range") from e
     items = _by_id(closet)
     rows = closet.conn.execute(
         "SELECT day, status, items, source FROM outfits WHERE kind != 'trip' AND day >= ? "
         "ORDER BY day DESC",
-        ((today(cfg) - timedelta(days=args.days)).isoformat(),),
+        (since.isoformat(),),
     ).fetchall()
     if not rows:
         print("No outfits logged yet.")
@@ -269,17 +274,19 @@ def _ask(prompt: str) -> str:
         return ""
 
 
-def _edit_loop(fields: dict) -> dict:
+def _edit_loop() -> dict:
+    """The fields the user typed, checked."""
+    edits: dict = {}
     print("Type field=value lines (e.g. size=L or notes=runs large); a blank line when done.")
     while True:
         try:
             line = input("> ").strip()
         except EOFError:
-            return fields
+            return edits
         if not line:
-            return fields
+            return edits
         try:
-            fields.update(clean_fields(parse_assignments([line]), partial=True))
+            edits.update(clean_fields(parse_assignments([line]), partial=True))
         except ItemError as e:
             print(f"  {e}")
 
@@ -287,7 +294,7 @@ def _edit_loop(fields: dict) -> dict:
 def cmd_add(args, cfg: Config, closet: Closet) -> None:
     images = check_images([Path(p) for p in args.photos])
     overrides = parse_assignments(args.set or [])
-    checked = clean_fields(overrides, partial=True)  # catches typos before any model call
+    edits = clean_fields(overrides, partial=True)  # catches typos before any model call
     if args.no_llm:
         fields = clean_fields(overrides)
         proposal = None
@@ -295,7 +302,7 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
         chain = make_chain(cfg, False)
         print(f"Reading {len(images)} photo(s)..." if images else "Reading the description...")
         proposal = propose(images, args.text or "", closet.items(None), chain)  # type: ignore[arg-type]
-        fields = proposal.fields | checked
+        fields = proposal.fields | edits
     match = closet.get(proposal.match_id) if proposal and proposal.match_id else None
     while True:
         new_id = None if match else closet.next_id(fields["category"])
@@ -317,13 +324,15 @@ def cmd_add(args, cfg: Config, closet: Closet) -> None:
         else:
             choice = "a" if args.yes else _ask("[a]dd, [e]dit, or [c]ancel? ")
         if choice in ("e", "edit"):
-            fields = _edit_loop(fields)
+            typed = _edit_loop()
+            fields |= typed
+            edits |= typed
             continue
         if choice in ("n", "new") and match:
             match = None
             continue
         if choice in ("u", "update") and match:
-            item = update_item(closet, match, fields, images, cfg.photos)
+            item = update_item(closet, match, fields, images, cfg.photos, edits)
             print(f"Updated {item.label()}.")
             return
         if choice in ("a", "add", "y", "yes") and not match:
@@ -410,6 +419,9 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
     place = resolve_place(cfg, closet, args.destination)
     try:
         forecast = weather.trip_weather(place, start, end, now, units=cfg.units)
+        missing = weather.missing_days_text(forecast, start, end)
+        if missing:
+            warn(f"no weather for {missing}; planning those days without it")
     except (weather.WeatherError, FetchError) as e:
         warn(f"{e}; planning without weather")
         forecast = []
@@ -500,6 +512,25 @@ def _shop_path(cfg: Config, day: date, mode: str) -> Path:
     return path
 
 
+def _warn_us_defaults(cfg: Config) -> None:
+    """Say what comes from the US in a country with no built-in market."""
+    if not cfg.shop_stores and not cfg.shop_currency:
+        warn(
+            f"no store list for {cfg.country} yet; using US stores and US dollars. "
+            "Set OUTFIT_STORES and OUTFIT_CURRENCY in .env to use your own"
+        )
+    elif not cfg.shop_stores:
+        warn(
+            f"no store list for {cfg.country} yet; using US stores. "
+            "Set OUTFIT_STORES in .env to use your own"
+        )
+    elif not cfg.shop_currency:
+        warn(
+            f"no currency known for {cfg.country} yet; using US dollars. "
+            "Set OUTFIT_CURRENCY in .env to use your own"
+        )
+
+
 def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     mode = _shop_mode(args.mode)
     if mode == "online" and args.stores:
@@ -507,10 +538,9 @@ def cmd_shop(args, cfg: Config, closet: Closet) -> None:
     if mode == "in-person" and args.suggest is not None:
         raise CLIError("--suggest and --no-suggest are only for online shopping")
     style = clean_style(args.style)
-    market = market_for(cfg.country)
-    if market is None:
-        market = US_MARKET
-        warn(f"no store list for {cfg.country} yet; using US stores and US dollars")
+    market = custom_market(cfg.country, cfg.shop_stores, cfg.shop_currency) or US_MARKET
+    if market_for(cfg.country) is None:
+        _warn_us_defaults(cfg)
     budget = parse_money(
         args.budget or _ask_text("How much do you want to spend? "), market.currency
     )
@@ -629,10 +659,11 @@ def cmd_check(args, cfg: Config, closet: Closet) -> None:
 
 
 def cmd_schedule(args, cfg: Config, closet: Closet | None) -> None:
-    # uv runs from the repo; a separate OUTFIT_HOME (.env and data/) is passed with --home.
-    home = cfg.root if cfg.root.resolve() != PACKAGE_ROOT.resolve() else None
+    # uv runs from the repo; a separate OUTFIT_HOME (.env and data/) is passed with --home,
+    # as a full path because the job doesn't start in this folder.
+    home = cfg.root.absolute() if cfg.root.resolve() != PACKAGE_ROOT.resolve() else None
     try:
-        print(schedule.instructions(PACKAGE_ROOT, args.time, home=home))
+        print(schedule.instructions(PACKAGE_ROOT, args.time, home=home, data=cfg.data.absolute()))
     except ValueError as e:
         raise CLIError(str(e)) from e
 
@@ -813,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
         FetchError,
         serve.ServeError,
         OSError,
+        sqlite3.Error,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

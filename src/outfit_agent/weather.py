@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import statistics
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -73,7 +74,24 @@ US_STATES = {
     "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming", "PR": "Puerto Rico",
 }  # fmt: skip
 
+# Short forms people write after a city elsewhere, matched as well as US_STATES.
+OTHER_REGIONS = {
+    "AB": "Alberta", "BC": "British Columbia", "MB": "Manitoba", "NB": "New Brunswick",
+    "NL": "Newfoundland and Labrador", "NS": "Nova Scotia", "NT": "Northwest Territories",
+    "NU": "Nunavut", "ON": "Ontario", "PE": "Prince Edward Island", "QC": "Quebec",
+    "SK": "Saskatchewan", "YT": "Yukon", "ACT": "Australian Capital Territory",
+    "NSW": "New South Wales", "QLD": "Queensland", "SA": "South Australia", "TAS": "Tasmania",
+    "VIC": "Victoria", "WA": "Western Australia",
+}  # fmt: skip
+
 COUNTRY_ALIASES = {"UK": "GB"}  # the common name for the ISO code both lookups expect
+# Other names for a country in 'Portland, Maine, USA', spelled as _plain leaves them.
+COUNTRY_NAMES = {
+    "usa": "US", "america": "US", "unitedstatesofamerica": "US",
+    "uk": "GB", "greatbritain": "GB", "britain": "GB",
+    "uae": "AE", "holland": "NL", "thenetherlands": "NL", "czechrepublic": "CZ",
+    "turkey": "TR", "korea": "KR",
+}  # fmt: skip
 
 Getter = Callable[..., object]
 
@@ -169,6 +187,13 @@ class DayWeather:
 
 
 # ---- places -------------------------------------------------------------------------------
+
+
+def place_key(query: str, country: str, *, country_only: bool = False) -> str:
+    """The cache key for a geocode answer. Keys used to start 'geo:'; those answers could be the
+    wrong city, so they are left behind."""
+    scope = "home" if country_only else "any"
+    return f"place:{scope}:{country}:{query.strip().lower()}"
 
 
 def geocode(
@@ -267,10 +292,29 @@ def _nominatim_lookup(code: str, country: str, get: Getter) -> Place:
     return Place(name=name, lat=float(hit["lat"]), lon=float(hit["lon"]))
 
 
+def _plain(text: object) -> str:
+    """Letters and digits only, without case or accents: 'U.S.A.' -> 'usa'."""
+    return "".join(c for c in unicodedata.normalize("NFKD", str(text)) if c.isalnum()).casefold()
+
+
+def _matches(result: dict, part: str) -> bool:
+    """Whether a place search result lies in the county, region or country the part names."""
+    plain = _plain(part)
+    code = plain.upper()
+    names = (part, US_STATES.get(code), OTHER_REGIONS.get(code), COUNTRY_NAMES.get(plain))
+    fields = ("admin1", "admin2", "admin3", "admin4", "country", "country_code")
+    wanted = {_plain(n) for n in names if n} - {""}
+    return any(_plain(result.get(f) or "") in wanted for f in fields)
+
+
 def _name_lookup(query: str, country: str, get: Getter, *, country_only: bool = False) -> Place:
-    name, _, qualifier = (s.strip() for s in query.partition(","))
-    params: dict = {"name": name, "count": 10, "language": "en", "format": "json"}
-    state = US_STATES.get(qualifier.upper())
+    name, *rest = (s.strip() for s in query.split(","))
+    parts = [p for p in rest if p]
+    # A qualified place may be far from the best known of its name, so look through more.
+    count = 100 if parts else 10
+    params: dict = {"name": name, "count": count, "language": "en", "format": "json"}
+    regions = [p for p in parts if COUNTRY_NAMES.get(_plain(p), _plain(p).upper()) != "US"]
+    state = len(regions) == 1 and _plain(regions[0]).upper() in US_STATES
     # Outside the US a two-letter qualifier may be a country (DE, CA), so it can't narrow the
     # search to the US; the loop below matches it against both states and countries.
     if country_only and re.fullmatch(r"[A-Z]{2}", country):
@@ -292,14 +336,11 @@ def _name_lookup(query: str, country: str, get: Getter, *, country_only: bool = 
     if not results:
         hint = "; try a town name instead" if _is_postal(name, country) else ""
         raise WeatherError(f"no place found for '{query}'{hint}")
-    wanted = {w.lower() for w in (qualifier, state) if w}
+    for part in parts:
+        results = [r for r in results if _matches(r, part)]
+        if not results:
+            raise WeatherError(f"no '{name}' found in '{part}'; check the state or country")
     pick = results[0]
-    if wanted:
-        for r in results:
-            fields = (r.get("admin1", ""), r.get("country", ""), r.get("country_code", ""))
-            if any(str(f).lower() in wanted for f in fields):
-                pick = r
-                break
     region = pick.get("admin1") or pick.get("country") or ""
     label = f"{pick['name']}, {region}" if region else pick["name"]
     return Place(name=label, lat=float(pick["latitude"]), lon=float(pick["longitude"]))
@@ -425,6 +466,9 @@ def at_time(raw: dict, moment: datetime, units: str = "us") -> str:
 
 # ---- trips --------------------------------------------------------------------------------
 
+# What reading a malformed answer raises.
+BAD_ANSWER = (AttributeError, KeyError, IndexError, TypeError, ValueError)
+
 
 def trip_weather(
     place: Place,
@@ -434,18 +478,57 @@ def trip_weather(
     get: Getter = http.get_json,
     units: str = "us",
 ) -> list[DayWeather]:
-    """One DayWeather per trip day: the forecast where it reaches, past years beyond it."""
+    """One DayWeather per trip day: the forecast where it reaches, past years beyond it.
+
+    If one of the two fails, the other's days are still returned (`missing_days_text` names the
+    rest); WeatherError means nothing loaded.
+    """
     if end < start:
         raise WeatherError("the trip ends before it starts")
     horizon = today + timedelta(days=FORECAST_HORIZON)
     days: list[DayWeather] = []
+    errors: list[str] = []
     if start <= horizon:
-        days += _forecast_days(place, max(start, today), min(end, horizon), get)
+        try:
+            days += _forecast_days(place, max(start, today), min(end, horizon), get)
+        except WeatherError as e:
+            errors.append(str(e))
+        except BAD_ANSWER as e:
+            errors.append(f"trip forecast unreadable ({type(e).__name__})")
     if end > horizon:
-        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get, today=today)
+        first = max(start, horizon + timedelta(days=1))
+        try:
+            days += _typical_days(place, first, end, get, today=today)
+        except WeatherError as e:
+            errors.append(str(e))
+        except BAD_ANSWER as e:
+            errors.append(f"past-years weather unreadable ({type(e).__name__})")
+    if errors and not days:
+        raise WeatherError("; ".join(errors))
     for d in days:
         d.units = units
     return days
+
+
+def missing_days_text(days: list[DayWeather], start: date, end: date) -> str:
+    """The trip days without weather, like "Dec 8 to Dec 10, Dec 12", or "" when none are."""
+    known = {d.day for d in days}
+    runs: list[list[date]] = []
+    for i in range((end - start).days + 1):
+        day = start + timedelta(days=i)
+        if day.isoformat() in known:
+            continue
+        if runs and day - runs[-1][-1] == timedelta(days=1):
+            runs[-1].append(day)
+        else:
+            runs.append([day])
+
+    def label(day: date) -> str:
+        return f"{day:%b} {day.day}"
+
+    return ", ".join(
+        label(run[0]) if len(run) == 1 else f"{label(run[0])} to {label(run[-1])}" for run in runs
+    )
 
 
 def _forecast_days(place: Place, start: date, end: date, get: Getter) -> list[DayWeather]:

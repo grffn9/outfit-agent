@@ -1,6 +1,6 @@
 """Calendar pages for `outfit web`: connect Google Calendar or Microsoft Outlook read-only,
-finish (or cancel) their consent callbacks, add a private ICS link, upload an `.ics` file, and
-remove or disconnect any of them.
+finish (or cancel) their consent callbacks, choose which of an account's calendars count, add a
+private ICS link, upload an `.ics` file, and remove or disconnect any of them.
 
 Every route runs behind the same Access and CSRF guards as the rest of the app (see `web.py`),
 including the OAuth callbacks, whose `state` must have been issued to the signed-in user for that
@@ -32,10 +32,12 @@ from .web import (
 )
 from .web_calendars import (
     GOOGLE,
+    MAX_CHOSEN,
     MAX_LABEL,
     MAX_UPLOAD,
     MAX_URL,
     MICROSOFT,
+    AccountCalendar,
     CalendarInputError,
     CalendarNotFoundError,
     Calendars,
@@ -49,7 +51,9 @@ from .web_calendars import (
 PROVIDERS = (GOOGLE, MICROSOFT)
 CONNECT_LABELS = {GOOGLE: "Connect Google Calendar", MICROSOFT: "Connect Microsoft Outlook"}
 NOTICES = {
-    "connected": "Calendar connected with read-only access. Its events now go into your picks.",
+    "connected": "Calendar connected with read-only access. Events on its main calendar now go "
+    "into your picks; use Choose calendars to add others.",
+    "chosen": "Calendars saved. Picks now read only the ones you ticked in that account.",
     "cancelled": "Connection cancelled; nothing was saved.",
     "added": "Calendar link saved (encrypted). Its events now go into your picks.",
     "uploaded": "Calendar file uploaded. Its events now go into your picks.",
@@ -141,14 +145,23 @@ encrypted on this server, and disconnecting deletes them.</p>
         if source.masked:
             what = "Saved link" if source.kind == "ics_url" else "Saved token"
             details.append(f"<div><dt>{what}</dt><dd><code>{_e(source.masked)}</code></dd></div>")
+        choose = ""
+        if source.is_oauth:
+            names = ", ".join(source.chosen) or "Main calendar only"
+            details.append(f"<div><dt>Calendars read</dt><dd>{_e(names)}</dd></div>")
+            choose = (
+                f'<a class="btn secondary" href="/calendars/{_e(source.id)}/choose">'
+                "Choose calendars</a>"
+            )
         if source.message:
             details.append(f"<div><dt>Last check</dt><dd>{_e(source.message)}</dd></div>")
         button = "Disconnect" if source.is_oauth else "Remove"
         return (
             '<li class="key-item">'
-            f'<div class="key-head"><strong>{_e(source.label)}</strong>{badge}</div>'
+            f'<div class="key-head"><strong>{_e(source.name)}</strong>{badge}</div>'
             f'<dl class="facts">{"".join(details)}</dl>'
-            f'<div class="actions"><form method="post" action="/calendars/{_e(source.id)}/remove">'
+            f'<div class="actions">{choose}'
+            f'<form method="post" action="/calendars/{_e(source.id)}/remove">'
             f'{csrf}<button type="submit" class="danger">{button}</button></form></div></li>'
         )
 
@@ -221,6 +234,7 @@ changes.</p></div>
         user = self._user(request)
         if user is None or self._other_user(request):
             return forbidden()
+        await run_in_threadpool(user.learn_accounts)
         sources = await run_in_threadpool(user.sources)
         return self._render(request, sources)
 
@@ -297,6 +311,94 @@ changes.</p></div>
             "/calendars?notice=disconnected" if source.is_oauth else "/calendars?notice=removed"
         )
 
+    # ---- choosing an account's calendars -------------------------------------------------------
+
+    def _render_choose(
+        self,
+        request: Request,
+        source: CalendarSource,
+        calendars: list[AccountCalendar],
+        ticked: set[str],
+        *,
+        error: str = "",
+        status_code: int = 200,
+    ) -> Response:
+        token = self.pages.tokens.issue(identity_of(request))
+        boxes = []
+        for n, calendar in enumerate(calendars):
+            mark = " checked" if calendar.id in ticked else ""
+            main = '<span class="muted">Main calendar</span>' if calendar.main else ""
+            boxes.append(
+                f'<label for="calendar-{n}"><input id="calendar-{n}" name="calendar" '
+                f'type="checkbox" value="{_e(calendar.id)}"{mark}>'
+                f"<span>{_e(calendar.name)}{main}</span></label>"
+            )
+        if boxes:
+            form = f"""<form method="post" action="/calendars/{_e(source.id)}/choose">
+{self._csrf(token)}
+<div class="picker" role="group" aria-labelledby="choose">{"".join(boxes)}</div>
+<div class="actions"><button type="submit">Save calendars</button></div>
+</form>"""
+        else:
+            form = '<p class="empty">This account has no calendars that can be read.</p>'
+        body = f"""<div class="page-head"><div><h1>Choose calendars</h1>
+<p>{_e(source.name)}</p></div></div>
+{_error_card(error) if error else ""}
+<section class="card" aria-labelledby="choose">
+<div class="card-head"><h2 id="choose">Calendars to read</h2>
+<p class="muted">Tick the calendars whose events should change what you wear, up to
+{MAX_CHOSEN}. Leave out ones like birthdays or holidays.</p></div>
+{form}
+</section>
+<p class="actions"><a class="btn secondary" href="/calendars">Back to calendars</a></p>
+"""
+        return self.pages.render(
+            request, "Choose calendars", body, token=token, status_code=status_code
+        )
+
+    async def choose(self, request: Request) -> Response:
+        user = self._user(request)
+        if user is None or self._other_user(request):
+            return forbidden()
+        source_id = request.path_params["source_id"]
+        try:
+            calendars = await run_in_threadpool(user.list_calendars, source_id)
+            source = await run_in_threadpool(user.get, source_id)  # now named after its account
+            ticked = await run_in_threadpool(user.chosen_ids, source_id)
+        except CalendarNotFoundError:
+            return not_found()
+        except OAuthError as e:
+            return await self._fail(request, user, str(e), 502)
+        ticked = ticked or {c.id for c in calendars if c.main}
+        return self._render_choose(request, source, calendars, ticked)
+
+    async def save_choice(self, request: Request) -> Response:
+        user = self._user(request)
+        if user is None:
+            return forbidden()
+        form = await request.form()
+        try:
+            if self._other_user(request, form):
+                return forbidden()
+            ids = {i for i in form.getlist("calendar") if isinstance(i, str)}
+        finally:
+            await form.close()
+        source_id = request.path_params["source_id"]
+        try:
+            try:
+                await run_in_threadpool(user.choose_calendars, source_id, ids)
+            except CalendarInputError as e:
+                calendars = await run_in_threadpool(user.list_calendars, source_id)
+                source = await run_in_threadpool(user.get, source_id)
+                return self._render_choose(
+                    request, source, calendars, ids, error=str(e), status_code=422
+                )
+        except CalendarNotFoundError:
+            return not_found()
+        except OAuthError as e:
+            return await self._fail(request, user, str(e), 502)
+        return self._redirect("/calendars?notice=chosen")
+
     # ---- OAuth ---------------------------------------------------------------------------------
 
     async def connect(self, request: Request) -> Response:
@@ -316,6 +418,8 @@ changes.</p></div>
             url = await run_in_threadpool(
                 user.start_oauth, provider, self.redirect_uri(request, provider)
             )
+        except CalendarInputError as e:
+            return await self._fail(request, user, str(e), 422)
         except OAuthError as e:
             return await self._fail(request, user, str(e), 400)
         return self._redirect(url)
@@ -342,6 +446,8 @@ changes.</p></div>
                 "expired, so nothing was connected. Start again with the Connect button.",
                 400,
             )
+        except CalendarInputError as e:
+            return await self._fail(request, user, str(e), 422)
         except OAuthError as e:
             return await self._fail(request, user, str(e), 502)
         if source is None:
@@ -354,6 +460,8 @@ changes.</p></div>
             Route("/calendars/ics", self.add_link, methods=["POST"]),
             Route("/calendars/upload", self.upload, methods=["POST"]),
             Route("/calendars/{source_id}/remove", self.remove, methods=["POST"]),
+            Route("/calendars/{source_id}/choose", self.choose, methods=["GET"]),
+            Route("/calendars/{source_id}/choose", self.save_choice, methods=["POST"]),
             Route("/connect/{provider}", self.connect, methods=["POST"]),
             Route("/oauth/{provider}/callback", self.callback, methods=["GET"]),
         ]

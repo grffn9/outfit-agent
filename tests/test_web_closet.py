@@ -4,12 +4,16 @@ fake `post`; nothing touches the network or the user's `data/`."""
 
 from __future__ import annotations
 
+import html
 import json
+import os
 import re
 import sqlite3
 import struct
 import threading
+import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import pytest
@@ -24,6 +28,7 @@ from outfit_agent.items import ItemError
 from outfit_agent.secrets_box import SecretBox
 from outfit_agent.web_ai import UserCredential, load_catalog, user_chain
 from outfit_agent.web_closet import (
+    KEY_ERROR_NOTE,
     MAX_PHOTO_BYTES,
     ClosetNotFoundError,
     UploadError,
@@ -363,6 +368,26 @@ def test_upload_without_keys_never_borrows_and_offers_manual_entry(
     assert "No AI provider key" in res.text and 'name="category"' in res.text
 
 
+def test_upload_with_unreadable_keys_offers_manual_entry(client, rsa_key, providers, data_dir):
+    old = WebStorage(data_dir, SecretBox("an-older-app-secret-key-of-32-chars-or-more"))
+    old.for_user(Identity(kind="user", email=ALICE)).add_key("anthropic", ANTHROPIC_KEY)
+    alice = as_user(rsa_key)
+    photo = ("a.jpg", JPEG, "image/jpeg")
+    res = _upload(client, alice, photo, text="birthday gift")
+    assert res.status_code == 200 and providers.calls == []
+    assert html.escape(KEY_ERROR_NOTE) in res.text and "No AI provider key" not in res.text
+    assert "birthday gift" in res.text
+    (pending,) = _pending(res.text)
+    form = {"name": "Manual raincoat", "category": "outerwear", "warmth": "3", "pending": pending}
+    assert _post(client, alice, "/closet/items", form).status_code == 303
+    (entry,) = UserCloset(_storage(data_dir)).entries()
+    assert len(entry.item.photos) == 1
+
+    _save_key(data_dir, "openai", OPENAI_KEY)  # a readable key is still used
+    res = _upload(client, alice, photo)
+    assert 'value="Navy Patagonia fleece"' in res.text and len(providers.calls) == 1
+
+
 def test_discarding_a_proposal_removes_the_upload(client, rsa_key, providers, data_dir):
     _save_key(data_dir, "openai", OPENAI_KEY)
     alice = as_user(rsa_key)
@@ -378,6 +403,40 @@ def test_discarding_a_proposal_removes_the_upload(client, rsa_key, providers, da
     )
     assert stale.status_code == 422 and "expired" in stale.text
     assert UserCloset(_storage(data_dir)).entries() == []
+
+
+def test_an_upload_removes_pending_photos_older_than_a_day(client, rsa_key, data_dir):
+    alice = as_user(rsa_key)
+    photo = ("a.jpg", JPEG, "image/jpeg")
+    (old,) = _pending(_upload(client, alice, photo).text)
+    (fresh,) = _pending(_upload(client, alice, photo).text)
+    pending_dir = _storage(data_dir).photos_dir / "pending"
+    for name, hours in ((old, 25), (fresh, 23)):
+        then = time.time() - hours * 3600
+        os.utime(pending_dir / name, (then, then))
+
+    (new,) = _pending(_upload(client, alice, photo).text)
+    assert {path.name for path in pending_dir.iterdir()} == {fresh, new}
+    assert client.get(f"/closet/pending/{old}", headers=alice).status_code == 404
+    assert client.get(f"/closet/pending/{fresh}", headers=alice).status_code == 200
+
+
+def test_review_links_to_the_item_a_proposal_matches(client, rsa_key, providers, data_dir):
+    _save_key(data_dir, "openai", OPENAI_KEY)
+    alice = as_user(rsa_key)
+    _add(client, alice, name="Grey hoodie", category="layer")
+    owned = _add(client, alice, name="Blue fleece", category="layer")
+    photo = ("a.jpg", JPEG, "image/jpeg")
+    note = "This may already be in your closet"
+
+    providers.answer = {**PROPOSAL, "match_id": "lyr-002", "match_reason": "same <logo>"}
+    page = _upload(client, alice, photo).text
+    assert f'{note}: <a href="{owned}">LYR-002</a> (same &lt;logo&gt;).' in page
+    assert "Blue fleece" in client.get(owned, headers=alice).text
+
+    providers.answer = {**PROPOSAL, "match_id": "LYR-404"}  # not in this closet
+    page = _upload(client, alice, photo).text
+    assert 'value="Navy Patagonia fleece"' in page and note not in page
 
 
 @pytest.mark.parametrize(
@@ -466,6 +525,46 @@ def test_edit_fields_notes_and_statuses(client, rsa_key, data_dir):
         "2 items moved from the laundry"
         in client.get(reset.headers["location"], headers=alice).text
     )
+
+
+@pytest.mark.parametrize("value", ["\u00b2", "9" * 5000])
+def test_odd_reset_counts_show_the_closet_without_a_notice(client, rsa_key, value):
+    res = client.get("/closet", params={"reset": value}, headers=as_user(rsa_key))
+    assert res.status_code == 200
+    assert "moved from the laundry" not in res.text
+
+
+def test_notes_added_at_the_same_time_cannot_pass_the_limit(data_dir, run_together):
+    limit = web_closet.LIMITS["notes"]
+    closet = UserCloset(_storage(data_dir))
+    ref = closet.add({"name": "Tee", "category": "top", "notes": "x" * (limit - 10)}).ref
+    results = run_together(
+        lambda: closet.add_note(ref, "12345678"), lambda: closet.add_note(ref, "abcdefgh")
+    )
+    (refused,) = [r for r in results if isinstance(r, Exception)]
+    assert isinstance(refused, ItemError) and "notes are full" in str(refused)
+    assert len(closet.entry(ref).item.notes) == limit
+
+
+def test_laundry_reset_keeps_a_status_set_at_the_same_time(data_dir, monkeypatch):
+    closet = UserCloset(_storage(data_dir))
+    ref = closet.add({"name": "Tee", "category": "top"}).ref
+    closet.set_status(ref, "laundry")
+    items = Closet.items
+    with ThreadPoolExecutor(1) as pool:
+        retiring = []
+
+        def items_then_retire(self, statuses=("available",)):
+            found = items(self, statuses)
+            retiring.append(pool.submit(closet.set_status, ref, "retired"))
+            wait(retiring, timeout=1)  # it either lands now or waits for the reset
+            return found
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Closet, "items", items_then_retire)
+            assert closet.reset_laundry() == 1
+        retiring[0].result()
+    assert closet.entry(ref).item.status == "retired"
 
 
 def test_laundry_reset_leaves_away_and_retired_alone(client, rsa_key, data_dir):

@@ -48,15 +48,13 @@ NOTICES = {"deleted": "Trip deleted."}
 FORM_FIELDS = ("destination", "start", "end", "plans", "carry_on", "style")
 BASIS_TEXT = {
     "forecast": "Weather: the forecast for your destination.",
-    "typical": (
-        "Weather: typical for these dates, from past years at your destination. The trip is "
-        f"more than {FORECAST_DAYS} days out, beyond the forecast."
-    ),
+    "typical": "Weather: typical for these dates, from past years at your destination.",
     "mixed": (
         f"Weather: the forecast for the first {FORECAST_DAYS} days from today, then typical "
         "weather from past years for the rest of the trip."
     ),
 }
+BEYOND_FORECAST = f" The trip is more than {FORECAST_DAYS} days out, beyond the forecast."
 
 
 def _notice(request: Request) -> str:
@@ -231,6 +229,9 @@ forecast; trips further out use typical weather from past years.</p></div>
         parts.append("</div>")
         basis = BASIS_TEXT.get(trip.basis)
         if basis:
+            # Past-years weather from day one means a far trip; later, the forecast had failed.
+            if trip.basis == "typical" and trip.weather_on(trip.start.isoformat()):
+                basis += BEYOND_FORECAST
             parts.append(f'<p class="muted">{_e(basis)}</p>')
         parts.append("</section>")
         return "".join(parts)

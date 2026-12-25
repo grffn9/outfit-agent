@@ -1,6 +1,7 @@
 """The phone intake page, driven through its handlers: no listening sockets, network or LLM
 calls. The HTTPS test talks over a local socket pair."""
 
+import html
 import io
 import re
 import socket
@@ -433,6 +434,73 @@ def test_updating_a_match_keeps_levels_the_model_left_out(build, db):
     phone.post(draft, SENT | shown | {"category": "layer", "action": "update"})
     item = next(i for i in items(db) if i.id == "LYR-001")
     assert (item.warmth, item.formality) == (3, 3)
+
+
+SHELL = {
+    "name": "Navy rain shell",
+    "category": "outerwear",
+    "kind": "shell",
+    "colors": ["navy"],
+    "brand": "REI",
+    "size": "L",
+    "material": "nylon",
+    "waterproof": True,
+    "notes": "runs large",
+    "match_id": "OUT-001",
+}
+
+
+@pytest.fixture
+def update_shell(build, db):
+    """Update OUT-001 from the review form as a browser sends it, with `edits` typed over what
+    it showed (None unticks a box); returns the response and the item as saved afterwards."""
+
+    def update(edits, before=None, sends=1, **model):
+        closet = Closet(db)
+        closet.update("OUT-001", {"size": "M", "notes": "tight hood"} | (before or {}))
+        closet.close()
+        _, phone, draft = reviewed(build, SHELL | model)
+        body = text(phone.get(draft))
+        sent = {n: html.unescape(v) for n, v in re.findall(r'name="(\w+)" value="([^"]*)"', body)}
+        for name, options in re.findall(r'<select id="(\w+)".*?>(.*?)</select>', body):
+            sent[name] = re.search(r'value="([^"]*)" selected', options).group(1)
+        if 'name="waterproof" checked' in body:
+            sent["waterproof"] = "on"
+        sent = {k: v for k, v in (sent | edits).items() if v is not None} | {"action": "update"}
+        for _ in range(sends):
+            res = phone.post(draft, sent)
+        return res, next(i for i in items(db) if i.id == "OUT-001")
+
+    return update
+
+
+def test_updating_a_match_applies_unticked_emptied_and_changed_fields(update_shell):
+    edits = {"waterproof": None, "size": "", "colors": "", "brand": "Rab", "notes": "new zip"}
+    res, item = update_shell(edits, before={"colors": ["navy"]})
+    assert location(res) == "/?updated=OUT-001"
+    assert (item.waterproof, item.size, item.colors, item.brand) == (False, "", [], "Rab")
+    assert item.material == "nylon"  # left as shown: the model's value still fills it in
+    assert item.notes == "tight hood; new zip"
+
+
+def test_updating_a_match_ignores_false_and_empty_guesses_left_as_shown(update_shell):
+    before = {"colors": ["navy"], "waterproof": True}
+    guesses = {"waterproof": False, "size": "", "colors": [], "category": "top"}
+    res, item = update_shell({}, before, **guesses)
+    assert location(res) == "/?updated=OUT-001"
+    assert (item.waterproof, item.size, item.colors) == (True, "M", ["navy"])
+    assert item.category == "outerwear" and item.notes == "tight hood; runs large"
+
+
+def test_emptying_the_proposed_note_keeps_the_notes_the_form_never_showed(update_shell):
+    _, item = update_shell({"notes": ""})
+    assert item.notes == "tight hood"
+
+
+def test_updating_a_match_refuses_a_changed_category_each_time(update_shell):
+    res, item = update_shell({"category": "top", "waterproof": None}, sends=2)
+    assert res.status == 400 and "changing an item's category" in html.unescape(text(res))
+    assert (item.category, item.waterproof, item.brand) == ("outerwear", True, "")
 
 
 def test_a_failed_save_keeps_the_draft_for_a_retry(build, db, tmp_path):

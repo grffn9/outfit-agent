@@ -1,11 +1,14 @@
 """Regression tests for edge cases found in review."""
 
 import os
+import plistlib
+import shlex
 import subprocess
 import sys
 import time
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -196,6 +199,31 @@ def test_env_with_bom_and_bad_timezone(tmp_path):
     assert cfg.tz == EASTERN and cfg.calendars == ["C:/My Cals/a.ics", "https://x/y"]
 
 
+def test_relative_calendar_paths_start_at_the_project(tmp_path, monkeypatch):
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (project / "data").mkdir(parents=True)
+    elsewhere.mkdir()
+    feed = Path(__file__).parent / "fixtures" / "school.ics"
+    (project / "data" / "my school.ics").write_bytes(feed.read_bytes())
+    monkeypatch.chdir(elsewhere)
+    cfg = config.load_config(project, {"OUTFIT_CALENDARS": "data/my school.ics"})
+    problems = []
+    assert events.day_events(cfg.calendars, TUE, warn=problems.append, tz=EASTERN)
+    assert problems == []
+
+
+def test_calendar_links_absolute_and_home_paths_are_unchanged(tmp_path):
+    entries = [
+        "https://cal.example.com/a.ics",
+        "WEBCAL://cal.example.com/b.ics",
+        str(tmp_path / "c.ics"),
+        "C:/My Cals/d.ics",
+        "~/e.ics",
+    ]
+    cfg = config.load_config(tmp_path, {"OUTFIT_CALENDARS": ",".join(entries)})
+    assert cfg.calendars == entries
+
+
 # ---- closet data -------------------------------------------------------------------------
 
 
@@ -301,6 +329,75 @@ def test_schedule_snippets_escape_paths():
     assert "R&amp;D" in mac and "/opt/homebrew/bin" in mac
     cron = schedule.instructions(odd, platform="linux", path_env="/usr/local/bin:/usr/bin")
     assert "PATH=/usr/local/bin:/usr/bin" in cron and "100\\%" in cron
+
+
+def cron_command(text):
+    """The shell command cron would run from the printed crontab line."""
+    return text.splitlines()[-1].split(" * * * ", 1)[1].replace("\\%", "%")
+
+
+def launchd_command(text):
+    """The shell command launchd would run from the printed plist."""
+    plist = text[text.index("<?xml") : text.index("</plist>") + len("</plist>")]
+    shell, flag, command = plistlib.loads(plist.encode())["ProgramArguments"]
+    assert (shell, flag) == ("/bin/sh", "-c")
+    return command
+
+
+SHELL_JOBS = [("linux", cron_command), ("darwin", launchd_command)]
+
+
+@pytest.mark.parametrize("by_flag", [True, False])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_schedule_makes_a_relative_home_absolute(platform, by_flag, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(schedule, "sys", SimpleNamespace(platform=platform))
+    if not by_flag:
+        monkeypatch.setenv("OUTFIT_HOME", "closet")
+    assert cli.main([*(["--home", "closet"] if by_flag else []), "schedule"]) == 0
+    out = capsys.readouterr().out
+    home = tmp_path / "closet"
+    if platform == "win32":
+        assert f"--home {home} today" in out
+    else:
+        command = dict(SHELL_JOBS)[platform](out)
+        words = shlex.split(command)
+        assert words[words.index("--home") + 1] == str(home)
+        assert words[words.index(">>") + 1] == str(home / "data" / "schedule.log")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(("platform", "job"), SHELL_JOBS)
+@pytest.mark.parametrize("relative", [True, False])
+def test_schedule_logs_to_the_configured_data_folder(
+    platform, job, relative, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(schedule, "sys", SimpleNamespace(platform=platform))
+    home, data = tmp_path / "home", tmp_path / "my closet"
+    home.mkdir()
+    setting = "../my closet" if relative else data
+    (home / ".env").write_text(f"OUTFIT_DATA={setting}\n", encoding="utf-8")
+    assert cli.main(["--home", str(home), "schedule"]) == 0
+    words = shlex.split(job(capsys.readouterr().out))
+    log = Path(words[words.index(">>") + 1])
+    assert log.is_absolute() and log.resolve() == (data / "schedule.log").resolve()
+    assert words[:4] == ["mkdir", "-p", str(log.parent), "&&"]
+    assert not data.exists() and [p.name for p in home.iterdir()] == [".env"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="cron and launchd jobs run in a POSIX shell")
+@pytest.mark.parametrize(("platform", "job"), SHELL_JOBS)
+def test_scheduled_command_runs_without_a_data_folder(platform, job, tmp_path, monkeypatch):
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\necho oops >&2\n", encoding="utf-8")
+    uv.chmod(0o755)
+    monkeypatch.setattr(schedule.shutil, "which", lambda name: str(uv))
+    home, data = tmp_path / "o'neil & co", tmp_path / "100% mine" / "data"
+    command = job(schedule.instructions(tmp_path, platform=platform, home=home, data=data))
+    subprocess.run(["/bin/sh", "-c", command], cwd="/", check=True)
+    lines = (data / "schedule.log").read_text(encoding="utf-8").splitlines()
+    assert lines[:3] == ["run", "--project", str(tmp_path)]
+    assert lines[-5:] == ["--home", str(home), "today", "--notify", "oops"]
 
 
 def test_history_planned_outfit_counts(closet):
