@@ -391,6 +391,20 @@ def test_pack_offline(home, capsys, monkeypatch):
     assert list((home / "data" / "trips").glob("2026-12-18-*.md"))
 
 
+def test_pack_says_which_days_have_no_weather(home, capsys, monkeypatch):
+    def trip_weather(place, start, end, today, units="us"):
+        return [weather.DayWeather("2026-12-18", 32, 50, 23, 41, 80, 0.5, 1.0, 20, None, "rain")]
+
+    monkeypatch.setattr(weather, "trip_weather", trip_weather)
+    pack = ("pack", "Burlington, VT", "--from", "2026-12-18", "--no-llm", "--to")
+    code, out, err = run(capsys, *pack, "2026-12-20")
+    assert code == 0, err
+    assert "warning: no weather for Dec 19 to Dec 20; planning those days without it" in err
+    assert "Fri Dec 18: 32-50°F" in out
+    code, _, err = run(capsys, *pack, "2026-12-18")
+    assert code == 0 and "no weather for" not in err
+
+
 def test_today_with_a_style_is_shown_and_saved(home, capsys):
     code, out, err = run(capsys, "today", "--date", "2026-11-24", "--no-llm", "--style", "preppy")
     assert code == 0, err

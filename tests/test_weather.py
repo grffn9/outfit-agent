@@ -531,3 +531,76 @@ def test_distant_trip_uses_most_recent_observed_archive_years():
     )
     assert len(new_year) == 4 and all(d.typical for d in new_year)
     assert calls == [(f"{yr}-12-30", f"{yr + 1}-01-02") for yr in range(2025, 2020, -1)]
+
+
+def _half_failing_trip(broken, error):
+    """A trip on Dec 6-9 seen from Nov 22: two forecast days, then two past-years days.
+    The services in `broken` raise `error`, or answer with it if it isn't an exception."""
+
+    def get(url, params=None):
+        if url in broken:
+            if isinstance(error, Exception):
+                raise error
+            return error
+        s, e = (date.fromisoformat(params[k]) for k in ("start_date", "end_date"))
+        n = (e - s).days + 1
+        return {
+            "daily": {
+                "time": [(s + timedelta(days=i)).isoformat() for i in range(n)],
+                "temperature_2m_max": [40.0] * n,
+                "temperature_2m_min": [30.0] * n,
+            }
+        }
+
+    return weather.trip_weather(
+        weather.Place("Burlington, VT", 44.5, -73.2),
+        date(2026, 12, 6),
+        date(2026, 12, 9),
+        date(2026, 11, 22),
+        get=get,
+        units="metric",
+    )
+
+
+@pytest.mark.parametrize("error", [http.FetchError("HTTP 429"), ["not", "a", "forecast"]])
+@pytest.mark.parametrize(
+    ("broken", "kept", "typical"),
+    [
+        (weather.ARCHIVE_URL, ["2026-12-06", "2026-12-07"], False),
+        (weather.FORECAST_URL, ["2026-12-08", "2026-12-09"], True),
+    ],
+)
+def test_trip_keeps_the_half_that_loaded(broken, kept, typical, error):
+    days = _half_failing_trip({broken}, error)
+    assert [d.day for d in days] == kept
+    assert all(d.typical is typical and d.units == "metric" for d in days)
+
+
+@pytest.mark.parametrize("error", [http.FetchError("HTTP 429"), ["not", "a", "forecast"]])
+def test_trip_weather_fails_when_neither_half_loads(error):
+    with pytest.raises(weather.WeatherError, match="trip forecast.*; .*past-years"):
+        _half_failing_trip({weather.FORECAST_URL, weather.ARCHIVE_URL}, error)
+
+
+def test_trip_weather_fails_when_one_half_fails_and_the_other_is_empty():
+    with pytest.raises(weather.WeatherError, match="past-years"):
+        weather.trip_weather(
+            weather.Place("X", 0, 0),
+            date(2026, 12, 6),
+            date(2026, 12, 9),
+            date(2026, 11, 22),
+            get=lambda url, params=None: {"daily": {}},
+        )
+
+
+def test_missing_days_text_groups_runs_of_days():
+    def days(*numbers):
+        return [
+            weather.DayWeather(f"2026-12-{n:02d}", 30, 40, 25, 35, None, 0, 0, 5, None, "")
+            for n in numbers
+        ]
+
+    start, end = date(2026, 12, 6), date(2026, 12, 10)
+    assert weather.missing_days_text(days(6, 7, 8, 9, 10), start, end) == ""
+    assert weather.missing_days_text(days(6, 7), start, end) == "Dec 8 to Dec 10"
+    assert weather.missing_days_text(days(7, 9, 10), start, end) == "Dec 6, Dec 8"

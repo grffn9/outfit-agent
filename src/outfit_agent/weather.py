@@ -466,6 +466,9 @@ def at_time(raw: dict, moment: datetime, units: str = "us") -> str:
 
 # ---- trips --------------------------------------------------------------------------------
 
+# What reading a malformed answer raises.
+BAD_ANSWER = (AttributeError, KeyError, IndexError, TypeError, ValueError)
+
 
 def trip_weather(
     place: Place,
@@ -475,18 +478,57 @@ def trip_weather(
     get: Getter = http.get_json,
     units: str = "us",
 ) -> list[DayWeather]:
-    """One DayWeather per trip day: the forecast where it reaches, past years beyond it."""
+    """One DayWeather per trip day: the forecast where it reaches, past years beyond it.
+
+    If one of the two fails, the other's days are still returned (`missing_days_text` names the
+    rest); WeatherError means nothing loaded.
+    """
     if end < start:
         raise WeatherError("the trip ends before it starts")
     horizon = today + timedelta(days=FORECAST_HORIZON)
     days: list[DayWeather] = []
+    errors: list[str] = []
     if start <= horizon:
-        days += _forecast_days(place, max(start, today), min(end, horizon), get)
+        try:
+            days += _forecast_days(place, max(start, today), min(end, horizon), get)
+        except WeatherError as e:
+            errors.append(str(e))
+        except BAD_ANSWER as e:
+            errors.append(f"trip forecast unreadable ({type(e).__name__})")
     if end > horizon:
-        days += _typical_days(place, max(start, horizon + timedelta(days=1)), end, get, today=today)
+        first = max(start, horizon + timedelta(days=1))
+        try:
+            days += _typical_days(place, first, end, get, today=today)
+        except WeatherError as e:
+            errors.append(str(e))
+        except BAD_ANSWER as e:
+            errors.append(f"past-years weather unreadable ({type(e).__name__})")
+    if errors and not days:
+        raise WeatherError("; ".join(errors))
     for d in days:
         d.units = units
     return days
+
+
+def missing_days_text(days: list[DayWeather], start: date, end: date) -> str:
+    """The trip days without weather, like "Dec 8 to Dec 10, Dec 12", or "" when none are."""
+    known = {d.day for d in days}
+    runs: list[list[date]] = []
+    for i in range((end - start).days + 1):
+        day = start + timedelta(days=i)
+        if day.isoformat() in known:
+            continue
+        if runs and day - runs[-1][-1] == timedelta(days=1):
+            runs[-1].append(day)
+        else:
+            runs.append([day])
+
+    def label(day: date) -> str:
+        return f"{day:%b} {day.day}"
+
+    return ", ".join(
+        label(run[0]) if len(run) == 1 else f"{label(run[0])} to {label(run[-1])}" for run in runs
+    )
 
 
 def _forecast_days(place: Place, start: date, end: date, get: Getter) -> list[DayWeather]:
