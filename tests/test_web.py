@@ -181,6 +181,14 @@ def test_team_domain_must_be_a_bare_https_host(team):
         web.load_settings(good_env(CF_ACCESS_TEAM_DOMAIN=team))
 
 
+@pytest.mark.parametrize(
+    "url", ["https://[x", "app.example.com", "https://", "https://app.example.com?x=1"]
+)
+def test_base_url_must_be_a_web_origin(url):
+    with pytest.raises(web.WebConfigError, match="APP_BASE_URL"):
+        web.load_settings(good_env(APP_BASE_URL=url))
+
+
 def test_team_domain_forms():
     assert team_issuer("testteam") == TEAM
     assert team_issuer("TestTeam.CloudflareAccess.com") == TEAM

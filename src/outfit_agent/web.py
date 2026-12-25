@@ -216,12 +216,10 @@ def load_settings(env: Mapping[str, str], root: Path | None = None) -> WebSettin
         raise WebConfigError(f"Calendar OAuth: {e}") from None
 
     base_url = get("APP_BASE_URL").rstrip("/")
-    if base_url:
-        parts = urlsplit(base_url)
-        if parts.scheme not in ("https", "http") or not parts.hostname or parts.query:
-            raise WebConfigError(
-                "APP_BASE_URL should be the app's public origin, e.g. https://app.example.com"
-            )
+    if base_url and (not _is_web_address(base_url) or urlsplit(base_url).query):
+        raise WebConfigError(
+            "APP_BASE_URL should be the app's public origin, e.g. https://app.example.com"
+        )
 
     profile = {n: get(n) for n in ("AI_PROFILE_URL", "AI_PROFILE_TOKEN", "AI_PROFILE_PAGE")}
     if not (profile["AI_PROFILE_URL"] and profile["AI_PROFILE_TOKEN"]):
