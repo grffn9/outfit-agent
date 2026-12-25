@@ -548,6 +548,17 @@ def test_identity_is_passed_downstream_only_after_verification(key, certs):
     assert seen == [Identity(kind="user", email=ALICE)]
 
 
+def test_every_page_links_to_the_bug_report_form(client, key):
+    link = (
+        '<a href="https://apps.griffinmunhall.com/report?app=outfit-agent" '
+        'target="_blank" rel="noopener">Report a bug</a>'
+    )
+    for path in ("/", "/settings"):
+        res = client.get(path, headers=as_user(key, ALICE))
+        assert res.status_code == 200
+        assert link in res.text
+
+
 def test_dev_identity_ignores_request_input(caplog):
     settings = web.load_settings({"APP_ENV": "development", "DEV_AUTH_EMAIL": ALICE})
     test = TestClient(web.create_app(settings), base_url=ORIGIN)

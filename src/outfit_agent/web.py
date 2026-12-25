@@ -106,6 +106,7 @@ MORE_LINKS = (
     ("/settings", "Settings"),
     ("/keys", "AI keys"),
 )
+REPORT_BUG_URL = "https://apps.griffinmunhall.com/report?app=outfit-agent"
 # Line icons for the bottom bar on phones, on a 24px grid.
 ICONS = {
     "/today": "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"
@@ -397,6 +398,7 @@ class Pages:
 <div class="more-menu">
 {more_links}
 <span class="who">Signed in as <strong class="email">{_e(identity.label)}</strong></span>
+<a href="{REPORT_BUG_URL}" target="_blank" rel="noopener">Report a bug</a>
 <a href="{_e(self.settings.logout_url)}">Sign out</a>
 </div>
 </details>
