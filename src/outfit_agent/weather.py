@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import statistics
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -73,7 +74,24 @@ US_STATES = {
     "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming", "PR": "Puerto Rico",
 }  # fmt: skip
 
+# Short forms people write after a city elsewhere, matched as well as US_STATES.
+OTHER_REGIONS = {
+    "AB": "Alberta", "BC": "British Columbia", "MB": "Manitoba", "NB": "New Brunswick",
+    "NL": "Newfoundland and Labrador", "NS": "Nova Scotia", "NT": "Northwest Territories",
+    "NU": "Nunavut", "ON": "Ontario", "PE": "Prince Edward Island", "QC": "Quebec",
+    "SK": "Saskatchewan", "YT": "Yukon", "ACT": "Australian Capital Territory",
+    "NSW": "New South Wales", "QLD": "Queensland", "SA": "South Australia", "TAS": "Tasmania",
+    "VIC": "Victoria", "WA": "Western Australia",
+}  # fmt: skip
+
 COUNTRY_ALIASES = {"UK": "GB"}  # the common name for the ISO code both lookups expect
+# Other names for a country in 'Portland, Maine, USA', spelled as _plain leaves them.
+COUNTRY_NAMES = {
+    "usa": "US", "america": "US", "unitedstatesofamerica": "US",
+    "uk": "GB", "greatbritain": "GB", "britain": "GB",
+    "uae": "AE", "holland": "NL", "thenetherlands": "NL", "czechrepublic": "CZ",
+    "turkey": "TR", "korea": "KR",
+}  # fmt: skip
 
 Getter = Callable[..., object]
 
@@ -169,6 +187,13 @@ class DayWeather:
 
 
 # ---- places -------------------------------------------------------------------------------
+
+
+def place_key(query: str, country: str, *, country_only: bool = False) -> str:
+    """The cache key for a geocode answer. Keys used to start 'geo:'; those answers could be the
+    wrong city, so they are left behind."""
+    scope = "home" if country_only else "any"
+    return f"place:{scope}:{country}:{query.strip().lower()}"
 
 
 def geocode(
@@ -267,10 +292,29 @@ def _nominatim_lookup(code: str, country: str, get: Getter) -> Place:
     return Place(name=name, lat=float(hit["lat"]), lon=float(hit["lon"]))
 
 
+def _plain(text: object) -> str:
+    """Letters and digits only, without case or accents: 'U.S.A.' -> 'usa'."""
+    return "".join(c for c in unicodedata.normalize("NFKD", str(text)) if c.isalnum()).casefold()
+
+
+def _matches(result: dict, part: str) -> bool:
+    """Whether a place search result lies in the county, region or country the part names."""
+    plain = _plain(part)
+    code = plain.upper()
+    names = (part, US_STATES.get(code), OTHER_REGIONS.get(code), COUNTRY_NAMES.get(plain))
+    fields = ("admin1", "admin2", "admin3", "admin4", "country", "country_code")
+    wanted = {_plain(n) for n in names if n} - {""}
+    return any(_plain(result.get(f) or "") in wanted for f in fields)
+
+
 def _name_lookup(query: str, country: str, get: Getter, *, country_only: bool = False) -> Place:
-    name, _, qualifier = (s.strip() for s in query.partition(","))
-    params: dict = {"name": name, "count": 10, "language": "en", "format": "json"}
-    state = US_STATES.get(qualifier.upper())
+    name, *rest = (s.strip() for s in query.split(","))
+    parts = [p for p in rest if p]
+    # A qualified place may be far from the best known of its name, so look through more.
+    count = 100 if parts else 10
+    params: dict = {"name": name, "count": count, "language": "en", "format": "json"}
+    regions = [p for p in parts if COUNTRY_NAMES.get(_plain(p), _plain(p).upper()) != "US"]
+    state = len(regions) == 1 and _plain(regions[0]).upper() in US_STATES
     # Outside the US a two-letter qualifier may be a country (DE, CA), so it can't narrow the
     # search to the US; the loop below matches it against both states and countries.
     if country_only and re.fullmatch(r"[A-Z]{2}", country):
@@ -292,14 +336,11 @@ def _name_lookup(query: str, country: str, get: Getter, *, country_only: bool = 
     if not results:
         hint = "; try a town name instead" if _is_postal(name, country) else ""
         raise WeatherError(f"no place found for '{query}'{hint}")
-    wanted = {w.lower() for w in (qualifier, state) if w}
+    for part in parts:
+        results = [r for r in results if _matches(r, part)]
+        if not results:
+            raise WeatherError(f"no '{name}' found in '{part}'; check the state or country")
     pick = results[0]
-    if wanted:
-        for r in results:
-            fields = (r.get("admin1", ""), r.get("country", ""), r.get("country_code", ""))
-            if any(str(f).lower() in wanted for f in fields):
-                pick = r
-                break
     region = pick.get("admin1") or pick.get("country") or ""
     label = f"{pick['name']}, {region}" if region else pick["name"]
     return Place(name=label, lat=float(pick["latitude"]), lon=float(pick["longitude"]))

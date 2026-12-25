@@ -72,7 +72,7 @@ def resolve_place(cfg: Config, closet: Closet, query: str | None) -> weather.Pla
     query = (query or cfg.zip).strip()
     if not query:
         raise CLIError("set OUTFIT_ZIP in .env (or pass --zip)")
-    key = f"geo:{cfg.country}:{query.lower()}"
+    key = weather.place_key(query, cfg.country)
     cached = closet.cache_get(key)
     if cached:
         return weather.Place(**cached)

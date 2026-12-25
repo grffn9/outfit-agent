@@ -291,7 +291,7 @@ class UserTrips:
         return self.redactor.protect(*(k.api_key for k in keys))
 
     def _place(self, destination: str, country: str) -> weather.Place:
-        key = f"geo:{country}:{destination.lower()}"
+        key = weather.place_key(destination, country)
         with self._db() as closet:
             cached = closet.cache_get(key)
         if cached:

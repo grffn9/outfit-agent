@@ -755,7 +755,7 @@ class UserOutfits:
         return note or NO_KEY_NOTE
 
     def _place(self, context: UserContext) -> weather.Place:
-        key = f"geo:{context.country}:{context.location.lower()}"
+        key = weather.place_key(context.location, context.country, country_only=True)
         with self._db() as closet:
             cached = closet.cache_get(key)
         if cached:
