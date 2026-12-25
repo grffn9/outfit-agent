@@ -11,6 +11,7 @@ import sqlite3
 import struct
 import threading
 import zlib
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import pytest
@@ -488,6 +489,39 @@ def test_edit_fields_notes_and_statuses(client, rsa_key, data_dir):
         "2 items moved from the laundry"
         in client.get(reset.headers["location"], headers=alice).text
     )
+
+
+def test_notes_added_at_the_same_time_cannot_pass_the_limit(data_dir, run_together):
+    limit = web_closet.LIMITS["notes"]
+    closet = UserCloset(_storage(data_dir))
+    ref = closet.add({"name": "Tee", "category": "top", "notes": "x" * (limit - 10)}).ref
+    results = run_together(
+        lambda: closet.add_note(ref, "12345678"), lambda: closet.add_note(ref, "abcdefgh")
+    )
+    (refused,) = [r for r in results if isinstance(r, Exception)]
+    assert isinstance(refused, ItemError) and "notes are full" in str(refused)
+    assert len(closet.entry(ref).item.notes) == limit
+
+
+def test_laundry_reset_keeps_a_status_set_at_the_same_time(data_dir, monkeypatch):
+    closet = UserCloset(_storage(data_dir))
+    ref = closet.add({"name": "Tee", "category": "top"}).ref
+    closet.set_status(ref, "laundry")
+    items = Closet.items
+    with ThreadPoolExecutor(1) as pool:
+        retiring = []
+
+        def items_then_retire(self, statuses=("available",)):
+            found = items(self, statuses)
+            retiring.append(pool.submit(closet.set_status, ref, "retired"))
+            wait(retiring, timeout=1)  # it either lands now or waits for the reset
+            return found
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Closet, "items", items_then_retire)
+            assert closet.reset_laundry() == 1
+        retiring[0].result()
+    assert closet.entry(ref).item.status == "retired"
 
 
 def test_laundry_reset_leaves_away_and_retired_alone(client, rsa_key, data_dir):

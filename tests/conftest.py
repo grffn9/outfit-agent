@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -98,6 +101,33 @@ def stocked(closet) -> Closet:
     for fields in CLOSET:
         closet.add(fields)
     return closet
+
+
+@pytest.fixture
+def run_together(monkeypatch):
+    """Run writers at once, one thread each, and return their results or errors. Each is held
+    just after it first reads an item until the others have read it too, or until it's clear
+    they are waiting for their turn."""
+
+    def run(*writers: Callable[[], object]) -> list[object]:
+        all_read = threading.Barrier(len(writers))
+        get = Closet.get
+
+        def slow_get(self, item_id):
+            item = get(self, item_id)
+            try:
+                all_read.wait(timeout=1)
+            except threading.BrokenBarrierError:
+                pass
+            return item
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Closet, "get", slow_get)
+            with ThreadPoolExecutor(len(writers)) as pool:
+                futures = [pool.submit(writer) for writer in writers]
+        return [f.exception() or f.result() for f in futures]
+
+    return run
 
 
 def hourly(
