@@ -7,7 +7,9 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
+from functools import cache
 from pathlib import Path
+from zoneinfo import available_timezones
 
 import icalendar
 import recurring_ical_events
@@ -118,13 +120,44 @@ def _check_zone(zone: icalendar.Component) -> None:
             raise ValueError("timezone with a runaway repeat rule")
 
 
+@cache
+def _standard_zones() -> set[str]:
+    return available_timezones()
+
+
+# A date with no time, alone or in a list or period.
+BARE_DATE = re.compile(r"(?<![^,/])([0-9]{8})(?![^,/])")
+
+
 class _Parser(CalendarIcalParser):
+    """Keeps the timezones a feed defines to that feed. icalendar would keep them for the whole
+    process by TZID, first definition wins, so one feed's would be used for another's events."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        # Kept when icalendar parses a second time, for timezones defined after their events.
+        self._zones: dict[str, tzinfo] = {}
+
     def handle_end_component(self, vals: str) -> None:
-        # Checked here, not after parsing: icalendar keeps each timezone it finishes for the whole
-        # process, by TZID, and uses it for every later feed.
-        if vals.upper() == "VTIMEZONE" and self.component is not None:
-            _check_zone(self.component)
-        super().handle_end_component(vals)
+        zone = self.component
+        if vals.upper() != "VTIMEZONE" or zone is None:
+            super().handle_end_component(vals)
+            return
+        _check_zone(zone)  # before anything looks up a time in it
+        if isinstance(zone, icalendar.Timezone) and "TZID" in zone:
+            tzid = str(zone["TZID"]).strip("/")
+            if tzid not in _standard_zones() and tzid not in self._zones:
+                self._zones[tzid] = zone.to_tz(lookup_tzid=False)
+        # The name only tells icalendar to store the timezone for the process, so leave it out.
+        super().handle_end_component("")
+
+    def parse_and_add_property(self, name, params, val, tzid, line) -> None:
+        zone = self._zones.get(tzid.strip("/")) if isinstance(tzid, str) else None
+        if zone is not None:
+            # icalendar takes a timezone object in place of the TZID, except for bare dates,
+            # which it reads as midnight.
+            tzid, val = zone, BARE_DATE.sub(r"\1T000000", val)
+        super().parse_and_add_property(name, params, val, tzid, line)
 
 
 class _Calendar(icalendar.Calendar):
@@ -134,8 +167,9 @@ class _Calendar(icalendar.Calendar):
 
 
 def parse_calendar(ics_text: str) -> icalendar.Component:
-    """The calendar in untrusted ICS text; use this, never icalendar's own `from_ical`. Raises
-    ValueError for a runaway timezone, or whatever icalendar raises for bad text."""
+    """The calendar in untrusted ICS text, its times read with its own timezones; use this,
+    never icalendar's own `from_ical`. Raises ValueError for a runaway timezone, or
+    whatever icalendar raises for bad text."""
     return _Calendar.from_ical(ics_text)
 
 

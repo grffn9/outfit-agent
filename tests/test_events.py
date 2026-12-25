@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 
 import icalendar
@@ -177,7 +178,7 @@ END:VTIMEZONE
 @pytest.fixture
 def zones_built(monkeypatch):
     """TZIDs icalendar builds a timezone for. Each is a plain UTC, so a regression fails, not
-    hangs. Use a TZID no other test does: icalendar keeps them for the whole process."""
+    hangs."""
     built = []
 
     def to_tz(zone, *args, **kwargs):
@@ -239,3 +240,60 @@ def test_a_runaway_timezone_does_not_reach_a_later_feed(monkeypatch):
 def test_ordinary_custom_timezones_are_kept(tzid, standard, first):
     found = events.parse_events(zoned(tzid, standard, first), *TUESDAY, UTC)
     assert [e.when() for e in found] == ["11:00-12:00"]
+
+
+WINTER = "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11"
+
+
+def times(text: str) -> list[str]:
+    return [e.when() for e in events.parse_events(text, *TUESDAY, UTC)]
+
+
+@pytest.mark.parametrize("tzid", ["Custom", "/example.com/Custom", "Eastern Standard Time"])
+def test_each_feed_uses_its_own_timezone_definition(tzid):
+    west_1, west_5 = (zoned(tzid, WINTER, offset=offset) for offset in ("-0100", "-0500"))
+    assert times(west_1) == ["11:00-12:00"]
+    assert times(west_5) == ["15:00-16:00"]
+    assert times(west_1) == ["11:00-12:00"]
+
+
+def test_a_timezone_defined_after_its_events_is_the_feeds_own():
+    assert times(zoned("Late Zone", WINTER)) == ["11:00-12:00"]
+    text = zoned("Late Zone", WINTER, offset="-0500")
+    start, end = text.index("BEGIN:VTIMEZONE"), text.index("BEGIN:VEVENT")
+    late = (text[:start] + text[end:]).replace("END:VCALENDAR", text[start:end] + "END:VCALENDAR")
+    assert times(late) == ["15:00-16:00"]
+
+
+def test_an_undefined_timezone_is_not_taken_from_an_earlier_feed():
+    assert times(zoned("Private Zone", WINTER)) == ["11:00-12:00"]
+    text = feed("SUMMARY:Class\nDTSTART;TZID=Private Zone:20261124T100000\nDURATION:PT1H")
+    assert times(text) == ["10:00-11:00"]  # floating, as for any unknown timezone
+
+
+def test_repeats_and_exceptions_use_the_feeds_own_timezone():
+    assert times(zoned("Repeat Zone", WINTER)) == ["11:00-12:00"]
+    text = zoned("Repeat Zone", WINTER, offset="-0500").replace(
+        "DTSTART;TZID=Repeat Zone:20261124T100000",
+        "DTSTART;TZID=Repeat Zone:20261122T100000\nRRULE:FREQ=DAILY;COUNT=5\n"
+        "RDATE;TZID=Repeat Zone:20261124T120000,20261124T140000\n"
+        "EXDATE;TZID=Repeat Zone:20261124T100000",
+    )
+    assert times(text) == ["17:00-18:00", "19:00-20:00"]
+
+
+def test_a_bare_date_in_a_custom_timezone_starts_at_its_midnight():
+    text = zoned("Date Zone", WINTER, offset="-0500").replace("20261124T100000", "20261124")
+    assert times(text) == ["05:00-06:00"]
+
+
+def test_feeds_parsed_at_once_keep_their_own_timezones():
+    texts = [zoned("Busy Zone", WINTER, offset=f"-0{n}00") for n in range(1, 9)] * 5
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(times, texts))
+    assert found == [[f"{10 + n}:00-{11 + n}:00"] for n in range(1, 9)] * 5
+
+
+def test_a_known_timezone_name_keeps_the_standard_rules():
+    # Outlook and Google also define the timezones they name, sometimes only for this year.
+    assert times(zoned("America/New_York", WINTER)) == ["15:00-16:00"]
