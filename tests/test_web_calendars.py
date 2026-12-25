@@ -469,6 +469,55 @@ def test_refused_code_shows_an_error_without_secrets(client, rsa_key):
     assert "connect again" in res.text and "bad-code" not in res.text
 
 
+def _fill(data_dir: Path, net: FakeCalendarNet, count: int = web_calendars.MAX_SOURCES) -> None:
+    cals = _calendars(data_dir, net)
+    feed = _ics(_vevent("fill", "Class", "20260101T090000Z", "20260101T100000Z"))
+    for n in range(count):
+        cals.add_file(f"filler-{n}.ics", feed.encode())
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_connect_at_the_calendar_limit_never_leaves_for_the_provider(
+    client, rsa_key, data_dir, net, provider
+):
+    _fill(data_dir, net)
+    res = _post(client, as_user(rsa_key), f"/connect/{provider}")
+    assert res.status_code == 422
+    assert "up to 20 calendars; remove one first" in res.text
+    # another user still has room
+    assert _start(client, as_user(rsa_key, BOB), provider)["state"]
+
+
+@pytest.mark.parametrize("provider, revoked", [("google", ["1//refresh-1-xyz"]), ("microsoft", [])])
+def test_reaching_the_limit_during_sign_in_saves_nothing_and_revokes_google(
+    client, rsa_key, data_dir, net, caplog, provider, revoked
+):
+    alice = as_user(rsa_key)
+    auth = _start(client, alice, provider)
+    _fill(data_dir, net)
+    with caplog.at_level(logging.DEBUG, logger="outfit_agent"):
+        res = client.get(f"/oauth/{provider}/callback?code=c&state={auth['state']}", headers=alice)
+    assert res.status_code == 422
+    assert "up to 20 calendars; remove one first" in res.text
+    assert net.revoked == revoked
+    sources = _calendars(data_dir, net).sources()
+    assert len(sources) == 20 and not any(s.is_oauth for s in sources)
+    assert "1//refresh-1-xyz" not in res.text + caplog.text
+
+
+def test_reaching_the_limit_keeps_a_google_connection_that_already_works(
+    client, rsa_key, data_dir, net
+):
+    alice = as_user(rsa_key)
+    _connect(client, alice)
+    auth = _start(client, alice)
+    _fill(data_dir, net, web_calendars.MAX_SOURCES - 1)
+    res = client.get(f"/oauth/google/callback?code=c&state={auth['state']}", headers=alice)
+    assert res.status_code == 422
+    # it may be the same account, and revoking one of its tokens ends its other connections
+    assert net.revoked == []
+
+
 def test_expired_token_is_refreshed_before_reading_events(data_dir, net):
     net.ttl = 1  # expires within REFRESH_EARLY, so the first read refreshes
     cals = _calendars(data_dir, net)
