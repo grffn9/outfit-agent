@@ -111,6 +111,14 @@ class Currency:
     lakhs: bool = False  # and 1,29,990, as in India
     whole: bool = False  # prices have no cents, as in Japan
     marks: str = ""  # regex of what is also written before or after an amount: kr, CHF, 円
+    words: str = ""  # regex of its code and names, where `marks` is empty: usd, dollars
+
+    @property
+    def sign(self) -> str:
+        """Regex of the currency's own sign: €, or $, C$ and CA$ for Canadian dollars."""
+        if self.symbol != "$":
+            return re.escape(self.symbol)
+        return rf"(?:{self.code[0]}{self.code[1]}?)?\$"
 
     @property
     def decimal(self) -> str:
@@ -123,7 +131,7 @@ class Currency:
         return "4990" if self.whole else f"49{self.decimal}90"
 
 
-USD = Currency("USD", "$", "US dollars")
+USD = Currency("USD", "$", "US dollars", words=r"usd|dollars?|bucks")
 
 
 def _amount(currency: Currency, *, after_text: bool = False) -> str:
@@ -192,14 +200,21 @@ def _cents(amount: str) -> int:
 def parse_money(text: object, currency: Currency = USD) -> int:
     """'$1,200.50' (or £, €, C$, A$) -> 120050 cents. Only positive amounts are accepted.
     The currency's own styles ('€1.200,50', '1 299:-', "CHF 1'299.90", '4,990円') are read too,
-    and so is its own € or £ after the amount ('49,90 €')."""
-    pattern = rf"{_SYMBOL}?\s*({_amount(currency)})"
+    and so are its own € or £ after the amount ('49,90 €') and its own code or word on either
+    side ('200 dollars', 'USD 200')."""
+    raw, sign = str(text).strip(), _SYMBOL
+    if currency.words:
+        word = rf"(?:{currency.words})"
+        if named := re.fullmatch(rf"{word}(.+)|(.+?){word}", raw, re.I):
+            # Beside the currency's name, only its own sign makes sense: not '€200 USD'.
+            raw, sign = (named.group(1) or named.group(2)).strip(), currency.sign
+    pattern = rf"(?:{sign})?\s*({_amount(currency)})"
     if currency.marks:
         mark = rf"(?:{currency.marks})?"
         pattern = rf"{mark}\s*{pattern}(?:{_DASH})?\s*{mark}"
     elif currency.symbol in ("€", "£"):
         pattern += rf"\s*{currency.symbol}?"
-    match = re.fullmatch(pattern, str(text).strip(), re.I)
+    match = re.fullmatch(pattern, raw, re.I)
     cents = _cents(match.group(1)) if match else 0
     if cents <= 0:
         raise ShopError(f"enter an amount like 200 or {currency.example}, got '{text}'")
@@ -339,7 +354,7 @@ US_MARKET = Market("the United States", USD, 1.0, STORES)
 MARKETS = {
     "CA": Market(
         "Canada",
-        Currency("CAD", "$", "Canadian dollars"),
+        Currency("CAD", "$", "Canadian dollars", words=r"cad|dollars?|bucks"),
         1.4,
         (
             Store(
@@ -366,7 +381,7 @@ MARKETS = {
     ),
     "GB": Market(
         "the United Kingdom",
-        Currency("GBP", "£", "pounds sterling"),
+        Currency("GBP", "£", "pounds sterling", words=r"gbp|pounds?|quid"),
         0.8,
         (
             Store(
@@ -398,7 +413,7 @@ MARKETS = {
     ),
     "AU": Market(
         "Australia",
-        Currency("AUD", "$", "Australian dollars"),
+        Currency("AUD", "$", "Australian dollars", words=r"aud|dollars?|bucks"),
         1.5,
         (
             Store("Kmart", "kmart.com.au", tier=1, quality=2),
@@ -412,7 +427,7 @@ MARKETS = {
     # No searches here: these stores have one per country, and this list serves them all.
     "EU": Market(
         "the euro area",
-        Currency("EUR", "€", "euros", decimal_comma=True),
+        Currency("EUR", "€", "euros", decimal_comma=True, words=r"euros?|eur"),
         0.9,
         (
             Store("Primark", "primark.com", tier=1, quality=2),

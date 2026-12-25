@@ -267,6 +267,39 @@ def test_parse_money_rejects_broken_euro_amounts(text):
         shop.parse_money(text, EURO)
 
 
+CANADIAN = shop.market_for("CA").currency
+AUSTRALIAN = shop.market_for("AU").currency
+
+
+@pytest.mark.parametrize(
+    ("cur", "text", "cents"),
+    [(shop.USD, "200 dollars", 20000), (shop.USD, "200 USD", 20000), (shop.USD, "USD 200", 20000),
+     (shop.USD, "$49.90 usd", 4990), (shop.USD, "USD $1,200.50", 120050),
+     (shop.USD, "US$200 USD", 20000), (shop.USD, "1 dollar", 100), (shop.USD, "50 bucks", 5000),
+     (CANADIAN, "200 CAD", 20000), (CANADIAN, "CAD 200", 20000), (CANADIAN, "C$200 CAD", 20000),
+     (CANADIAN, "200 dollars", 20000), (AUSTRALIAN, "200 AUD", 20000),
+     (AUSTRALIAN, "AUD 200", 20000), (AUSTRALIAN, "A$200 AUD", 20000),
+     (AUSTRALIAN, "200 dollars", 20000), (POUND, "49.90 GBP", 4990), (POUND, "GBP 49.90", 4990),
+     (POUND, "200 pounds", 20000), (POUND, "24 quid", 2400), (EURO, "49,90 EUR", 4990),
+     (EURO, "EUR 1.299,00", 129900), (EURO, "200 euros", 20000), (EURO, "200 euro", 20000)],
+)  # fmt: skip
+def test_parse_money_takes_the_markets_own_code_or_word(cur, text, cents):
+    assert shop.parse_money(text, cur) == cents
+
+
+@pytest.mark.parametrize(
+    ("cur", "text"),
+    [(shop.USD, "200 CAD"), (shop.USD, "EUR 200"), (shop.USD, "200 pounds"),
+     (shop.USD, "€200 USD"), (shop.USD, "USD C$200"), (CANADIAN, "200 USD"),
+     (CANADIAN, "US$200 CAD"), (AUSTRALIAN, "CAD 200"), (POUND, "200 euros"),
+     (POUND, "200 dollars"), (EURO, "GBP 200"), (EURO, "$200 EUR"), (shop.USD, "dollars"),
+     (shop.USD, "0 USD"), (shop.USD, "200 USD CAD")],
+)  # fmt: skip
+def test_parse_money_refuses_another_currencys_code_or_word(cur, text):
+    with pytest.raises(shop.ShopError):
+        shop.parse_money(text, cur)
+
+
 def test_money_errors_show_an_example_in_the_markets_own_style():
     with pytest.raises(shop.ShopError, match=r"like 200 or 49,90, got 'abc'"):
         shop.parse_money("abc", EURO)
@@ -513,6 +546,12 @@ def pick(**changes):
         "pairs_with": ["top-001"],
         "url": PRODUCT,
     } | changes
+
+
+def test_a_model_price_may_name_the_markets_currency(stocked):
+    req = request(wants="jeans", items=stocked.items())
+    plan = shop.check_plan_answer({"picks": [pick(price="49.90 USD")]}, req)
+    assert [p.price for p in plan.picks] == [4990]
 
 
 def test_model_plan_is_cleaned_against_the_closet_and_stores(stocked):
