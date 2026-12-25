@@ -78,6 +78,7 @@ class FakeWeather:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
         self.fail = False
+        self.broken = ""  # one service's URL that fails while the rest answer
 
     def services(self) -> list[str]:
         out = []
@@ -93,7 +94,7 @@ class FakeWeather:
     def __call__(self, url: str, params: dict | None = None):
         params = dict(params or {})
         self.calls.append((url, params))
-        if self.fail:
+        if self.fail or url == self.broken:
             raise FetchError("HTTP 503 from open-meteo")
         if url == weather.GEOCODE_URL:
             return {
@@ -311,6 +312,7 @@ def test_far_trip_uses_past_years_weather_from_the_archive(
 
     page = client.get(url, headers=alice).text
     assert "typical for these dates, from past years" in page
+    assert "days out, beyond the forecast" in page
     assert "based on past years" in page
     assert "Your closet covers this trip." in page
 
@@ -395,6 +397,27 @@ def test_trip_across_the_horizon_mixes_forecast_and_past_years(
     assert forecast == [forecast[0]] and forecast[0]["end_date"] == horizon.isoformat()
     assert len(archive) == weather.CLIMATE_YEARS
     assert "then typical weather from past years" in page
+
+
+@pytest.mark.parametrize("broken", [weather.FORECAST_URL, weather.ARCHIVE_URL])
+def test_trip_keeps_the_weather_that_loaded_and_names_the_missing_days(
+    client, rsa_key, data_dir, providers, wx, broken
+):
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    horizon = _today() + timedelta(days=weather.FORECAST_HORIZON)
+    start, end = horizon - timedelta(days=1), horizon + timedelta(days=2)
+    providers.answer = pack_answer(start, end)
+    wx.broken = broken
+    page = client.get(_trip_url(_plan(client, alice, start, end)), headers=alice).text
+    if broken == weather.FORECAST_URL:
+        first, last, kept = start, horizon, "typical for these dates, from past years"
+    else:
+        first, last, kept = horizon + timedelta(days=1), end, "the forecast for your destination"
+    assert f"There was no weather for {first:%b} {first.day} to {last:%b} {last.day}" in page
+    assert kept in page and html.escape(NO_WEATHER_NOTE) not in page
+    assert "days out, beyond the forecast" not in page  # the trip isn't: part of the weather failed
+    assert _prompt(providers.calls[0]).count("weather unknown") == 2
 
 
 def test_weather_basis_names_where_the_weather_came_from():

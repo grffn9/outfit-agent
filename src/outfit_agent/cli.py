@@ -411,6 +411,9 @@ def cmd_pack(args, cfg: Config, closet: Closet) -> None:
     place = resolve_place(cfg, closet, args.destination)
     try:
         forecast = weather.trip_weather(place, start, end, now, units=cfg.units)
+        missing = weather.missing_days_text(forecast, start, end)
+        if missing:
+            warn(f"no weather for {missing}; planning those days without it")
     except (weather.WeatherError, FetchError) as e:
         warn(f"{e}; planning without weather")
         forecast = []
