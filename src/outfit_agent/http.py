@@ -62,12 +62,14 @@ def request(
                 time.sleep(2 * (attempt + 1))
                 continue
             raise FetchError(f"HTTP {e.code} from {_host(url)}") from None
-        except (ValueError, http.client.InvalidURL):
+        except http.client.InvalidURL:  # an HTTPException, but retrying can't fix it
             raise FetchError(f"not a valid URL (host: {_host(url)})") from None
         except urllib.error.URLError as e:
             last = str(e.reason)
-        except (TimeoutError, ConnectionError, http.client.HTTPException) as e:
+        except (OSError, http.client.HTTPException) as e:
             last = type(e).__name__  # e.g. IncompleteRead: a dropped download
+        except ValueError:  # after OSError: a certificate error is both
+            raise FetchError(f"not a valid URL (host: {_host(url)})") from None
         if attempt < retries - 1:
             time.sleep(2 * (attempt + 1))
     raise FetchError(f"could not reach {_host(url)}: {last}")
@@ -78,7 +80,7 @@ def get_json(url: str, params: dict | None = None):
         url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params)}"
     try:
         return json.loads(request(url, headers={"Accept": "application/json"}))
-    except json.JSONDecodeError:
+    except ValueError:  # not JSON, or not even text
         raise FetchError(f"{_host(url)} sent something that isn't JSON") from None
 
 
