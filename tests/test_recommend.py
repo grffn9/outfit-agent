@@ -4,6 +4,7 @@ import pytest
 
 from outfit_agent.db import Outfit
 from outfit_agent.events import Event
+from outfit_agent.items import Item
 from outfit_agent.llm import LLMError
 from outfit_agent.recommend import (
     Context,
@@ -64,6 +65,81 @@ def test_interview_raises_formality(stocked):
     ctx = ctx_for(TUE, temp=60, occasion="career fair interview")
     picked = names(stocked, rules_outfit(ctx, stocked.items(), []).items)
     assert {"White oxford shirt", "Khaki chinos"} <= picked
+
+
+@pytest.mark.parametrize(
+    ("title", "big"),
+    [
+        ("Buy a present for Mom", False),
+        ("Wrap birthday presents", False),
+        ("Give a present to Mom", False),
+        ("Mail birthday present to Sam", False),
+        ("Pick up present at the mall", False),
+        ("Presentation", True),
+        ("Team presentations", True),
+        ("Presenting to the board", True),
+        ("Present to the board", True),
+        ("Present our findings", True),
+    ],
+)
+def test_presenting_is_formal_but_a_present_is_not(title, big):
+    event = Event(title, datetime(2026, 11, 24, 12), datetime(2026, 11, 24, 13))
+    assert (day_needs(ctx_for(TUE, 60, events=[event])).day_kind == "big day") is big
+
+
+@pytest.mark.parametrize(
+    ("title", "active"),
+    [
+        ("Lunch with Clifton", False),
+        ("Forklift certification", False),
+        ("Compliance training", False),
+        ("New hire training", False),
+        ("Team training", False),
+        ("Training: Excel", False),
+        ("Practice exam review", False),
+        ("Practice-exam review", False),
+        ("Dental practice visit", False),
+        ("Gym", True),
+        ("Lift", True),
+        ("Lifting with Sam", True),
+        ("Weightlifting", True),
+        ("Practice", True),
+        ("Practice at Field 2", True),
+        ("Practice (away)", True),
+        ("Practice - away", True),
+        ("Training", True),
+        ("Soccer practice", True),
+        ("Volleyball practice", True),
+        ("Team practice", True),
+        ("Marathon training", True),
+        ("Strength training", True),
+        ("Cross-training", True),
+    ],
+)
+def test_only_exercise_calls_for_workout_clothes(stocked, title, active):
+    event = Event(title, datetime(2026, 11, 24, 17), datetime(2026, 11, 24, 18))
+    sug = rules_outfit(ctx_for(TUE, 60, events=[event]), stocked.items(), [])
+    assert bool(sug.bring) is active
+    assert any("workout clothes" in tip for tip in sug.tips) is active
+
+
+@pytest.mark.parametrize(
+    ("name", "athletic"),
+    [
+        ("Navy sport coat", False),
+        ("Navy sports coat", False),
+        ("Sportcoat", False),
+        ("Tweed sport jacket", False),
+        ("Sport hoodie", True),
+        ("Sports pullover", True),
+        ("Sportswear zip-up", True),
+    ],
+)
+def test_sport_coat_is_not_athletic_wear(name, athletic):
+    # The two pieces tie unless the first is marked down as athletic, and a tie goes to the first.
+    items = [Item("LYR-001", name, "layer"), Item("LYR-002", "Cardigan", "layer")]
+    sug = rules_outfit(ctx_for(TUE, 55, occasion="client dinner"), items, [])
+    assert sug.items == (["LYR-002"] if athletic else ["LYR-001"])
 
 
 def test_rotation_avoids_the_same_outfit_two_days_running(stocked):
