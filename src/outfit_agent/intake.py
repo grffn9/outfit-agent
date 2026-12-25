@@ -106,11 +106,18 @@ def propose(images: list[Path], text: str, existing: list[Item], chain: Chain) -
     raise LLMError("the model's item description didn't validate: " + "; ".join(errors))
 
 
-def merge_update(item: Item, fields: dict) -> dict:
+def merge_update(item: Item, fields: dict, edits: dict | None = None) -> dict:
     """Fields to apply when new photos/tags describe an existing item: new non-empty values
-    win (tags are more reliable than an earlier guess), notes are appended."""
+    win (tags are more reliable than an earlier guess), notes are appended. `edits` are the
+    fields the user set themselves: they apply as given, though new notes are still appended."""
+    edits = edits or {}
+    if edits.get("name") == "":
+        raise ItemError("an item needs a name")
     update = {}
-    for key, value in fields.items():
+    for key, value in (fields | edits).items():
+        if key in edits and (key != "notes" or not value):
+            update[key] = value
+            continue
         if key in ("category", "status"):
             continue
         if key == "notes":
@@ -162,11 +169,17 @@ def add_item(closet: Closet, fields: dict, images: list[Path], photos_dir: Path)
 
 
 def update_item(
-    closet: Closet, match: Item, fields: dict, images: list[Path], photos_dir: Path
+    closet: Closet,
+    match: Item,
+    fields: dict,
+    images: list[Path],
+    photos_dir: Path,
+    edits: dict | None = None,
 ) -> Item:
-    """Merge a proposal into the item it matched and add the new photos after its old ones.
+    """Merge a proposal and the user's own `edits` (see merge_update) into the item it matched
+    and add the new photos after its old ones.
     A failed save removes the photos it copied."""
-    update = merge_update(match, fields)
+    update = merge_update(match, fields, edits)
     photos = save_photos(images, match.id, photos_dir, start=len(match.photos) + 1)
     update["photos"] = match.photos + photos
     try:
