@@ -671,20 +671,23 @@ class UserCalendars:
         finally:
             conn.close()
 
+    def _check_room(self, conn: sqlite3.Connection) -> None:
+        """Raise CalendarInputError when this user can't save another calendar."""
+        count = conn.execute(
+            "SELECT COUNT(*) FROM calendar_sources WHERE owner = ?", (self.owner,)
+        ).fetchone()[0]
+        if count >= MAX_SOURCES:
+            raise CalendarInputError(
+                f"You can have up to {MAX_SOURCES} calendars; remove one first."
+            )
+
     def _insert(self, kind: str, label: str, host: str, secret_text: str) -> str:
         source_id = f"cal_{secrets.token_hex(8)}"
         now = _now()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            count = conn.execute(
-                "SELECT COUNT(*) FROM calendar_sources WHERE owner = ?", (self.owner,)
-            ).fetchone()[0]
-            if count >= MAX_SOURCES:
-                conn.rollback()
-                raise CalendarInputError(
-                    f"You can have up to {MAX_SOURCES} calendars; remove one first."
-                )
+            self._check_room(conn)
             conn.execute(
                 "INSERT INTO calendar_sources (id, owner, kind, label, host, secret, created, "
                 "updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -761,7 +764,8 @@ class UserCalendars:
         return client
 
     def start_oauth(self, provider: str, redirect_uri: str) -> str:
-        """The provider's consent URL for a new read-only connection; remembers its state."""
+        """The provider's consent URL for a new read-only connection; remembers its state.
+        Raises CalendarInputError when there is no room for another calendar."""
         client = self.client(provider)
         spec = client.spec
         state = secrets.token_urlsafe(32)
@@ -772,6 +776,7 @@ class UserCalendars:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_room(conn)
             conn.execute(
                 "DELETE FROM calendar_oauth_states WHERE owner = ? AND expires <= ?",
                 (self.owner, _now()),
@@ -895,7 +900,7 @@ class UserCalendars:
     ) -> CalendarSource | None:
         """Complete a consent callback for this user. None when the user cancelled; raises
         OAuthStateError for a state this user wasn't given, OAuthError when the provider
-        refuses."""
+        refuses, and CalendarInputError when the calendar limit was reached during the sign-in."""
         verifier, redirect_uri = self._take_state(provider, state)
         if error:
             log.info("Calendar connection cancelled at %s: %s", provider, _word(error))
@@ -914,9 +919,17 @@ class UserCalendars:
         )
         tokens = self._tokens_from(answer)
         with self.redactor.protect(tokens["access_token"], tokens["refresh_token"]):
-            source_id = self._insert(
-                provider, client.spec.label, client.spec.api_host, json.dumps(tokens)
-            )
+            secret_text = json.dumps(tokens)
+            try:
+                source_id = self._insert(
+                    provider, client.spec.label, client.spec.api_host, secret_text
+                )
+            except CalendarInputError:
+                # Revoking one token ends all of that Google account's tokens for this app, which
+                # would break a connection the user already has to the same account.
+                if provider == GOOGLE and not any(s.kind == GOOGLE for s in self.sources()):
+                    self._revoke_google(secret_text)
+                raise
             self._record(source_id, "ok", "Connected (read-only).")
         log.info("%s connected (read-only)", client.spec.label)
         return self.get(source_id)

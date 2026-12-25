@@ -417,6 +417,8 @@ changes.</p></div>
             url = await run_in_threadpool(
                 user.start_oauth, provider, self.redirect_uri(request, provider)
             )
+        except CalendarInputError as e:
+            return await self._fail(request, user, str(e), 422)
         except OAuthError as e:
             return await self._fail(request, user, str(e), 400)
         return self._redirect(url)
@@ -443,6 +445,8 @@ changes.</p></div>
                 "expired, so nothing was connected. Start again with the Connect button.",
                 400,
             )
+        except CalendarInputError as e:
+            return await self._fail(request, user, str(e), 422)
         except OAuthError as e:
             return await self._fail(request, user, str(e), 502)
         if source is None:
