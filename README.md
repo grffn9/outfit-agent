@@ -131,7 +131,8 @@ uv run outfit history
 Run it automatically: `uv run outfit schedule --time 06:30` prints the one command to add a
 daily task for your OS (Windows Task Scheduler, macOS launchd, or cron). Nothing is installed
 for you. The macOS and cron versions carry your current `PATH`, so the job can find the LLM CLIs;
-run `schedule` from the shell where `copilot`/`agy`/`claude` work. Add `--notify` (already
+run `schedule` from the shell where `copilot`/`agy`/`claude` work. They also log to `schedule.log`
+in your data folder. Add `--notify` (already
 in the printed command) and set `OUTFIT_NTFY_TOPIC` to get the outfit on your phone through the
 free [ntfy](https://ntfy.sh) app. The push leaves out calendar details, because anyone who knows
 the topic name can read it.
