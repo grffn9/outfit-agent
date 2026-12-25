@@ -1,9 +1,10 @@
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 
 from outfit_agent import intake
+from outfit_agent.events import Event
 from outfit_agent.intake import add_item, merge_update, propose, save_photos, update_item
 from outfit_agent.items import ItemError
 from outfit_agent.llm import LLMError, check_images
@@ -52,6 +53,48 @@ def test_trip_prompt_has_each_day_and_the_plans(stocked):
     assert plan.source == "copilot"
     prompt = chain.prompts[0]
     assert "Sat 2026-12-19" in prompt and "ski Saturday" in prompt and "Carry-on" in prompt
+
+
+def event_days(start, end) -> list[int]:
+    t = trip(events=[Event("Party", start, end)])  # December 18 to 21
+    return [d.day for d in t.dates() if t.events_on(d)]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "days"),
+    [
+        (datetime(2026, 12, 17, 17), datetime(2026, 12, 20, 12), [18, 19, 20]),
+        (datetime(2026, 12, 19, 9), datetime(2026, 12, 23, 9), [19, 20, 21]),
+        (datetime(2026, 12, 18, 17), datetime(2026, 12, 20, 0), [18, 19]),  # ends at midnight
+        (datetime(2026, 12, 18, 21), datetime(2026, 12, 19, 6), [18]),  # a late night's tail
+        (datetime(2026, 12, 18, 21), datetime(2026, 12, 19, 6, 1), [18, 19]),
+        (datetime(2026, 12, 17, 21), datetime(2026, 12, 18, 2), []),
+        (datetime(2026, 12, 19, 1), datetime(2026, 12, 19, 3), [19]),  # short, but not a tail
+        (datetime(2026, 12, 19, 9), None, [19]),
+        (date(2026, 12, 17), date(2026, 12, 20), [18, 19]),  # all-day ends are exclusive
+    ],
+)
+def test_trip_event_counts_on_every_day_it_covers(start, end, days):
+    assert event_days(start, end) == days
+
+
+def test_offline_trip_plans_every_day_of_a_multi_day_event(stocked):
+    wedding = Event("Wedding", datetime(2026, 12, 17, 17), datetime(2026, 12, 20, 12))
+    free = plan_trip(trip(), stocked.items(), [], None)
+    plan = plan_trip(trip(events=[wedding]), stocked.items(), [], None)
+    changed = [a.day for a, b in zip(plan.days, free.days, strict=True) if a.note != b.note]
+    assert changed[:3] == ["2026-12-18", "2026-12-19", "2026-12-20"]
+
+
+def test_trip_prompt_dates_a_multi_day_event(stocked):
+    wedding = Event("Wedding", datetime(2026, 12, 17, 17), datetime(2026, 12, 20, 12))
+    brunch = Event("Brunch", datetime(2026, 12, 21, 10), datetime(2026, 12, 21, 12))
+    chain = FakeChain({"pack": ["TOP-001"]}, name="copilot")
+    plan_trip(trip(events=[wedding, brunch]), stocked.items(), [], chain)
+    lines = chain.prompts[0].splitlines()
+    dated = [ln for ln in lines if "Wedding (runs 2026-12-17 to 2026-12-20)" in ln]
+    assert [ln[:16] for ln in dated] == ["- Fri 2026-12-18", "- Sat 2026-12-19", "- Sun 2026-12-20"]
+    assert any(ln.endswith("10:00-12:00 Brunch") for ln in lines)
 
 
 def test_offline_trip_rewears_bottoms_and_shoes(stocked):

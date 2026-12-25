@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from .db import Outfit
 from .events import Event
@@ -19,6 +19,9 @@ from .recommend import (
     rules_outfit,
 )
 from .weather import DayWeather, unit_note
+
+# A late event's tail this short doesn't count for the next day; `events.parse_events` drops it too.
+LATE_TAIL = timedelta(hours=6)
 
 
 @dataclass
@@ -67,7 +70,20 @@ class Trip:
                     out.append(e)
             elif start == day:
                 out.append(e)
+            elif start < day and not e.all_day and isinstance(e.end, datetime):
+                # The end is in the user's timezone already, so its clock time is what counts.
+                if e.end.replace(tzinfo=None) - datetime.combine(day, time()) > LATE_TAIL:
+                    out.append(e)
         return out
+
+
+def _event_line(event: Event) -> str:
+    """The event for the prompt, with its dates when its clock times span several days."""
+    if isinstance(event.start, datetime) and isinstance(event.end, datetime):
+        first, last = event.start.date(), event.end.date()
+        if first != last:
+            return f"{event.line()} (runs {first.isoformat()} to {last.isoformat()})"
+    return event.line()
 
 
 ANSWER_SHAPE = (
@@ -82,7 +98,7 @@ def trip_prompt(trip: Trip, items: list[Item], history: list[Outfit]) -> str:
     lines = []
     for d in trip.dates():
         w = weather.get(d.isoformat())
-        events = "; ".join(e.line() for e in trip.events_on(d))
+        events = "; ".join(_event_line(e) for e in trip.events_on(d))
         lines.append(
             f"- {d.strftime('%a %Y-%m-%d')}: {w.line() if w else 'weather unknown'}"
             + (f" | calendar: {events}" if events else "")
