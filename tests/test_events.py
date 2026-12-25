@@ -239,3 +239,13 @@ def test_a_runaway_timezone_does_not_reach_a_later_feed(monkeypatch):
 def test_ordinary_custom_timezones_are_kept(tzid, standard, first):
     found = events.parse_events(zoned(tzid, standard, first), *TUESDAY, UTC)
     assert [e.when() for e in found] == ["11:00-12:00"]
+
+
+def test_each_feed_uses_its_own_definition_of_a_shared_custom_timezone():
+    """Two feeds both call their zone "Custom": one at UTC-1, one at UTC-5. Each 10:00 class must
+    land at that feed's own offset, whichever was parsed first."""
+    rule = "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11"
+    west = events.parse_events(zoned("Custom", rule, offset="-0100"), *TUESDAY, UTC)
+    east = events.parse_events(zoned("Custom", rule, offset="-0500"), *TUESDAY, UTC)
+    assert [e.start for e in west] == [datetime(2026, 11, 24, 11, 0, tzinfo=UTC)]
+    assert [e.start for e in east] == [datetime(2026, 11, 24, 15, 0, tzinfo=UTC)]

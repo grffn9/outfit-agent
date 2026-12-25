@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
@@ -12,8 +13,14 @@ from pathlib import Path
 import icalendar
 import recurring_ical_events
 from icalendar.parser.ical.calendar import CalendarIcalParser
+from icalendar.timezone import tzp
 
 from . import http
+
+# icalendar keeps each custom timezone for the whole process, by TZID, and the first one wins.
+# So every parse starts with that cache emptied, and parsing plus expansion hold one lock: two
+# feeds parsed at once (web app) can't read each other's VTIMEZONE definitions.
+_ZONES = threading.RLock()
 
 
 @dataclass
@@ -120,8 +127,8 @@ def _check_zone(zone: icalendar.Component) -> None:
 
 class _Parser(CalendarIcalParser):
     def handle_end_component(self, vals: str) -> None:
-        # Checked here, not after parsing: icalendar keeps each timezone it finishes for the whole
-        # process, by TZID, and uses it for every later feed.
+        # Checked here, not after parsing: icalendar caches each timezone it finishes, so a runaway
+        # one must be refused before it is built.
         if vals.upper() == "VTIMEZONE" and self.component is not None:
             _check_zone(self.component)
         super().handle_end_component(vals)
@@ -135,8 +142,11 @@ class _Calendar(icalendar.Calendar):
 
 def parse_calendar(ics_text: str) -> icalendar.Component:
     """The calendar in untrusted ICS text; use this, never icalendar's own `from_ical`. Raises
-    ValueError for a runaway timezone, or whatever icalendar raises for bad text."""
-    return _Calendar.from_ical(ics_text)
+    ValueError for a runaway timezone, or whatever icalendar raises for bad text. Its timezones
+    are only valid until the next parse, so expand its events with `parse_events`."""
+    with _ZONES:
+        tzp.use_default()  # the public way to empty icalendar's custom-timezone cache
+        return _Calendar.from_ical(ics_text)
 
 
 def parse_events(ics_text: str, start: date, end: date, tz: tzinfo | None = None) -> list[Event]:
@@ -144,15 +154,16 @@ def parse_events(ics_text: str, start: date, end: date, tz: tzinfo | None = None
     classes) expanded. Zero-length timed events (Canvas assignment due times, reminders) and
     the tail of last night's late events are skipped, and so are events with no single start or
     a repeat rule too costly to expand. Any other failure, including a runaway timezone rule, is
-    a CalendarError."""
-    try:
-        cal = parse_calendar(ics_text.lstrip("\ufeff"))  # drop a UTF-8 BOM
-    except Exception as e:  # feeds are untrusted and the parser's failures are open-ended
-        raise CalendarError(f"not a valid calendar file: {e}") from e
-    try:
-        return _expand(cal, start, end, tz)
-    except Exception as e:  # same for the expander: KeyError, OverflowError, ...
-        raise CalendarError(f"could not read the calendar's events: {e}") from e
+    a CalendarError. The feed's own VTIMEZONEs are used, whatever was parsed before it."""
+    with _ZONES:
+        try:
+            cal = parse_calendar(ics_text.lstrip("\ufeff"))  # drop a UTF-8 BOM
+        except Exception as e:  # feeds are untrusted and the parser's failures are open-ended
+            raise CalendarError(f"not a valid calendar file: {e}") from e
+        try:
+            return _expand(cal, start, end, tz)
+        except Exception as e:  # same for the expander: KeyError, OverflowError, ...
+            raise CalendarError(f"could not read the calendar's events: {e}") from e
 
 
 def _expand(cal: icalendar.Component, start: date, end: date, tz: tzinfo | None) -> list[Event]:
