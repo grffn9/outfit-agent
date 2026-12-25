@@ -173,6 +173,8 @@ uv run outfit serve
 Open the printed address on a phone on the same network and sign in with the token. Send photos
 of the item or its tags and/or a description, wait for the model (usually 30-40 seconds, with a
 progress page), then add it, fix any field first, update the existing item it matched, or cancel.
+On an update, fields you change replace the item's own, even when you untick or empty them; notes
+are added after the old ones, and emptying the note just adds nothing.
 If no model answers, you can type the item in and keep the photos.
 
 The page listens only on a private address (use `--host` to pick one, such as a Tailscale address,
