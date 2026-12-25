@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import sqlite3
 import struct
 import threading
+import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
@@ -401,6 +403,40 @@ def test_discarding_a_proposal_removes_the_upload(client, rsa_key, providers, da
     )
     assert stale.status_code == 422 and "expired" in stale.text
     assert UserCloset(_storage(data_dir)).entries() == []
+
+
+def test_an_upload_removes_pending_photos_older_than_a_day(client, rsa_key, data_dir):
+    alice = as_user(rsa_key)
+    photo = ("a.jpg", JPEG, "image/jpeg")
+    (old,) = _pending(_upload(client, alice, photo).text)
+    (fresh,) = _pending(_upload(client, alice, photo).text)
+    pending_dir = _storage(data_dir).photos_dir / "pending"
+    for name, hours in ((old, 25), (fresh, 23)):
+        then = time.time() - hours * 3600
+        os.utime(pending_dir / name, (then, then))
+
+    (new,) = _pending(_upload(client, alice, photo).text)
+    assert {path.name for path in pending_dir.iterdir()} == {fresh, new}
+    assert client.get(f"/closet/pending/{old}", headers=alice).status_code == 404
+    assert client.get(f"/closet/pending/{fresh}", headers=alice).status_code == 200
+
+
+def test_review_links_to_the_item_a_proposal_matches(client, rsa_key, providers, data_dir):
+    _save_key(data_dir, "openai", OPENAI_KEY)
+    alice = as_user(rsa_key)
+    _add(client, alice, name="Grey hoodie", category="layer")
+    owned = _add(client, alice, name="Blue fleece", category="layer")
+    photo = ("a.jpg", JPEG, "image/jpeg")
+    note = "This may already be in your closet"
+
+    providers.answer = {**PROPOSAL, "match_id": "lyr-002", "match_reason": "same <logo>"}
+    page = _upload(client, alice, photo).text
+    assert f'{note}: <a href="{owned}">LYR-002</a> (same &lt;logo&gt;).' in page
+    assert "Blue fleece" in client.get(owned, headers=alice).text
+
+    providers.answer = {**PROPOSAL, "match_id": "LYR-404"}  # not in this closet
+    page = _upload(client, alice, photo).text
+    assert 'value="Navy Patagonia fleece"' in page and note not in page
 
 
 @pytest.mark.parametrize(
