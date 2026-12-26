@@ -17,6 +17,9 @@ from icalendar.parser.ical.calendar import CalendarIcalParser
 
 from . import http
 
+# Control characters break a CLI's arguments (NUL) or a terminal (escape codes).
+_BLANKS = re.compile(r"[\s\x00-\x1f\x7f-\x9f]+")
+
 
 @dataclass
 class Event:
@@ -24,6 +27,10 @@ class Event:
     start: datetime | date
     end: datetime | date | None
     location: str = ""
+
+    def __post_init__(self) -> None:
+        self.title = _BLANKS.sub(" ", self.title).strip()
+        self.location = _BLANKS.sub(" ", self.location).strip()
 
     @property
     def all_day(self) -> bool:
@@ -220,8 +227,8 @@ def _expand(cal: icalendar.Component, start: date, end: date, tz: tzinfo | None)
         if isinstance(begin, datetime) and isinstance(finish, datetime):
             if over_by_morning(begin, finish, start):
                 continue
-        title = re.sub(r"\s+", " ", str(comp.get("SUMMARY", "") or "(no title)")).strip()
-        location = re.sub(r"\s+", " ", str(comp.get("LOCATION", "") or "")).strip()
+        title = str(comp.get("SUMMARY", "") or "(no title)")
+        location = str(comp.get("LOCATION", "") or "")
         events.append(Event(title=title, start=begin, end=finish, location=location))
     return sorted(events, key=_sort_key)
 

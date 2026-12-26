@@ -354,6 +354,8 @@ class Backend:
                 raise LLMError(f"{self.name} timed out after {self.timeout}s") from e
             except OSError as e:
                 raise LLMError(f"{self.name} could not start: {e}") from e
+            except ValueError as e:  # e.g. a NUL in an argument; the text may quote the prompt
+                raise LLMError(f"{self.name} could not start: unusable characters") from e
         if code != 0:
             err = (stderr.strip() or stdout.strip())[:300]
             raise LLMError(f"{self.name} exited {code}: {err}")

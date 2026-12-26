@@ -21,6 +21,18 @@ def test_weekly_class_gym_and_no_deadlines_on_a_tuesday():
     # "HW 5 due" (a zero-length Canvas-style deadline) is not something to dress for.
 
 
+def test_control_characters_in_titles_and_locations_become_spaces():
+    text = ICS.replace("CS 2102 Lecture", "CS\x002102\x1b\x07Lecture\x7f")
+    text = text.replace("Science Hall 120", "Science\x00Hall\x85120")
+    lecture = events.parse_events(text, date(2026, 11, 24), date(2026, 11, 25))[0]
+    assert (lecture.title, lecture.location) == ("CS 2102 Lecture", "Science Hall 120")
+
+
+def test_events_from_any_source_have_no_control_characters():
+    event = events.Event("Team\x00lunch\n", date(2026, 11, 24), None, "Cafe\x1b 9")
+    assert (event.title, event.location) == ("Team lunch", "Cafe 9")
+
+
 def test_excluded_class_and_all_day_events():
     found = events.parse_events(ICS, date(2026, 11, 26), date(2026, 11, 27))
     assert [(e.title, e.all_day) for e in found] == [("Thanksgiving Break", True)]
