@@ -340,6 +340,15 @@ def test_model_output_is_checked_with_clean_fields(client, rsa_key, data_dir):
     assert len(_pending(res.text)) == 1
 
 
+def test_a_broken_emoji_in_the_answer_still_shows_the_review(client, rsa_key, providers, data_dir):
+    _save_key(data_dir, "openai", OPENAI_KEY)
+    broken = {"brand": "Acme\ud83d", "tag_text": "ACME \udc00M", "unsure": ["size\ud83d"]}
+    providers.answer = {**PROPOSAL, **broken}
+    res = _upload(client, as_user(rsa_key), ("a.jpg", JPEG, "image/jpeg"))
+    assert res.status_code == 200
+    assert 'value="Acme"' in res.text and "unsure about: size" in res.text
+
+
 def test_failed_model_falls_back_to_manual_fields_with_the_photo(
     client, rsa_key, providers, data_dir
 ):

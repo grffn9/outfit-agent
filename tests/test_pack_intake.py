@@ -174,6 +174,27 @@ def test_intake_retries_an_infinite_level():
     assert "warmth must be a number from 1 to 5" in chain.prompts[1]
 
 
+def test_intake_drops_lone_surrogates_anywhere_in_an_answer(stocked):
+    half = "\ud83d"  # half of an emoji's escape pair, which no page or database can encode
+    chain = FakeChain(
+        {
+            "name": f"Red {half}scarf",
+            "category": "accessory",
+            "colors": [f"red{half}"],
+            "brand": f"Ac{half}me \U0001f9e3",
+            "tag_text": f"ACME{half}\n100% wool",
+            "unsure": [f"size{half}", half],
+            "match_id": "ACC-001",
+            "match_reason": f"same{half} tag",
+        }
+    )
+    prop = propose([], "red scarf", stocked.items(None), chain)
+    assert (prop.fields["name"], prop.fields["colors"]) == ("Red scarf", ["red"])
+    assert prop.fields["brand"] == "Acme \U0001f9e3"  # a whole emoji stays
+    assert (prop.tag_text, prop.unsure) == ("ACME\n100% wool", ["size"])
+    assert (prop.match_id, prop.match_reason) == ("ACC-001", "same tag")
+
+
 def test_photo_checks_and_saving(tmp_path):
     heic, jpg = tmp_path / "IMG_1.HEIC", tmp_path / "IMG 2.JPG"
     heic.write_bytes(b"x")
