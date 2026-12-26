@@ -212,7 +212,13 @@ store's own search, and a link to any other site is never shown.</p></div>
 </form>
 </section>"""
 
-    def _judge_form(self, token: str, session: Session, error: ShopInputError | None) -> str:
+    def _judge_form(
+        self,
+        token: str,
+        session: Session,
+        error: ShopInputError | None,
+        values: Mapping[str, str],
+    ) -> str:
         find_attr, find_err = self._field_error(error, "find")
         price_attr, price_err = self._field_error(error, "price")
         photo_attr, photo_err = self._field_error(error, "photo")
@@ -226,11 +232,11 @@ have left.</p></div>
 {self._csrf(token)}
 <label for="find-text">What did you find?</label>
 <input id="find-text" name="find" type="text" maxlength="{MAX_FIND}"
- placeholder="e.g. navy chore coat"{find_attr}>
+ placeholder="e.g. navy chore coat" value="{_e(values.get("find", ""))}"{find_attr}>
 {find_err}
 <label for="find-price">Price</label>
 <input id="find-price" name="price" type="text" inputmode="decimal" maxlength="20"
- placeholder="e.g. 68"{price_attr}>
+ placeholder="e.g. 68" value="{_e(values.get("price", ""))}"{price_attr}>
 {price_err}
 <label for="find-photo">Photo of it or its tag (optional; JPEG, PNG or WebP)</label>
 <input id="find-photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp"
@@ -431,6 +437,7 @@ have left.</p></div>
         *,
         latest: str = "",
         error: ShopInputError | None = None,
+        values: Mapping[str, str] | None = None,
         status_code: int = 200,
     ) -> Response:
         token = self._token(request)
@@ -450,7 +457,7 @@ have left.</p></div>
                 pass
         parts.append(self._budget_card(session))
         if session.mode == "in-person":
-            parts.append(self._judge_form(token, session, error))
+            parts.append(self._judge_form(token, session, error, values or {}))
         parts.append(self._plan_card(session, items))
         if session.mode == "in-person":
             parts.append(self._finds_card(token, session, items, shown))
@@ -612,14 +619,21 @@ have left.</p></div>
                 upload_error = ShopInputError(e.message, "photo", e.status)
         if upload_error is not None:
             return self._render_session(
-                request, session, items, error=upload_error, status_code=upload_error.status
+                request,
+                session,
+                items,
+                error=upload_error,
+                values=raw,
+                status_code=upload_error.status,
             )
         try:
             session, find = await run_in_threadpool(shopping.judge, ref, raw, photos)
         except ShopNotFoundError:
             return not_found()
         except ShopInputError as e:
-            return self._render_session(request, session, items, error=e, status_code=e.status)
+            return self._render_session(
+                request, session, items, error=e, values=raw, status_code=e.status
+            )
         return self._redirect(f"/shop/sessions/{session.ref}?find={find.ref}#verdict")
 
     async def _bought(self, request: Request, bought: bool) -> Response:

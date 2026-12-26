@@ -48,7 +48,7 @@ class HomePage:
         identity = identity_of(request)
         store = self.pages.storage.for_user(identity)
         outfits = self.outfits.for_user(identity)
-        coming = [t for t in self.trips.for_user(identity).trips() if t.end >= today]
+        coming = [t for t in self.trips.for_user(identity).trips(limit=None) if t.end >= today]
         return Overview(
             entry=outfits.for_day(today),
             items=outfits.items_by_id(),

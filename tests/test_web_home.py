@@ -125,3 +125,38 @@ def test_picker_offers_wearable_items_only(client, rsa_key, data_dir):  # noqa: 
 )
 def test_greeting(hour, text):
     assert _greeting(hour) == f"Good {text}"
+
+
+def test_home_names_the_soonest_of_many_trips(client, rsa_key, data_dir):  # noqa: F811
+    _seed(data_dir)
+    alice = as_user(rsa_key)
+    start = _today() + timedelta(days=20)
+    form = {"destination": "Soonest", "start": start.isoformat(), "end": start.isoformat()}
+    assert _post(client, alice, "/trips", form).status_code == 303
+    with _outfits(data_dir)._db() as closet:
+        columns = [r[1] for r in closet.conn.execute("PRAGMA table_info(web_trips)")]
+        swaps = {
+            "ref": "lower(hex(randomblob(8)))",
+            "destination": "'Later'",
+            "start_day": f"'{(start + timedelta(days=5)).isoformat()}'",
+            "end_day": f"'{(start + timedelta(days=5)).isoformat()}'",
+        }
+        values = ", ".join(swaps.get(c, c) for c in columns)
+        for _ in range(50):
+            closet.conn.execute(
+                f"INSERT INTO web_trips ({', '.join(columns)}) SELECT {values} FROM web_trips "
+                "WHERE destination = 'Soonest'"
+            )
+        closet.conn.commit()
+    page = client.get("/", headers=alice).text
+    assert "Soonest" in page and "Later" not in page
+
+
+@pytest.mark.parametrize("day", ["", "2999-01-01"])
+def test_a_refused_log_keeps_what_was_typed_and_ticked(client, rsa_key, data_dir, day):  # noqa: F811
+    _seed(data_dir)
+    form = {"date": day or _today().isoformat(), "item": ["TOP-001"], "names": 'my "lucky" kilt'}
+    res = _post(client, as_user(rsa_key), "/today/worn", form)
+    assert res.status_code == 422
+    assert 'value="my &quot;lucky&quot; kilt"' in res.text
+    assert 'value="TOP-001" checked' in res.text
