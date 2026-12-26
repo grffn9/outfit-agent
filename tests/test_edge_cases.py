@@ -171,6 +171,39 @@ def test_timeout_kills_the_cli():
     assert time.monotonic() - began < 15
 
 
+def run_with_env(monkeypatch, tmp_path, env):
+    """The names of the variables a CLI child sees when the app's environment is `env`."""
+    base = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+    monkeypatch.setattr(os, "environ", {**base, **env})
+    show = "import os; print(*sorted(os.environ))"
+    code, out, _ = llm.run_command([sys.executable, "-c", show], None, 60, str(tmp_path))
+    assert code == 0
+    return set(out.split())
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AI_PROFILE_TOKEN",
+        "SHARED_AI_TOKEN",
+        "APP_SECRET_KEY",
+        "TUNNEL_TOKEN",
+        "GOOGLE_CLIENT_SECRET",
+        "MICROSOFT_CLIENT_SECRET",
+        "OUTFIT_CALENDARS",
+        "OUTFIT_SERVE_TOKEN",
+        "OUTFIT_NTFY_TOPIC",
+    ],
+)
+def test_clis_never_see_the_app_secrets(monkeypatch, tmp_path, name):
+    assert name not in run_with_env(monkeypatch, tmp_path, {name: "made-up"})
+
+
+def test_clis_keep_exported_api_keys_and_unrelated_variables(monkeypatch, tmp_path):
+    kept = {"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLIENT_ID", "GH_TOKEN", "OUTFIT_ZIP"}
+    assert kept <= run_with_env(monkeypatch, tmp_path, dict.fromkeys(kept, "made-up"))
+
+
 def test_claude_gets_absolute_image_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(llm.shutil, "which", lambda name: name)
     cmd, prompt = llm.Backend("claude").command("hi", [Path("image1.jpg")], tmp_path)

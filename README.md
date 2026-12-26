@@ -69,6 +69,7 @@ to your provider account. `outfit check` shows `key set` or `key missing` withou
 Photos go to the provider as base64. Anthropic takes up to 10 MB per encoded image, Gemini up to
 20 MB per request and no GIFs; a photo over the limit skips that backend. Keys in `.env` are not
 passed to the CLIs, so `claude` keeps using your login. A key exported in your shell still is.
+The app's own secrets (calendar links, tokens, OAuth client secrets and the ntfy topic) never are.
 
 ### Calendars
 

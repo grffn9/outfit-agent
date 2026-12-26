@@ -210,7 +210,27 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-SERVICE_TOKENS = ("AI_PROFILE_TOKEN", "SHARED_AI_TOKEN")
+# The app's own secrets, which may be in the same .env; no CLI needs them. Model API keys aren't
+# here: the ones in .env are never exported, and one exported in the shell is meant for the CLIs.
+SERVICE_TOKENS = (
+    "AI_PROFILE_TOKEN",
+    "SHARED_AI_TOKEN",
+    "APP_SECRET_KEY",
+    "TUNNEL_TOKEN",
+    "OUTFIT_CALENDARS",
+    "OUTFIT_SERVE_TOKEN",
+    "OUTFIT_NTFY_TOPIC",
+)
+SECRET_SUFFIX = "_CLIENT_SECRET"  # the calendar OAuth clients
+
+
+def _cli_env() -> dict[str, str]:
+    """The environment for a CLI: everything but the app's own secrets."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in SERVICE_TOKENS and not k.endswith(SECRET_SUFFIX)
+    }
 
 
 def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tuple[int, str, str]:
@@ -225,8 +245,7 @@ def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tu
         encoding="utf-8",
         errors="replace",
         cwd=cwd,
-        # The web app's service tokens may be in the same .env; no CLI needs them.
-        env={k: v for k, v in os.environ.items() if k not in SERVICE_TOKENS},
+        env=_cli_env(),
         start_new_session=os.name != "nt",
     )
     try:
