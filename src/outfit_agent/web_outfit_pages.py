@@ -276,7 +276,12 @@ class OutfitPages:
         return "".join(parts)
 
     def _worn_form(
-        self, token: str, day: date, items: Sequence[Item], selected: Sequence[str]
+        self,
+        token: str,
+        day: date,
+        items: Sequence[Item],
+        selected: Sequence[str] = (),
+        names: str = "",
     ) -> str:
         return f"""<form method="post" action="/today/worn">
 {self._csrf(token)}
@@ -285,7 +290,7 @@ class OutfitPages:
 <div role="group" aria-labelledby="worn-label">{self._picker("worn", items, selected)}</div>
 <label for="worn-items">Or type item names or IDs</label>
 <input id="worn-items" name="names" type="text" maxlength="600"
- placeholder="e.g. oxford, chinos, SHO-001">
+ placeholder="e.g. oxford, chinos, SHO-001" value="{_e(names)}">
 <div class="actions"><button type="submit">Log what I actually wore</button></div>
 </form>"""
 
@@ -293,7 +298,7 @@ class OutfitPages:
         return f"""<details class="card">
 <summary><h2>Wore something else?</h2>
 <span class="muted">Log what you had on instead, so the next picks know.</span></summary>
-<div class="fold">{self._worn_form(token, day, items, ())}</div>
+<div class="fold">{self._worn_form(token, day, items)}</div>
 </details>"""
 
     def _day_form(self, token: str, day: date, today: date) -> str:
@@ -548,6 +553,7 @@ class OutfitPages:
         *,
         error: str = "",
         selected: Sequence[str] = (),
+        names: str = "",
         status_code: int = 200,
     ) -> Response:
         token = self._token(request)
@@ -557,7 +563,7 @@ class OutfitPages:
                 '<section class="card" aria-labelledby="log"><div class="card-head">'
                 '<h2 id="log">What did you wear?</h2><p class="muted">It replaces this day\'s '
                 "outfit in your history, so the next picks know what you wore.</p></div>"
-                f"{self._worn_form(token, day, wearable, selected)}</section>"
+                f"{self._worn_form(token, day, wearable, selected, names)}</section>"
             )
         else:
             form = (
@@ -591,13 +597,25 @@ class OutfitPages:
             day = parse_day(raw_date, context.today())
         except OutfitError as e:
             return await self._render_log(
-                request, user, context.today(), error=e.message, status_code=e.status
+                request,
+                user,
+                context.today(),
+                error=e.message,
+                selected=ids,
+                names=names,
+                status_code=e.status,
             )
         try:
             await run_in_threadpool(user.log_worn, day, ids, names)
         except OutfitError as e:
             return await self._render_log(
-                request, user, day, error=e.message, selected=ids, status_code=e.status
+                request,
+                user,
+                day,
+                error=e.message,
+                selected=ids,
+                names=names,
+                status_code=e.status,
             )
         return self._redirect(self._day_url(day, "logged"))
 

@@ -804,6 +804,8 @@ class UserStorage:
                 discovered_models = "[]"
                 checked_at = ""
             elif new_provider != row["provider"]:
+                if all(p.id != row["provider"] for p in self.catalog.providers):
+                    raise KeyValidationError("Enter a new API key for this provider.")
                 last_status = ""
                 last_message = ""
                 discovered_models = "[]"

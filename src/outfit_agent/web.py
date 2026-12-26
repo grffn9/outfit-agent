@@ -46,8 +46,10 @@ from .csrf import CSRFGuard, CSRFTokens
 from .secrets_box import SecretBox, SecretError, SecretRedactingFilter
 from .theme import APP_CSS, APP_CSS_VERSION, FONTS, MARK, PLAIN_CSS, STATIC
 from .web_ai import (
+    UNSUPPORTED_PROVIDER,
     HttpGetFn,
     ProviderCatalog,
+    ProviderSpec,
     check_provider_key,
     key_format_warning,
     load_catalog,
@@ -439,8 +441,17 @@ class Pages:
         items = "".join(f'<option value="{_e(m)}">' for m in options)
         return f'<datalist id="model-choices">{items}</datalist>'
 
+    def _spec(self, provider: str) -> ProviderSpec | None:
+        """A saved key's provider, or None once the catalog no longer has it."""
+        try:
+            return self.catalog.get(provider)
+        except ValueError:
+            return None
+
     def _provider_options(self, selected: str = "") -> str:
         parts = []
+        if selected and all(p.id != selected for p in self.catalog.providers):
+            parts.append('<option value="" selected disabled>Choose a provider</option>')
         for p in self.catalog.providers:
             sel = " selected" if p.id == selected else ""
             parts.append(f'<option value="{_e(p.id)}"{sel}>{_e(p.label)}</option>')
@@ -467,8 +478,11 @@ class Pages:
             cards: list[str] = []
             total = len(keys)
             for idx, item in enumerate(keys):
-                spec = self.catalog.get(item.provider)
-                model_label = item.model or spec.default_model or "Provider default"
+                spec = self._spec(item.provider)
+                label = spec.label if spec else item.provider
+                model_label = (
+                    item.model or (spec.default_model if spec else "") or "Provider default"
+                )
                 if item.readable:
                     badge = self._status_badge(item.last_status)
                     key_text = f"<code>{_e(item.masked_key)}</code>"
@@ -477,7 +491,11 @@ class Pages:
                         f'<form method="post" action="/keys/{_e(item.id)}/test">'
                         f'<input type="hidden" name="{CSRF_FIELD}" value="{_e(token)}">'
                         '<button type="submit" class="secondary">Test</button></form>'
+                        if spec
+                        else ""
                     )
+                    if spec is None:
+                        detail = UNSUPPORTED_PROVIDER
                 else:
                     badge = self._status_badge("unreadable")
                     key_text = "can't be read"
@@ -503,7 +521,7 @@ class Pages:
                 cards.append(
                     f'<li class="key-item">'
                     f'<div class="key-head">'
-                    f"<strong>#{idx + 1} · {_e(spec.label)}</strong>"
+                    f"<strong>#{idx + 1} · {_e(label)}</strong>"
                     f"{badge}"
                     f"</div>"
                     f'<p class="muted">Model: <code>{_e(model_label)}</code> · '
@@ -906,7 +924,7 @@ the server.</p>
                 "Replace it or remove it.</p>"
             )
         if notice == "tested" and match:
-            spec = self.catalog.get(match.provider)
+            spec = self._spec(match.provider)
             css_cls = (
                 "ok"
                 if match.last_status == "accepted"
@@ -915,7 +933,8 @@ the server.</p>
             role = "alert" if match.last_status == "refused" else "status"
             return (
                 f'<p class="card {css_cls}" role="{role}">'
-                f"<strong>{_e(spec.label)}:</strong> {_e(match.last_message)}</p>"
+                f"<strong>{_e(spec.label if spec else match.provider)}:</strong> "
+                f"{_e(match.last_message)}</p>"
             )
         return ""
 
@@ -980,14 +999,20 @@ the server.</p>
     ) -> HTMLResponse:
         identity = identity_of(request)
         token = self.tokens.issue(identity)
-        spec = self.catalog.get(item.provider)
-        default_hint = f" ({_e(spec.default_model)})" if spec.default_model else ""
+        spec = self._spec(item.provider)
+        label = spec.label if spec else item.provider
+        default_hint = f" ({_e(spec.default_model)})" if spec and spec.default_model else ""
         pos_options = "".join(
             f'<option value="{n}"{" selected" if n == item.position else ""}>#{n}</option>'
             for n in range(1, max(1, len(keys)) + 1)
         )
-        if item.readable:
+        if spec is None:
+            current = _e(UNSUPPORTED_PROVIDER)
+        elif item.readable:
             current = f"Current key: <code>{_e(item.masked_key)}</code>"
+        else:
+            current = _e(UNREADABLE_KEY)
+        if spec and item.readable:
             key_label = "Replace API key (optional)"
             key_attrs = 'placeholder="Leave blank to keep existing encrypted key"'
             test_form = f"""<form method="post" action="/keys/{_e(item.id)}/test">
@@ -996,12 +1021,11 @@ the server.</p>
 </form>
 """
         else:
-            current = _e(UNREADABLE_KEY)
             key_label = "New API key"
             key_attrs = 'required placeholder="Paste your personal API key"'
             test_form = ""
         body = f"""<a class="crumb" href="/keys">Back to AI keys</a>
-<h1>Edit {_e(spec.label)} key</h1>
+<h1>Edit {_e(label)} key</h1>
 {error_html}
 <section class="card" aria-labelledby="edit-key">
 <div class="card-head"><h2 id="edit-key">Key details</h2>
@@ -1036,9 +1060,7 @@ the server.</p>
 </div>
 </section>
 """
-        return self.render(
-            request, f"Edit {spec.label} key", body, token=token, status_code=status_code
-        )
+        return self.render(request, f"Edit {label} key", body, token=token, status_code=status_code)
 
     async def keys_update(self, request: Request) -> Response:
         identity = identity_of(request)

@@ -465,6 +465,9 @@ def parse_provider_models(provider_id: str, body: bytes) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+UNSUPPORTED_PROVIDER = "This provider is no longer supported. Remove the key, or replace it."
+
+
 @dataclass(frozen=True)
 class KeyCheckResult:
     status: str  # "accepted" | "refused" | "unchecked"
@@ -482,7 +485,10 @@ def check_provider_key(
 ) -> KeyCheckResult:
     """Verify one user's decrypted key with its provider without using host secrets or CLIs."""
     cat = catalog or load_catalog()
-    provider = cat.get(provider_id)
+    try:
+        provider = cat.get(provider_id)
+    except ValueError:
+        return KeyCheckResult(status="unchecked", message=UNSUPPORTED_PROVIDER)
     cleaned = (api_key or "").strip()
     if not cleaned:
         return KeyCheckResult(status="refused", message=f"{provider.label} key is empty.")

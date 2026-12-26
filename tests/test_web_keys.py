@@ -30,6 +30,7 @@ from outfit_agent.secrets_box import (
     redact_text,
 )
 from outfit_agent.web_ai import (
+    ProviderCatalog,
     check_provider_key,
     default_http_get,
     key_format_warning,
@@ -916,3 +917,32 @@ def test_stylesheet_uses_accessible_light_warning_color_and_keeps_dark_override(
     assert css.status_code == 200
     assert "--warn: #855000;" in css.text
     assert "--warn: #e5ae55;" in css.text
+
+
+def test_a_key_whose_provider_left_the_catalog_can_be_seen_and_removed(tmp_path):
+    full = load_catalog(Path("/nonexistent-model-backends"))
+    fewer = ProviderCatalog([p for p in full.providers if p.id != "gemini"])
+    rsa = Key("k1")
+    client, fake_http, data_dir = _make_client(tmp_path, rsa, catalog=fewer)
+    headers = {**as_user(rsa, ALICE), "Origin": ORIGIN}
+    old = _user_store(data_dir).add_key("gemini", "AIza-old-two-1234567890")
+
+    page = client.get("/keys", headers=headers)
+    assert page.status_code == 200 and "gemini" in page.text
+    assert f'action="/keys/{old.id}/test"' not in page.text
+    assert f'action="/keys/{old.id}/delete"' in page.text
+
+    edit = client.get(f"/keys/{old.id}", headers=headers)
+    assert edit.status_code == 200 and f'action="/keys/{old.id}/test"' not in edit.text
+    # Without this the browser would pick the first provider, and the old key would go to it.
+    assert '<option value="" selected disabled>Choose a provider</option>' in edit.text
+    assert re.search(r'name="api_key"[^>]*required', edit.text)
+
+    form = {"csrf_token": csrf_token(client, headers)}
+    tested = client.post(f"/keys/{old.id}/test", headers=headers, data=form)
+    assert tested.status_code == 200 and "no longer supported" in tested.text
+    assert fake_http.calls == []
+    moved = client.post(f"/keys/{old.id}", headers=headers, data={**form, "provider": "openai"})
+    assert moved.status_code == 422 and "new API key" in moved.text
+    gone = client.post(f"/keys/{old.id}/delete", headers=headers, data=form)
+    assert gone.status_code == 200 and old.id not in gone.text

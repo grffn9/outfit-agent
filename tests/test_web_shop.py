@@ -775,3 +775,15 @@ def test_judge_find_sends_photos_only_when_given(tmp_path):
     verdict = judge_find("", 5000, 20000, req, chain, images=[photo])
     assert chain.images[-1] == [photo] and "photo of it" in chain.prompts[-1]
     assert verdict.verdict == "buy" and verdict.pairs_with == ["BTM-001"]
+
+
+def test_a_refused_find_keeps_what_was_typed(client, rsa_key, data_dir):
+    _seed(data_dir, key=False)
+    alice = as_user(rsa_key)
+    url = _session_url(_start(client, alice))
+    kept = 'value="navy &quot;chore&quot; coat"'
+    res = _judge(client, alice, url, 'navy "chore" coat', "lots")
+    assert res.status_code == 422 and kept in res.text and 'value="lots"' in res.text
+    res = _judge(client, alice, url, 'navy "chore" coat', "45", ("a.gif", b"GIF89a", "image/gif"))
+    assert res.status_code == 415 and kept in res.text and 'value="45"' in res.text
+    assert kept not in client.get(url, headers=alice).text
