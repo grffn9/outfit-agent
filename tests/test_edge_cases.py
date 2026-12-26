@@ -172,6 +172,52 @@ def test_timeout_kills_the_cli():
     assert time.monotonic() - began < 15
 
 
+@pytest.mark.parametrize("error", [KeyboardInterrupt, ValueError])
+def test_an_interrupted_call_kills_the_cli_and_what_it_started(monkeypatch, tmp_path, error):
+    base = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+    monkeypatch.setattr(os, "environ", base)
+    beat = tmp_path / "beat.txt"
+    # The grandchild writes to a file for as long as it lives (at most 30 seconds).
+    grandchild = (
+        "import pathlib, time\n"
+        "for n in range(300):\n"
+        f"    pathlib.Path({str(beat)!r}).write_text(str(n)); time.sleep(0.1)\n"
+    )
+    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild!r}])"
+    started = []
+
+    def interrupted(self, *args, **kwargs):
+        started.append(self)
+        deadline = time.monotonic() + 20
+        while not beat.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        raise error("stop")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess.Popen, "communicate", interrupted)
+        # taskkill is run with subprocess.run, which needs the real communicate.
+        real_kill = llm._kill_tree
+
+        def kill(proc):
+            patch.undo()
+            real_kill(proc)
+
+        patch.setattr(llm, "_kill_tree", kill)
+        with pytest.raises(error):
+            llm.run_command([sys.executable, "-c", child], None, 60, str(tmp_path))
+    proc = started[0]
+    try:
+        assert beat.exists()
+        assert proc.poll() is not None
+        time.sleep(0.5)
+        last = beat.read_text()
+        time.sleep(0.5)
+        assert beat.read_text() == last  # the grandchild has stopped too
+    finally:
+        real_kill(proc)
+        proc.wait(timeout=10)
+
+
 def run_with_env(monkeypatch, tmp_path, env):
     """The names of the variables a CLI child sees when the app's environment is `env`."""
     base = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}

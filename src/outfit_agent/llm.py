@@ -196,7 +196,7 @@ def _wrap_script(cmd: list[str]) -> list[str]:
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Stop a timed-out CLI and everything it started (a .cmd shim's node, say)."""
+    """Stop a timed-out or interrupted CLI and everything it started (a .cmd shim's node, say)."""
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
@@ -235,7 +235,7 @@ def _cli_env() -> dict[str, str]:
 
 def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tuple[int, str, str]:
     """(returncode, stdout, stderr). On timeout, kills the whole process tree and raises
-    subprocess.TimeoutExpired."""
+    subprocess.TimeoutExpired; any other interruption (Ctrl+C) kills it too."""
     proc = subprocess.Popen(
         _wrap_script(cmd),
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -254,6 +254,13 @@ def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tu
         _kill_tree(proc)
         try:
             proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    except BaseException:  # Ctrl+C above all: the CLI is in its own session and won't see it
+        _kill_tree(proc)
+        try:
+            proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
         raise
