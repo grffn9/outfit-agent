@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,13 +75,25 @@ Reply with ONLY a JSON object like:
 {ANSWER_SHAPE}"""
 
 
+def _encodable(value: object) -> object:
+    """A model answer without lone surrogates: JSON may escape half of an emoji's pair, and a
+    string holding one can't be encoded for a page or the database."""
+    if isinstance(value, str):
+        return re.sub("[\ud800-\udfff]", "", value)
+    if isinstance(value, list):
+        return [_encodable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _encodable(v) for k, v in value.items()}
+    return value
+
+
 def propose(images: list[Path], text: str, existing: list[Item], chain: Chain) -> Proposal:
     if not images and not text.strip():
         raise ItemError("give at least one photo or a --text description")
     prompt = intake_prompt(text, existing, len(images))
     errors = []
     for _ in range(2):
-        answer = chain.ask_json(prompt, images)
+        answer = _encodable(chain.ask_json(prompt, images))
         if not isinstance(answer, dict):
             errors.append("answer is not a JSON object")
             continue

@@ -802,6 +802,20 @@ def test_a_bad_verdict_is_sent_back_then_the_rules_answer(stocked, answer):
     assert len(chain.prompts) == 2 and got.source == "rules" and len(got.warnings) == 2
 
 
+@pytest.mark.parametrize("find", ["", "  ", shop.PHOTO_FIND])
+@pytest.mark.parametrize("answers", [None, ["nope", "nope"], [llm.LLMError("no model")]])
+def test_rules_ask_for_a_description_of_a_photo_only_find(stocked, tmp_path, find, answers):
+    chain = FakeChain(*answers) if answers else None
+    photo = tmp_path / "find.jpg"
+    req = in_store(stocked, "tops")
+    got = shop.judge_find(find, 20_00, 150_00, req, chain, images=[photo])
+    assert (got.verdict, got.source, got.similar) == ("maybe", "rules", [])
+    assert "Describe it" in got.reason
+
+    over = shop.judge_find(find, 200_00, 150_00, req, None, images=[photo])
+    assert over.verdict == "skip" and "over the $150" in over.reason
+
+
 def test_rules_buy_what_fills_a_gap_at_a_fair_price(stocked):
     got = shop.judge_find("white dress shirt", 40_00, 150_00, in_store(stocked), None)
     assert got.verdict == "buy" and got.source == "rules"

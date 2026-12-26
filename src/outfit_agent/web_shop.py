@@ -45,6 +45,7 @@ from .recommend import SuggestionError, check_answer
 from .secrets_box import SecretRedactingFilter
 from .shop import (
     MODES,
+    PHOTO_FIND,
     US_MARKET,
     Market,
     Pick,
@@ -101,7 +102,6 @@ MAX_WANTS = 300
 MAX_STYLE = 100
 MAX_FIND = 300
 MAX_SESSIONS = 50  # shown on the shopping page, newest first
-PHOTO_FIND = "the item in the photo"
 _REF = re.compile(r"[0-9a-f]{16}")
 _PHOTO_NAME = re.compile(r"[0-9a-f]{32}\.(?:jpg|png|webp)")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
@@ -618,7 +618,11 @@ class UserShopping:
             closet.conn.execute("DELETE FROM web_shop_sessions WHERE ref = ?", (ref,))
         for f in session.finds:
             if f.photo and _PHOTO_NAME.fullmatch(f.photo):
-                (self.photos_dir / f.photo).unlink(missing_ok=True)
+                try:
+                    (self.photos_dir / f.photo).unlink(missing_ok=True)
+                except OSError as e:  # e.g. open in another request on Windows
+                    # Only the kind of error: the full one names the user's own folder.
+                    log.warning("A deleted find's photo stays on disk (%s)", type(e).__name__)
 
     # ---- finds -------------------------------------------------------------------------------
 

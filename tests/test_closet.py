@@ -68,6 +68,44 @@ def test_non_finite_levels_are_rejected(field, value):
         clean_fields({"name": "Thing", "category": "top", field: value})
 
 
+@pytest.mark.parametrize("field", ["warmth", "formality"])
+@pytest.mark.parametrize(
+    "value",
+    [10**400, -(10**400), 10**5000, "9" * 5000],
+    ids=["huge", "huge-negative", "too-long-to-print", "text"],
+)
+def test_a_huge_level_is_rejected_with_a_short_message(field, value):
+    with pytest.raises(ItemError, match="1 to 5") as caught:
+        clean_fields({"name": "Thing", "category": "top", field: value})
+    assert len(str(caught.value)) < 120
+
+
+def test_null_answers_count_as_absent():
+    base = {"name": "Thing", "category": "top"}
+    nulls = {"brand": None, "warmth": None, "formality": None, "status": None}
+    assert clean_fields(base | nulls) == base
+    assert clean_fields(nulls, partial=True) == {}
+    with pytest.raises(ItemError, match="unknown category"):
+        clean_fields(base | {"category": None})
+    for field in ("warmth", "formality", "status"):  # a blank in a form is still a mistake
+        with pytest.raises(ItemError):
+            clean_fields(base | {field: ""})
+
+
+def test_lists_in_an_answer_are_read_without_nulls():
+    fields = clean_fields(
+        {
+            "name": "Thing",
+            "category": "top",
+            "material": ["60% cotton", None, " 40%  linen ", ""],
+            "care": [None],
+            "colors": [None, "Navy", " ", "white"],
+        }
+    )
+    assert fields["material"] == "60% cotton, 40% linen"
+    assert fields["care"] == "" and fields["colors"] == ["navy", "white"]
+
+
 def test_resolve_by_id_or_unique_name(stocked):
     assert stocked.resolve("top-002").name == "Grey crew tee"
     assert stocked.resolve("merino").id == "LYR-001"

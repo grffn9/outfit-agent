@@ -17,8 +17,9 @@ from zoneinfo import ZoneInfo
 import pytest
 from starlette.testclient import TestClient
 
-from outfit_agent import web
+from outfit_agent import web, web_outfits
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
+from outfit_agent.db import Closet
 from outfit_agent.http import FetchError
 from outfit_agent.secrets_box import SecretBox
 from outfit_agent.web_closet import UserCloset
@@ -1116,8 +1117,6 @@ def _morning_row(data_dir: Path, email: str = ALICE):
 
 
 def test_a_running_morning_claim_is_renewed(data_dir, monkeypatch):
-    from outfit_agent import web_outfits
-
     monkeypatch.setattr(web_outfits, "MORNING_RENEW", 0.05)
     monkeypatch.setattr(web_outfits, "MORNING_LEASE", timedelta(seconds=30))
     _seed(data_dir, timezone="America/New_York", morning_time="07:00")
@@ -1276,3 +1275,66 @@ def test_server_shutdown_does_not_wait_for_a_slow_provider(tmp_path, data_dir, r
         assert (datetime.now(UTC) - began).total_seconds() < 5
     finally:
         release.set()
+
+
+# ---- older databases -----------------------------------------------------------------------------
+
+
+def _older_database(data_dir: Path) -> UserOutfits:
+    """A database from before the columns in ADDED_COLUMNS."""
+    outfits = _outfits(data_dir)
+    with outfits._db() as closet:
+        for table, columns in web_outfits.ADDED_COLUMNS.items():
+            for column in columns:
+                closet.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    return outfits
+
+
+class _Altering:
+    """A connection that runs `before` just ahead of each of its own ALTER TABLEs."""
+
+    def __init__(self, conn: sqlite3.Connection, before):
+        self._conn, self._before = conn, before
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+    def execute(self, sql: str, *args):
+        if sql.startswith("ALTER TABLE"):
+            self._before(sql)
+        return self._conn.execute(sql, *args)
+
+
+def _on_alter(monkeypatch, before) -> None:
+    real_init = Closet.__init__
+
+    def init(self, path):
+        real_init(self, path)
+        self.conn = _Altering(self.conn, before)
+
+    monkeypatch.setattr(Closet, "__init__", init)
+
+
+def test_an_older_database_opened_twice_at_once_gets_its_columns(data_dir, monkeypatch):
+    outfits = _older_database(data_dir)
+
+    def other_request(sql: str) -> None:  # it saw the column missing too, and adds it first
+        with closing(sqlite3.connect(outfits.store.db_path)) as conn:
+            conn.execute(sql)
+
+    _on_alter(monkeypatch, other_request)
+    with outfits._db() as closet:
+        for table, columns in web_outfits.ADDED_COLUMNS.items():
+            have = [r["name"] for r in closet.conn.execute(f"PRAGMA table_info({table})")]
+            assert all(have.count(column) == 1 for column in columns)
+
+
+def test_a_column_that_cannot_be_added_is_still_an_error(data_dir, monkeypatch):
+    outfits = _older_database(data_dir)
+
+    def refuse(sql: str) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    _on_alter(monkeypatch, refuse)
+    with pytest.raises(sqlite3.OperationalError, match="locked"), outfits._db():
+        pass

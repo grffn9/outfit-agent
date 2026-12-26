@@ -163,7 +163,8 @@ def _new_photo_name(suffix: str) -> str:
 def _check_lengths(raw: Mapping[str, object]) -> None:
     for key, value in raw.items():
         limit = LIMITS.get(key, DEFAULT_LIMIT)
-        if isinstance(value, str) and len(value) > limit:
+        # Forms send a line break as CRLF, but the page's maxlength counts it as one character.
+        if isinstance(value, str) and len(value.replace("\r\n", "\n")) > limit:
             raise ItemError(f"{key} must be {limit} characters or fewer")
 
 
@@ -250,46 +251,61 @@ class UserCloset:
                 raise ClosetNotFoundError(ref) from None
 
     def add(self, raw: Mapping[str, object], pending: Sequence[str] = ()) -> ClosetEntry:
-        """Check the fields, then save the item with any reviewed uploads as its photos. Bad
-        fields or a failed save leave no item and no moved photo behind."""
+        """Check the fields, then save the item with any reviewed uploads as its photos, which
+        keep their pending names. Bad fields or a failed save leave no item and no moved photo
+        behind. Saving the same review again returns the item the first save made: the write lock
+        is taken before the uploads are looked at, so the two can't both find them waiting."""
         fields = clean_fields(form_fields(raw))
-        uploads = [self.pending_file(name) for name in dict.fromkeys(pending)]
-        moved: list[Path] = []
-        try:
-            for upload in uploads:
-                target = self.photos_dir / _new_photo_name(upload.suffix)
-                upload.replace(target)
-                moved.append(target)
-            with self._closet() as closet:
-                item, ref = self._insert(closet, fields, [p.name for p in moved])
-        except Exception:
-            for upload, target in zip(uploads, moved, strict=False):
-                target.replace(upload)  # back to pending, so the user can try again
-            raise
-        return ClosetEntry(item, ref)
+        names = list(dict.fromkeys(pending))
+        with self._closet() as closet, closet.transaction():
+            saved = self._saved_from(closet, names)
+            if saved is not None:
+                return saved
+            moved: list[tuple[Path, Path]] = []
+            try:
+                for upload in [self.pending_file(name) for name in names]:
+                    target = self.photos_dir / upload.name
+                    try:
+                        upload.replace(target)
+                    except FileNotFoundError:  # discarded since pending_file saw it
+                        raise ClosetNotFoundError(upload.name) from None
+                    moved.append((upload, target))
+                entry = self._insert(closet, fields, names)
+                closet.conn.commit()  # here, so a failed commit is undone before the lock goes
+            except BaseException:
+                for upload, target in moved:
+                    target.replace(upload)  # back to pending, so the user can try again
+                raise
+        return entry
 
-    def _insert(self, closet: Closet, fields: dict, photos: list[str]) -> tuple[Item, str]:
-        """Save the item, its ref and its photo index in one transaction. `BEGIN IMMEDIATE`
-        takes the write lock before `next_id` reads, so two adds to the same category can't
-        pick the same ID; any failure rolls all three writes back."""
+    def _saved_from(self, closet: Closet, names: Sequence[str]) -> ClosetEntry | None:
+        """The item an earlier save of these uploads made, if any. Only reads (`_photo_owner`
+        and `_refs` may commit, which would let go of the caller's write lock)."""
+        for name in names:
+            row = closet.conn.execute(
+                "SELECT p.item_id, r.ref FROM web_item_photos p "
+                "JOIN web_item_refs r ON r.item_id = p.item_id AND r.owner = ? WHERE p.name = ?",
+                (self.owner, name),
+            ).fetchone()
+            if row is not None:
+                return ClosetEntry(closet.get(row["item_id"]), row["ref"])
+        return None
+
+    def _insert(self, closet: Closet, fields: dict, photos: list[str]) -> ClosetEntry:
+        """Write the item, its ref and its photo index. The caller holds the write lock, so two
+        adds to the same category can't pick the same ID, and commits or rolls back all three."""
         conn = closet.conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            item = closet.add(fields, photos, commit=False)
-            ref = _new_ref()
-            conn.execute(
-                "INSERT INTO web_item_refs (item_id, owner, ref) VALUES (?, ?, ?)",
-                (item.id, self.owner, ref),
-            )
-            conn.executemany(
-                "INSERT INTO web_item_photos (name, item_id) VALUES (?, ?)",
-                [(name, item.id) for name in photos],
-            )
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        return item, ref
+        item = closet.add(fields, photos, commit=False)
+        ref = _new_ref()
+        conn.execute(
+            "INSERT INTO web_item_refs (item_id, owner, ref) VALUES (?, ?, ?)",
+            (item.id, self.owner, ref),
+        )
+        conn.executemany(
+            "INSERT INTO web_item_photos (name, item_id) VALUES (?, ?)",
+            [(name, item.id) for name in photos],
+        )
+        return ClosetEntry(item, ref)
 
     def update(self, ref: str, raw: Mapping[str, object]) -> ClosetEntry:
         fields = form_fields(raw)

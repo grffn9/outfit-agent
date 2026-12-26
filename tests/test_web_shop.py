@@ -592,6 +592,16 @@ def test_every_shopping_write_needs_a_csrf_token_and_same_origin(client, rsa_key
     assert client.get(url, headers=alice).status_code == 200  # nothing was deleted
 
 
+def test_a_photo_only_find_without_a_model_asks_for_a_description(data_dir):
+    shopping = _shopping(data_dir)
+    session = shopping.start(
+        {"mode": "in-person", "budget": "100", "stores": "Uniqlo", "wants": "tops"}
+    )
+    _, find = shopping.judge(session.ref, {"price": "20"}, [(".jpg", JPEG)])
+    assert find.verdict.verdict == "maybe" and "Describe it" in find.verdict.reason
+    assert find.photo and shopping.session(session.ref).finds == [find]
+
+
 def test_deleting_a_session_removes_its_finds_and_photos(client, rsa_key, data_dir, providers):
     _seed(data_dir)
     alice = as_user(rsa_key)
@@ -617,6 +627,31 @@ def _in_person(shopping: UserShopping, budget: str = "100") -> Session:
 
 def _photos(data_dir: Path) -> list[Path]:
     return list((_storage(data_dir).shopping_dir / "photos").iterdir())
+
+
+def test_a_photo_that_cannot_be_deleted_does_not_keep_the_others(data_dir, monkeypatch, caplog):
+    shopping = _shopping(data_dir)
+    ref = _in_person(shopping).ref
+    names = [
+        shopping.judge(ref, {"find": find, "price": "20"}, [(".jpg", JPEG)])[1].photo
+        for find in ("navy scarf", "grey hat", "teal tee")
+    ]
+    real_unlink = Path.unlink
+
+    def in_use(self, missing_ok=False):  # as Windows refuses while a request serves the photo
+        if self.name == names[0]:
+            raise PermissionError(13, "The file is being used by another process", str(self))
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", in_use)
+    with caplog.at_level(logging.DEBUG, logger="outfit_agent"):
+        shopping.delete(ref)
+    assert [p.name for p in _photos(data_dir)] == [names[0]]
+    assert _find_rows(data_dir) == 0
+    with pytest.raises(ShopNotFoundError):
+        shopping.photo_file(names[0])
+    assert "PermissionError" in caplog.text
+    assert names[0] not in caplog.text and shopping.photos_dir.parts[-3] not in caplog.text
 
 
 def _find_rows(data_dir: Path) -> int:

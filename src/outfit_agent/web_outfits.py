@@ -357,14 +357,23 @@ class UserOutfits:
         try:
             closet.conn.executescript(SCHEMA)
             for table, columns in ADDED_COLUMNS.items():
-                have = {r["name"] for r in closet.conn.execute(f"PRAGMA table_info({table})")}
                 for column, spec in columns.items():
-                    if column not in have:
+                    if self._has_column(closet.conn, table, column):
+                        continue
+                    try:
                         closet.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+                    except sqlite3.OperationalError:
+                        # Another request may have just added it.
+                        if not self._has_column(closet.conn, table, column):
+                            raise
             closet.conn.commit()
             yield closet
         finally:
             closet.close()
+
+    @staticmethod
+    def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+        return any(r["name"] == column for r in conn.execute(f"PRAGMA table_info({table})"))
 
     def context(self) -> UserContext:
         return self.store.context()

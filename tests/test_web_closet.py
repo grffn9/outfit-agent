@@ -340,6 +340,15 @@ def test_model_output_is_checked_with_clean_fields(client, rsa_key, data_dir):
     assert len(_pending(res.text)) == 1
 
 
+def test_a_broken_emoji_in_the_answer_still_shows_the_review(client, rsa_key, providers, data_dir):
+    _save_key(data_dir, "openai", OPENAI_KEY)
+    broken = {"brand": "Acme\ud83d", "tag_text": "ACME \udc00M", "unsure": ["size\ud83d"]}
+    providers.answer = {**PROPOSAL, **broken}
+    res = _upload(client, as_user(rsa_key), ("a.jpg", JPEG, "image/jpeg"))
+    assert res.status_code == 200
+    assert 'value="Acme"' in res.text and "unsure about: size" in res.text
+
+
 def test_failed_model_falls_back_to_manual_fields_with_the_photo(
     client, rsa_key, providers, data_dir
 ):
@@ -702,6 +711,88 @@ def test_failed_ref_write_saves_no_item_and_puts_photos_back(data_dir, monkeypat
     entry = closet.add({"name": "New tee", "category": "top"}, [pending])  # the retry works
     assert entry.item.id == "TOP-002"
     assert [e.item.name for e in closet.entries()] == ["Old tee", "New tee"]
+
+
+def test_saving_one_review_twice_opens_the_same_item(client, rsa_key, data_dir):
+    alice = as_user(rsa_key)
+    (pending,) = _pending(_upload(client, alice, ("a.jpg", JPEG, "image/jpeg")).text)
+    form = {"name": "Teal tee", "category": "top", "pending": pending}
+    first = _post(client, alice, "/closet/items", form)
+    again = _post(client, alice, "/closet/items", form)
+    assert (first.status_code, again.status_code) == (303, 303), again.text
+    assert again.headers["location"] == first.headers["location"]
+    (entry,) = UserCloset(_storage(data_dir)).entries()
+    assert entry.item.photos == [pending]
+    assert client.get(f"/closet/photos/{pending}", headers=alice).content == JPEG
+
+
+def test_saving_one_review_twice_at_once_saves_one_item(data_dir, run_together):
+    closet = UserCloset(_storage(data_dir))
+    names = closet.stash([(".jpg", JPEG), (".png", PNG)])
+
+    def save():
+        return closet.add({"name": "Teal tee", "category": "top"}, names)
+
+    first, second = run_together(save, save)
+    assert first == second
+    assert closet.entries() == [first] and first.item.photos == names
+    assert all(closet.photo_file(name).is_file() for name in names)
+    assert not any(closet.pending_dir.iterdir())
+
+
+def test_a_failed_commit_saves_no_item_and_puts_photos_back(data_dir, monkeypatch):
+    closet = UserCloset(_storage(data_dir))
+    closet.add({"name": "Old tee", "category": "top"})
+    names = closet.stash([(".jpg", JPEG), (".png", PNG)])
+    real_init = Closet.__init__
+
+    def impatient(self, path):
+        real_init(self, path)
+        self.conn.execute("PRAGMA busy_timeout = 0")
+
+    monkeypatch.setattr(Closet, "__init__", impatient)
+    reader = sqlite3.connect(closet.store.db_path)
+    cursor = reader.execute("SELECT id FROM items UNION ALL SELECT 'more'")
+    try:
+        cursor.fetchone()  # an unfinished read lets a writer start but not commit
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            closet.add({"name": "New tee", "category": "top"}, names)
+    finally:
+        cursor.close()
+        reader.close()
+    assert [e.item.name for e in closet.entries()] == ["Old tee"]
+    assert all(closet.pending_file(name).is_file() for name in names)
+    assert closet.add({"name": "New tee", "category": "top"}, names).item.photos == names
+
+
+def test_a_photo_discarded_while_it_is_saved_counts_as_expired(data_dir, monkeypatch):
+    closet = UserCloset(_storage(data_dir))
+    names = closet.stash([(".jpg", JPEG), (".png", PNG)])
+    real = UserCloset.pending_file
+
+    def discarded_after_the_check(self, name):
+        path = real(self, name)
+        if name == names[1]:
+            path.unlink()
+        return path
+
+    with monkeypatch.context() as patch:
+        patch.setattr(UserCloset, "pending_file", discarded_after_the_check)
+        with pytest.raises(ClosetNotFoundError):
+            closet.add({"name": "Teal tee", "category": "top"}, names)
+    assert closet.entries() == []
+    assert closet.pending_file(names[0]).is_file()
+
+
+def test_a_line_break_in_notes_counts_once(client, rsa_key, data_dir):
+    alice = as_user(rsa_key)
+    limit = web_closet.LIMITS["notes"]
+    notes = "a\r\n" * (limit // 2 - 1) + "bc"  # what a browser's maxlength allows
+    url = _add(client, alice, name="Teal tee", notes=notes)
+    form = {"name": "Teal tee", "warmth": "2", "formality": "2"}
+    assert _post(client, alice, url, {**form, "notes": notes}).status_code == 303
+    res = _post(client, alice, url, {**form, "notes": notes + "d"})
+    assert res.status_code == 422 and f"{limit} characters" in res.text
 
 
 def test_edit_refuses_a_blank_name(client, rsa_key, data_dir):
