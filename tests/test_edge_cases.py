@@ -5,6 +5,7 @@ import plistlib
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -202,6 +203,28 @@ def test_clis_never_see_the_app_secrets(monkeypatch, tmp_path, name):
 def test_clis_keep_exported_api_keys_and_unrelated_variables(monkeypatch, tmp_path):
     kept = {"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLIENT_ID", "GH_TOKEN", "OUTFIT_ZIP"}
     assert kept <= run_with_env(monkeypatch, tmp_path, dict.fromkeys(kept, "made-up"))
+
+
+def test_an_answer_survives_a_helper_still_in_the_work_folder(monkeypatch, tmp_path):
+    helpers = []
+
+    def answer_and_leave_a_helper(cmd, stdin, timeout, cwd):
+        env = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+        sleep = [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"]
+        helpers.append(subprocess.Popen(sleep, cwd=cwd, env=env, stdout=subprocess.PIPE))
+        helpers[0].stdout.readline()  # it's running, and Windows locks the folder it runs in
+        return 0, '{"ok": true}', ""
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(llm.shutil, "which", lambda name: name)
+    monkeypatch.setattr(llm, "run_command", answer_and_leave_a_helper)
+    try:
+        assert llm.Backend("claude").run("hi") == '{"ok": true}'
+    finally:
+        for helper in helpers:
+            helper.kill()
+            helper.wait()
+            helper.stdout.close()
 
 
 def test_claude_gets_absolute_image_paths(monkeypatch, tmp_path):

@@ -334,7 +334,8 @@ class Backend:
         domains: tuple[str, ...] = (),
     ) -> str:
         images = list(images or [])
-        with tempfile.TemporaryDirectory(prefix="outfit-") as tmp:
+        # On Windows a helper the CLI left running can lock the folder; the answer is still good.
+        with tempfile.TemporaryDirectory(prefix="outfit-", ignore_cleanup_errors=True) as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
             if self.name == "gemini":
