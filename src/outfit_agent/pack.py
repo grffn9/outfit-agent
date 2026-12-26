@@ -54,6 +54,8 @@ class Trip:
     events: list[Event] = field(default_factory=list)
     profile: str = ""
     style: str = ""
+    feels_shift: float = 0.0  # what the offline rules read, as in Context
+    colors: tuple[str, ...] = ()
 
     def dates(self) -> list[date]:
         return [self.start + timedelta(days=i) for i in range((self.end - self.start).days + 1)]
@@ -213,6 +215,8 @@ def rules_plan(trip: Trip, items: list[Item], history: list[Outfit]) -> TripPlan
             events=trip.events_on(d),
             profile=trip.profile,
             style=trip.style,
+            feels_shift=trip.feels_shift,
+            colors=trip.colors,
         )
         pick = rules_outfit(ctx, items, past, packed=packed)
         warnings += [w for w in pick.warnings if w not in warnings]

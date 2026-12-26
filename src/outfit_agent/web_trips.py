@@ -362,6 +362,8 @@ class UserTrips:
             weather=days,
             profile=context.profile_text(),
             style=style,
+            feels_shift=context.preferences.feels_shift(),
+            colors=context.preferences.color_list(),
         )
         keys, key_error = self._credentials()
         chain, skipped = user_chain(
