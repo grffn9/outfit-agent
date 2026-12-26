@@ -9,7 +9,7 @@ from outfit_agent import intake
 from outfit_agent.db import Closet
 from outfit_agent.events import Event
 from outfit_agent.intake import add_item, merge_update, propose, save_photos, update_item
-from outfit_agent.items import ItemError
+from outfit_agent.items import ItemError, clean_fields
 from outfit_agent.llm import LLMError, check_images
 from outfit_agent.pack import Trip, check_plan, plan_trip
 from outfit_agent.recommend import SuggestionError
@@ -193,6 +193,30 @@ def test_intake_drops_lone_surrogates_anywhere_in_an_answer(stocked):
     assert prop.fields["brand"] == "Acme \U0001f9e3"  # a whole emoji stays
     assert (prop.tag_text, prop.unsure) == ("ACME\n100% wool", ["size"])
     assert (prop.match_id, prop.match_reason) == ("ACC-001", "same tag")
+
+
+def test_nulls_from_a_tag_photo_change_nothing_they_leave_out(stocked, tmp_path):
+    before = stocked.update("LYR-001", {"colors": "green", "brand": "Acme", "warmth": "4"})
+    answer = {
+        "name": "Green merino sweater",
+        "category": "layer",
+        "material": ["wool", None],
+        "colors": [None],
+        "brand": [None],
+        "warmth": None,
+        "formality": None,
+        "status": None,
+        "match_id": "LYR-001",
+    }
+    chain = FakeChain(answer)
+    prop = propose([], "its tag", stocked.items(None), chain)
+    item = update_item(stocked, before, prop.fields, [], tmp_path / "photos")
+    assert len(chain.prompts) == 1 and item.material == "wool"
+    before.material = "wool"
+    assert item == before
+    cleared = clean_fields({"material": "", "colors": ""}, partial=True)  # typed by the user
+    item = update_item(stocked, before, prop.fields, [], tmp_path / "photos", cleared)
+    assert (item.material, item.colors) == ("", [])
 
 
 def test_photo_checks_and_saving(tmp_path):

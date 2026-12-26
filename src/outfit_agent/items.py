@@ -106,28 +106,36 @@ def _colors(value: object) -> list[str]:
         value = re.split(r"[,/;]| and ", value)
     if not isinstance(value, list):
         return []
-    return [str(c).strip().lower() for c in value if str(c).strip()]
+    return [str(c).strip().lower() for c in value if c is not None and str(c).strip()]
+
+
+def _text(value: object) -> str:
+    """One line of text; a model may answer with a list (say, one entry per line of a tag)."""
+    if isinstance(value, list):
+        value = ", ".join(str(v).strip() for v in value if v is not None and str(v).strip())
+    return re.sub(r"\s+", " ", str(value)).strip()
 
 
 def clean_fields(raw: dict, partial: bool = False) -> dict:
     """Validated item fields from model output or user edits. With partial=True, only the
     fields present are returned (for edits), and a name can't be blanked; otherwise name and
-    category are required and the rest get defaults."""
+    category are required and the rest get defaults. A null counts as a field left out, except
+    a null category, which is an error."""
     out: dict = {}
     for key in TEXT_FIELDS:
         if key in raw and raw[key] is not None:
-            out[key] = re.sub(r"\s+", " ", str(raw[key])).strip()
+            out[key] = _text(raw[key])
     if "category" in raw:
         out["category"] = normalize_category(raw["category"])
     if "colors" in raw:
         out["colors"] = _colors(raw["colors"])
-    if "warmth" in raw:
+    if raw.get("warmth") is not None:
         out["warmth"] = _level(raw["warmth"], "warmth")
-    if "formality" in raw:
+    if raw.get("formality") is not None:
         out["formality"] = _level(raw["formality"], "formality")
     if "waterproof" in raw:
         out["waterproof"] = _bool(raw["waterproof"])
-    if "status" in raw:
+    if raw.get("status") is not None:
         status = str(raw["status"]).strip().lower()
         if status not in STATUSES:
             raise ItemError(f"unknown status '{status}' (choose from {', '.join(STATUSES)})")
