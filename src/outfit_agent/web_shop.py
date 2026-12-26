@@ -618,7 +618,11 @@ class UserShopping:
             closet.conn.execute("DELETE FROM web_shop_sessions WHERE ref = ?", (ref,))
         for f in session.finds:
             if f.photo and _PHOTO_NAME.fullmatch(f.photo):
-                (self.photos_dir / f.photo).unlink(missing_ok=True)
+                try:
+                    (self.photos_dir / f.photo).unlink(missing_ok=True)
+                except OSError as e:  # e.g. open in another request on Windows
+                    # Only the kind of error: the full one names the user's own folder.
+                    log.warning("A deleted find's photo stays on disk (%s)", type(e).__name__)
 
     # ---- finds -------------------------------------------------------------------------------
 

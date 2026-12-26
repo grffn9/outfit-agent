@@ -629,6 +629,31 @@ def _photos(data_dir: Path) -> list[Path]:
     return list((_storage(data_dir).shopping_dir / "photos").iterdir())
 
 
+def test_a_photo_that_cannot_be_deleted_does_not_keep_the_others(data_dir, monkeypatch, caplog):
+    shopping = _shopping(data_dir)
+    ref = _in_person(shopping).ref
+    names = [
+        shopping.judge(ref, {"find": find, "price": "20"}, [(".jpg", JPEG)])[1].photo
+        for find in ("navy scarf", "grey hat", "teal tee")
+    ]
+    real_unlink = Path.unlink
+
+    def in_use(self, missing_ok=False):  # as Windows refuses while a request serves the photo
+        if self.name == names[0]:
+            raise PermissionError(13, "The file is being used by another process", str(self))
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", in_use)
+    with caplog.at_level(logging.DEBUG, logger="outfit_agent"):
+        shopping.delete(ref)
+    assert [p.name for p in _photos(data_dir)] == [names[0]]
+    assert _find_rows(data_dir) == 0
+    with pytest.raises(ShopNotFoundError):
+        shopping.photo_file(names[0])
+    assert "PermissionError" in caplog.text
+    assert names[0] not in caplog.text and shopping.photos_dir.parts[-3] not in caplog.text
+
+
 def _find_rows(data_dir: Path) -> int:
     with closing(sqlite3.connect(_storage(data_dir).db_path)) as conn:
         return conn.execute("SELECT count(*) FROM web_shop_finds").fetchone()[0]
