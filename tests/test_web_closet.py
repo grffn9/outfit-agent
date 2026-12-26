@@ -784,6 +784,17 @@ def test_a_photo_discarded_while_it_is_saved_counts_as_expired(data_dir, monkeyp
     assert closet.pending_file(names[0]).is_file()
 
 
+def test_a_line_break_in_notes_counts_once(client, rsa_key, data_dir):
+    alice = as_user(rsa_key)
+    limit = web_closet.LIMITS["notes"]
+    notes = "a\r\n" * (limit // 2 - 1) + "bc"  # what a browser's maxlength allows
+    url = _add(client, alice, name="Teal tee", notes=notes)
+    form = {"name": "Teal tee", "warmth": "2", "formality": "2"}
+    assert _post(client, alice, url, {**form, "notes": notes}).status_code == 303
+    res = _post(client, alice, url, {**form, "notes": notes + "d"})
+    assert res.status_code == 422 and f"{limit} characters" in res.text
+
+
 def test_edit_refuses_a_blank_name(client, rsa_key, data_dir):
     alice = as_user(rsa_key)
     url = _add(client, alice, name="Linen shirt", category="top")

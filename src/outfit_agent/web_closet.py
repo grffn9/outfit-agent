@@ -163,7 +163,8 @@ def _new_photo_name(suffix: str) -> str:
 def _check_lengths(raw: Mapping[str, object]) -> None:
     for key, value in raw.items():
         limit = LIMITS.get(key, DEFAULT_LIMIT)
-        if isinstance(value, str) and len(value) > limit:
+        # Forms send a line break as CRLF, but the page's maxlength counts it as one character.
+        if isinstance(value, str) and len(value.replace("\r\n", "\n")) > limit:
             raise ItemError(f"{key} must be {limit} characters or fewer")
 
 

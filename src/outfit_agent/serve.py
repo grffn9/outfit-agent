@@ -627,7 +627,8 @@ class App:
 
     def _upload(self, req: Request) -> Response:
         fields, files = parse_multipart(req.headers.get("Content-Type", ""), req.body)
-        text = fields.get("text", "").strip()
+        # Forms send a line break as CRLF, but the page's maxlength counts it as one character.
+        text = fields.get("text", "").replace("\r\n", "\n").strip()
         try:
             photos = check_photos(files)
             if len(text) > MAX_TEXT:

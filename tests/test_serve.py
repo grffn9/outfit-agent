@@ -293,6 +293,18 @@ def test_files_that_are_not_images_are_rejected(build):
     assert res.status == 415 and "&lt;b&gt;notes" in text(res) and app.jobs == []
 
 
+def test_a_line_break_in_the_description_counts_once(build):
+    """Browsers count a line break as one character for maxlength but send CRLF."""
+    app = build(JEANS)
+    phone = Phone(app).sign_in()
+    full = "a\r\n" * (MAX_TEXT // 2 - 1) + "bc"
+    assert phone.upload([], full).status == 303
+    app.jobs.pop()()
+    assert "a\na\n" in app.chain.prompts[0] and "\r" not in app.chain.prompts[0]
+    res = phone.upload([], full + "d")
+    assert res.status == 413 and app.jobs == []
+
+
 def test_too_many_photos_are_refused(build):
     app = build()
     res = Phone(app).sign_in().upload([("a.jpg", JPEG)] * (MAX_PHOTOS + 1))
