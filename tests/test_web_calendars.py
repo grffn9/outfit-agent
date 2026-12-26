@@ -108,6 +108,7 @@ class FakeCalendarNet:
         self.accounts: dict[str, str] = {}  # token -> main calendar ID; a code "as:<ID>" sets it
         self.events: list[dict] = [{"title": "Design Review", "hour": 15, "where": "Studio 2"}]
         # the account's other calendars, by ID: name, events and optionally the status to answer
+        # or "down", to time out
         self.others: dict[str, dict] = {}
         self.page_size = 100
         self.next_link = ""  # a next-page link to send instead of Graph's own
@@ -150,6 +151,8 @@ class FakeCalendarNet:
                 calendar_id = urllib.parse.unquote(found[1])
                 if calendar_id not in ("main-id", self.accounts[token]):
                     other = self.others.get(calendar_id, {"status": 404, "events": []})
+                    if other.get("down"):
+                        raise FetchError(f"could not reach {host}: timeout")
                     if other.get("status"):
                         return other["status"], b"{}"
                     events = other["events"]
@@ -993,6 +996,57 @@ def test_one_unreadable_calendar_keeps_the_others(data_dir, net):
     del net.others[CLASSES]["status"]
     assert _titles(cals) == ["Chemistry", "Design Review"]
     assert cals.get(source).status == "ok"
+
+
+def test_a_timeout_on_one_chosen_calendar_keeps_what_was_read_and_stops(data_dir, net):
+    net.others = {f"c{i}": _other(f"Team {i}", f"Standup {i}") for i in range(4)}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, ["main-id", *net.others])
+    for i in (1, 2, 3):
+        net.others[f"c{i}"]["down"] = True
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Standup 0", "Design Review"]
+    assert len(_day_calls(net)) == 3  # the main one, Team 0 and the one that timed out
+    (note,) = day.notes
+    assert "Team 1 (could not reach www.googleapis.com: timeout)" in note
+    assert "Team 2 (not tried), Team 3 (not tried); the rest was used" in note
+    assert cals.get(source).status == "error"
+    assert "3 of the chosen" in cals.get(source).message
+
+
+@pytest.mark.parametrize(
+    "problem, reason",
+    [
+        ({"down": True}, "could not reach www.googleapis.com: timeout"),
+        ({"status": 404}, "Google Calendar answered HTTP 404"),
+    ],
+)
+def test_an_account_with_no_readable_chosen_calendar_is_left_out(data_dir, net, problem, reason):
+    net.others = {CLASSES: _other("Classes", "Chemistry"), "team": _other("Team", "Standup")}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, [CLASSES, "team"])
+    for other in net.others.values():
+        other.update(problem)
+    day = cals.day_events(_today(), UTC)
+    assert day.events == [] and len(day.notes) == 1
+    assert day.notes[0].endswith(f"couldn't be read ({reason}), so it was left out.")
+    assert cals.get(source).message == reason  # not encrypted, so it names no calendar
+
+
+def test_a_token_refresh_that_times_out_leaves_out_the_whole_account(data_dir, net):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, ["main-id", CLASSES])
+
+    def no_refresh(url: str, **kwargs):
+        if url.endswith("/token"):
+            raise FetchError("could not reach oauth2.googleapis.com: timeout")
+        return net(url, **kwargs)
+
+    net.valid.clear()
+    day = _calendars(data_dir, no_refresh).day_events(_today(), UTC)
+    assert day.events == [] and len(_day_calls(net)) == 1
+    assert len(day.notes) == 1 and "so it was left out" in day.notes[0]
 
 
 def test_a_database_from_before_the_picker_still_reads_the_main_calendar(data_dir, net):

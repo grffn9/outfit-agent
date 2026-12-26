@@ -1264,25 +1264,38 @@ class UserCalendars:
     ) -> tuple[list[Event], list[str], list[str]]:
         """(the day's events of an account's chosen calendars, what couldn't be read, the names
         of those only partly read; the main calendar's is empty until calendars are chosen). One
-        calendar the provider won't give costs only its own events; anything wrong with the
-        whole account (or its only calendar) raises."""
+        calendar that can't be read costs only its own events, but after a network failure the
+        rest aren't tried, so a dead network costs one timeout. Anything wrong with the whole
+        account raises, and so does reading none of its calendars."""
         provider = row["kind"]
         calendars = self._open_chosen(row) or [AccountCalendar("", "", True)]
         events: list[Event] = []
         failed: list[str] = []
         partial: list[str] = []
-        for calendar in calendars:
+        problem: FetchError | ApiStatusError | None = None  # the first one
+        for i, calendar in enumerate(calendars):
             try:
                 found, complete = self._calendar_events(row, calendar.id, day, tz)
+            except FetchError as e:
+                if not calendar.id:
+                    raise
+                problem = problem or e
+                log.info("Chosen %s calendars skipped: %s", provider, type(e).__name__)
+                failed.append(f"{calendar.name} ({_safe_message(e, row['host'])})")
+                failed.extend(f"{c.name} (not tried)" for c in calendars[i + 1 :])
+                break
             except ApiStatusError as e:
                 if not calendar.id:
                     raise
+                problem = problem or e
                 log.info("One chosen %s calendar skipped: HTTP %s", provider, e.status)
                 failed.append(f"{calendar.name} (HTTP {e.status})")
                 continue
             events.extend(found)
             if not complete:
                 partial.append(calendar.name)
+        if problem and len(failed) == len(calendars):
+            raise problem
         return events, failed, partial
 
     def remove(self, source_id: str) -> CalendarSource:
