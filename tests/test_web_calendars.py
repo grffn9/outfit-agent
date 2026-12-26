@@ -157,6 +157,9 @@ class FakeCalendarNet:
                 return self.events_status, b"{}"
             start = query.get("timeMin") or query["startDateTime"]
             day = datetime.fromisoformat(start.replace("Z", "+00:00")).date()
+            at = int(query.get("pageToken") or query.get("$skip") or 0)
+            more = at + self.page_size < len(events)  # a page size of 0 never gets to the end
+            events = events[at : at + self.page_size]
             if host == "www.googleapis.com":
                 items = [
                     {
@@ -168,7 +171,10 @@ class FakeCalendarNet:
                     }
                     for e in events
                 ]
-                return 200, json.dumps({"items": items}).encode()
+                answer = {"items": items}
+                if more:
+                    answer["nextPageToken"] = str(at + self.page_size)
+                return 200, json.dumps(answer).encode()
             value = [
                 {
                     "subject": e["title"],
@@ -186,7 +192,13 @@ class FakeCalendarNet:
                 }
                 for e in events
             ]
-            return 200, json.dumps({"value": value}).encode()
+            answer = {"value": value}
+            if more:
+                query["$skip"] = str(at + self.page_size)
+                answer["@odata.nextLink"] = self.next_link or (
+                    f"https://{host}{parts.path}?{urllib.parse.urlencode(query)}"
+                )
+            return 200, json.dumps(answer).encode()
         if url in self.feeds:
             return 200, self.feeds[url].encode()
         return 404, b"not found"
@@ -898,6 +910,65 @@ def test_a_next_page_link_to_another_host_never_gets_the_token(data_dir, net):
     cals, source = _linked(data_dir, net, "microsoft")
     assert [c.name for c in cals.list_calendars(source)] == ["Personal"]
     assert not [c for c in net.calls if "evil.test" in c["url"]]
+
+
+def _day_calls(net: FakeCalendarNet) -> list[dict]:
+    """The requests for a day's events, not those for the calendar list."""
+    paths = ("/events", "/calendarView")
+    return [c for c in net.calls if urllib.parse.urlsplit(c["url"]).path.endswith(paths)]
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_a_days_events_are_read_page_by_page(data_dir, net, provider):
+    net.events = [{"title": f"Class {h}", "hour": h, "where": ""} for h in (9, 11, 13)]
+    net.page_size = 1
+    cals, source = _linked(data_dir, net, provider)
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Class 9", "Class 11", "Class 13"]
+    assert day.notes == [] and cals.get(source).status == "ok"
+    first, *later = _day_calls(net)
+    assert len(later) == 2
+    asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(first["url"]).query))
+    for call in later:
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(call["url"]).query))
+        assert query.pop("pageToken" if provider == "google" else "$skip")
+        assert query == asked
+        assert call["headers"].get("Prefer") == first["headers"].get("Prefer")
+    assert ("Prefer" in first["headers"]) == (provider == "microsoft")
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_a_day_with_endless_pages_is_reported_as_partly_read(data_dir, net, provider):
+    cals, source = _linked(data_dir, net, provider)
+    net.page_size = 0  # empty pages that always promise more
+    day = cals.day_events(_today(), UTC)
+    assert len(_day_calls(net)) == web_calendars.MAX_EVENT_PAGES
+    assert len(day.notes) == 1 and "only partly read" in day.notes[0]
+    assert cals.get(source).status == "error"
+    net.page_size = 100
+    assert cals.day_events(_today(), UTC).notes == [] and cals.get(source).status == "ok"
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://graph.microsoft.com.evil.test/v1.0/me/calendarView",
+        "https://graph.microsoft.com@evil.test/v1.0/me/calendarView",
+        "http://graph.microsoft.com/v1.0/me/calendarView",
+    ],
+)
+def test_a_refused_next_link_for_events_is_reported_and_never_gets_the_token(data_dir, net, link):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    net.others[CLASSES]["events"] += [{"title": "Lab", "hour": 12, "where": ""}]
+    cals, source = _linked(data_dir, net, "microsoft")
+    cals.choose_calendars(source, ["main-id", CLASSES])
+    net.page_size, net.next_link = 1, link
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Chemistry", "Design Review"]
+    assert len(day.notes) == 1 and "only partly read Classes" in day.notes[0]
+    assert "evil.test" not in day.notes[0]
+    assert cals.get(source).status == "error" and "Classes" not in cals.get(source).message
+    assert link not in [c["url"] for c in net.calls]
 
 
 def test_the_choice_survives_a_token_refresh_and_is_encrypted(data_dir, net):

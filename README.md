@@ -467,7 +467,7 @@ included. The outfit page lists the events it was picked for under **On your cal
   end that one too.
 - A connected account starts with its main calendar only. **Choose calendars** lists every calendar
   in that account; tick up to 20, such as Classes or a team calendar, and picks read just those.
-  If one of them later can't be read, the pick says so and still uses the rest.
+  If one of them later can't be read, or only partly, the pick says so and still uses the rest.
 - Each connection is named after its account, such as "Google Calendar (me@example.com)", here,
   under **Choose calendars** and in pick notes. The address comes with the calendar list, so no
   further permission is asked for. A connection whose address isn't known shows when it was

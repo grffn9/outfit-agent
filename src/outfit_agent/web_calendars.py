@@ -115,6 +115,7 @@ MAX_PLACE = 120
 MAX_EVENTS = 30  # events of one day given to a pick
 MAX_CHOSEN = 20  # calendars read from one connected account
 MAX_LIST_PAGES = 10  # pages of an account's calendar list
+MAX_EVENT_PAGES = 10  # pages of one calendar's events for a day
 MAX_ACCOUNT = 254  # an account's address
 LEARN_BUDGET = 10  # seconds after which a page asks no further connection for its account
 REFRESH_EARLY = 60  # seconds before expiry an access token is refreshed
@@ -1229,29 +1230,60 @@ class UserCalendars:
         url = f"{GRAPH_API}/me{path}/calendarView?{urllib.parse.urlencode(query)}"
         return url, {"Prefer": 'outlook.timezone="UTC"'}
 
+    def _calendar_events(
+        self, row: sqlite3.Row, calendar_id: str, day: date, tz: tzinfo
+    ) -> tuple[list[Event], bool]:
+        """(a day's events of one calendar, whether that is all of them). A page may be short or
+        empty with more to come, so only a missing next page ends the day. Too many pages, or a
+        next link that isn't Graph's, leave it partly read."""
+        provider = row["kind"]
+        reader = google_events if provider == GOOGLE else graph_events
+        first, headers = self._events_request(provider, calendar_id, day, tz)
+        url = first
+        events: list[Event] = []
+        for _ in range(MAX_EVENT_PAGES):
+            answer = self._api_get(provider, row["id"], url, headers)
+            events.extend(reader(answer, day, tz))
+            more = answer if isinstance(answer, dict) else {}
+            if provider == GOOGLE:
+                if not (page := more.get("nextPageToken")):
+                    return events, True
+                url = f"{first}&{urllib.parse.urlencode({'pageToken': str(page)})}"
+            else:
+                if not (link := more.get("@odata.nextLink")):
+                    return events, True
+                url = str(link)
+                if not url.startswith(f"{GRAPH_API}/"):  # only Graph may see the token
+                    log.info("A next page of %s events was refused: not a Graph link", provider)
+                    return events, False
+        log.info("One %s calendar has more than %d pages of events", provider, MAX_EVENT_PAGES)
+        return events, False
+
     def _oauth_events(
         self, row: sqlite3.Row, day: date, tz: tzinfo
-    ) -> tuple[list[Event], list[str]]:
-        """(the day's events of an account's chosen calendars, what couldn't be read). One
+    ) -> tuple[list[Event], list[str], list[str]]:
+        """(the day's events of an account's chosen calendars, what couldn't be read, the names
+        of those only partly read; the main calendar's is empty until calendars are chosen). One
         calendar the provider won't give costs only its own events; anything wrong with the
         whole account (or its only calendar) raises."""
         provider = row["kind"]
-        reader = google_events if provider == GOOGLE else graph_events
         calendars = self._open_chosen(row) or [AccountCalendar("", "", True)]
         events: list[Event] = []
         failed: list[str] = []
+        partial: list[str] = []
         for calendar in calendars:
-            url, headers = self._events_request(provider, calendar.id, day, tz)
             try:
-                answer = self._api_get(provider, row["id"], url, headers)
+                found, complete = self._calendar_events(row, calendar.id, day, tz)
             except ApiStatusError as e:
                 if not calendar.id:
                     raise
                 log.info("One chosen %s calendar skipped: HTTP %s", provider, e.status)
                 failed.append(f"{calendar.name} (HTTP {e.status})")
                 continue
-            events.extend(reader(answer, day, tz))
-        return events, failed
+            events.extend(found)
+            if not complete:
+                partial.append(calendar.name)
+        return events, failed, partial
 
     def remove(self, source_id: str) -> CalendarSource:
         """Delete a source and its secrets so nothing more is imported from it. A Google
@@ -1360,6 +1392,7 @@ class UserCalendars:
         for row in rows:
             kind, host = row["kind"], row["host"]
             failed: list[str] = []
+            partial: list[str] = []
             try:
                 if kind == ICS_URL:
                     url = self._open(row)
@@ -1368,7 +1401,7 @@ class UserCalendars:
                 elif kind == ICS_FILE:
                     events = parse_events(self._open(row), day, day + timedelta(days=1), tz)
                 elif kind in (GOOGLE, MICROSOFT):
-                    events, failed = self._oauth_events(row, day, tz)
+                    events, failed, partial = self._oauth_events(row, day, tz)
                     if not row["account"]:
                         self._learn_account(row["id"])
                 else:
@@ -1388,14 +1421,21 @@ class UserCalendars:
                     f"{self._name(row)} couldn't be read ({message}), so it was left out."
                 )
                 continue
-            if failed:
-                self._record(
-                    row["id"], "error", f"Couldn't read {len(failed)} of the chosen calendars."
-                )
+            if failed or partial:
                 name = self._name(row)
-                result.notes.append(
-                    f"{name}: couldn't read {', '.join(failed)}; the rest was used."
-                )
+                messages = []
+                if failed:
+                    messages.append(f"Couldn't read {len(failed)} of the chosen calendars.")
+                    result.notes.append(
+                        f"{name}: couldn't read {', '.join(failed)}; the rest was used."
+                    )
+                if partial:
+                    messages.append("Only part of the day's events could be read.")
+                    which = ", ".join(filter(None, partial))
+                    was = f": only partly read {which}" if which else " was only partly read"
+                    result.notes.append(f"{name}{was}, so some events may be missing.")
+                # Calendar names stay out of the message, which isn't encrypted.
+                self._record(row["id"], "error", " ".join(messages))
             elif row["status"] != "ok":
                 self._record(row["id"], "ok", "Read for a pick.")
             found.extend(clean_event(e) for e in events)
