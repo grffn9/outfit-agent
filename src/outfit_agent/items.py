@@ -75,13 +75,22 @@ def normalize_category(value: object) -> str:
     raise ItemError(f"unknown category '{value}' (choose from {', '.join(CATEGORIES)})")
 
 
+def _shown(value: object, limit: int = 40) -> str:
+    """The value for an error message, cut short: a model can answer with hundreds of digits."""
+    try:
+        text = str(value)
+    except ValueError:  # Python won't print an integer of more than 4300 digits
+        return "a huge number"
+    return text if len(text) <= limit else f"{text[:limit]}..."
+
+
 def _level(value: object, name: str) -> int:
     try:
         number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as e:
-        raise ItemError(f"{name} must be a number from 1 to 5, got '{value}'") from e
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ItemError(f"{name} must be a number from 1 to 5, got '{_shown(value)}'") from e
     if not isfinite(number):
-        raise ItemError(f"{name} must be a number from 1 to 5, got '{value}'")
+        raise ItemError(f"{name} must be a number from 1 to 5, got '{_shown(value)}'")
     n = round(number)
     return min(5, max(1, n))
 

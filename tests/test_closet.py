@@ -68,6 +68,18 @@ def test_non_finite_levels_are_rejected(field, value):
         clean_fields({"name": "Thing", "category": "top", field: value})
 
 
+@pytest.mark.parametrize("field", ["warmth", "formality"])
+@pytest.mark.parametrize(
+    "value",
+    [10**400, -(10**400), 10**5000, "9" * 5000],
+    ids=["huge", "huge-negative", "too-long-to-print", "text"],
+)
+def test_a_huge_level_is_rejected_with_a_short_message(field, value):
+    with pytest.raises(ItemError, match="1 to 5") as caught:
+        clean_fields({"name": "Thing", "category": "top", field: value})
+    assert len(str(caught.value)) < 120
+
+
 def test_resolve_by_id_or_unique_name(stocked):
     assert stocked.resolve("top-002").name == "Grey crew tee"
     assert stocked.resolve("merino").id == "LYR-001"
