@@ -322,3 +322,14 @@ def test_a_failed_save_leaves_no_photos_or_changes(stocked, tmp_path, monkeypatc
     assert not list(photos.iterdir())
     assert stocked.items(None) == before
     assert not stocked.conn.in_transaction
+
+
+def test_offline_trip_dresses_for_someone_who_runs_cold(stocked):
+    mild = [DayWeather("2026-12-18", 54, 64, 54, 64, 0, 0.0, 0.0, 5, 2, "clear")]
+    day = date(2026, 12, 18)
+    usual = plan_trip(Trip("Boston", day, day, weather=mild), stocked.items(), [], None)
+    cold = plan_trip(
+        Trip("Boston", day, day, weather=mild, feels_shift=-8.0), stocked.items(), [], None
+    )
+    assert not any(i.startswith("OUT") for i in usual.pack)
+    assert any(i.startswith("OUT") for i in cold.pack)

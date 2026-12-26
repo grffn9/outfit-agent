@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from outfit_agent import weather, web
+from outfit_agent import weather, web, web_trips
 from outfit_agent.access import AccessVerifier, Identity, SigningKeys
 from outfit_agent.http import FetchError
 from outfit_agent.secrets_box import SecretBox
@@ -701,3 +701,16 @@ def test_trips_list_paginates_past_fifty_saved_trips(tmp_path, data_dir, rsa_key
     assert "Page 2 of 2" in page2.text
     assert 'href="/trips"' in page2.text
     assert "Nearer City" in page2.text and f"/trips/{near.ref}" in page2.text
+
+
+def test_offline_trips_use_the_saved_warmth_and_colors(client, rsa_key, data_dir, monkeypatch):
+    _seed(data_dir, key=False, warmth="runs_cold", colors="navy, olive")
+    trips = []
+    plan_trip = web_trips.plan_trip
+    monkeypatch.setattr(
+        web_trips, "plan_trip", lambda trip, *args: trips.append(trip) or plan_trip(trip, *args)
+    )
+    start = _today() + timedelta(days=1)
+    _trip_url(_plan(client, as_user(rsa_key), start, start))
+    assert trips[0].feels_shift < 0
+    assert [c.strip() for c in trips[0].colors] == ["navy", "olive"]

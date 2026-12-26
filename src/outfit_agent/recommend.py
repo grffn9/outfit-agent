@@ -19,12 +19,15 @@ from .weather import DayWeather, temp_text, unit_note
 
 # Every keyword below is bounded by \b and lists its own endings, so "shift" can't match "makeshift"
 # or "final" match "finalize".
+# A conference room and a Church Street are places, not occasions to dress for.
 # "present" alone is usually a gift, so only "present to", "present our" and the like count.
 FORMAL = re.compile(
     r"\b(interviews?|career fair|presentations?|presenting|"
     r"(?<!\ba )(?<!\bthe )(?<!birthday )(?<!christmas )present (to|the|my|our|findings|results|"
     r"research|slides|project|paper|poster|thesis)|formal|weddings?|banquets?|galas?|"
-    r"funerals?|ceremony|graduations?|clients?|conferences?|recruit(ing|ers?)?|networking|awards?|church|"
+    r"funerals?|ceremony|graduations?|clients?|conferences?(?! (rooms?|calls?)\b)|"
+    r"recruit(ing|ers?)?|networking|awards?|"
+    r"church(?! (st|street|rd|road|ave|avenue|ln|lane|dr|drive|blvd|way|hill)\b)|"
     r"courthouse|courtroom|court date|jury duty)\b",
     re.I,
 )
@@ -588,7 +591,10 @@ def rules_outfit(
         chosen.append(layer)
     outer = best("outerwear")
     # Rain alone only calls for a jacket that keeps it off without overheating.
-    rain_ok = outer and (outer.waterproof or outer.warmth <= _desired_warmth("outerwear", n) + 1)
+    rain_ok = outer and (
+        outer.warmth <= _desired_warmth("outerwear", n) + 1
+        or (outer.waterproof and n.feels_high < 75)
+    )
     if outer and (n.feels_low < 50 or n.snow or (n.wet and rain_ok)):
         chosen.append(outer)
     if shoes := best("shoes"):

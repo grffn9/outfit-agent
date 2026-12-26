@@ -604,3 +604,34 @@ def test_missing_days_text_groups_runs_of_days():
     assert weather.missing_days_text(days(6, 7, 8, 9, 10), start, end) == ""
     assert weather.missing_days_text(days(6, 7), start, end) == "Dec 8 to Dec 10"
     assert weather.missing_days_text(days(7, 9, 10), start, end) == "Dec 6, Dec 8"
+
+
+def test_conditions_do_not_claim_an_order_the_day_did_not_have():
+    raw = hourly(date(2026, 12, 10), 40)
+    raw["hourly"]["weather_code"] = [0] * 18 + [63] * 6  # rain only after a clear day
+    assert weather.summarize_day(raw, date(2026, 12, 10)).conditions == "rain and clear"
+
+
+def test_past_years_without_readings_are_not_counted_as_dry_or_freezing():
+    readings = {2026: 0.2, 2025: 0.2, 2024: 0.0, 2023: 0.0, 2022: None}
+
+    def get(url, params):
+        return {
+            "daily": {
+                "time": [params["start_date"]],
+                "temperature_2m_max": [50],
+                "temperature_2m_min": [40],
+                "apparent_temperature_max": [None],
+                "apparent_temperature_min": [None],
+                "precipitation_sum": [readings[int(params["start_date"][:4])]],
+            }
+        }
+
+    place, day = weather.Place("Burlington, VT", 44.5, -73.2), date(2027, 12, 1)
+    [typical] = weather.trip_weather(place, day, day, date(2026, 12, 25), get=get)
+    assert typical.precip_chance == 50  # two of the four years with a reading
+    assert (typical.feels_low, typical.feels_high) == (40, 50)
+
+    readings = dict.fromkeys(readings)
+    [unknown] = weather.trip_weather(place, day, day, date(2026, 12, 25), get=get)
+    assert unknown.precip_chance is None

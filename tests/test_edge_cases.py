@@ -55,12 +55,26 @@ def test_no_winter_coat_on_a_hot_rainy_day(stocked):
     assert "OUT-001" in sug.items
 
 
+def test_a_waterproof_winter_coat_waits_for_cooler_rain(stocked):
+    stocked.set_status(["OUT-001"], "retired")
+    stocked.update("OUT-002", {"waterproof": True})  # the only waterproof coat is a puffer
+    hot = rules_outfit(ctx_for(date(2026, 7, 14), 85, chance=60, precip=0.2), stocked.items(), [])
+    assert "OUT-002" not in hot.items and any("umbrella" in t for t in hot.tips)
+    cool = rules_outfit(ctx_for(TUE, 58, chance=60, precip=0.2), stocked.items(), [])
+    assert "OUT-002" in cool.items
+
+
 @pytest.mark.parametrize(
     ("title", "location", "big"),
     [
         ("Informal game night", "", False),
         ("Lunch with Sam", "Food Court", False),
         ("Pickup basketball", "Rec Center Court 2", False),
+        ("Pizza with Sam", "12 Church St", False),
+        ("Standup", "Conference Room B", False),
+        ("Conference call", "", False),
+        ("Sunday service", "First Church", True),
+        ("Tech conference", "", True),
         ("Career fair", "Campus Center", True),
         ("Final presentation", "", True),
     ],

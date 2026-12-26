@@ -124,6 +124,7 @@ WARMTH_PROMPTS = {
     "runs_cold": "runs cold; lean one step warmer than the feels-like temperature suggests",
     "runs_warm": "runs warm; lean one step lighter than the feels-like temperature suggests",
 }
+FEELS_SHIFT = {"runs_cold": -8.0, "runs_warm": 8.0}  # °F the offline rules shift feels-like by
 MAX_LOCATION = 100
 MAX_FIT = 200
 MAX_COLORS = 200
@@ -151,6 +152,12 @@ class Preferences:
     colors: str = ""  # comma-separated
     notes: str = ""  # free-form style notes for the stylist
     updated: str = ""
+
+    def feels_shift(self) -> float:
+        return FEELS_SHIFT.get(self.warmth, 0.0)
+
+    def color_list(self) -> tuple[str, ...]:
+        return tuple(c.strip() for c in self.colors.split(",") if c.strip())
 
 
 PREFERENCE_FIELDS = tuple(f.name for f in fields(Preferences) if f.name != "updated")

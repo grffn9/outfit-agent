@@ -127,7 +127,6 @@ HISTORY_PAGE = 50
 MAX_OCCASION = 300
 MAX_SUBSET = 40
 MAX_REF_TEXT = 120
-FEELS_SHIFT = {"runs_cold": -8.0, "runs_warm": 8.0}  # °F the offline rules shift feels-like by
 MORNING_EVERY = 60.0  # seconds between scheduler passes
 MORNING_LEASE = timedelta(minutes=15)  # a claim left by a stopped process expires after this
 MORNING_RENEW = 60.0  # seconds between lease renewals while a morning pick runs
@@ -823,7 +822,7 @@ class UserOutfits:
         avoid: Sequence[str] = (),
     ) -> Pick:
         calendar = self._events(context, day)
-        hours = active_hours(calendar.events, DAY_HOURS)
+        hours = active_hours(calendar.events, DAY_HOURS, day)
         wx, place, weather_note = self._weather(context, day, hours)
         prefs = context.preferences
         ctx = context.outfit_context(
@@ -831,8 +830,8 @@ class UserOutfits:
             weather=wx,
             events=calendar.events,
             occasion=occasion,
-            feels_shift=FEELS_SHIFT.get(prefs.warmth, 0.0),
-            colors=tuple(c for c in prefs.colors.split(",") if c.strip()),
+            feels_shift=prefs.feels_shift(),
+            colors=prefs.color_list(),
         )
         if place:
             ctx.place = place
