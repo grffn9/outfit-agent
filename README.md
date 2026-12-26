@@ -134,8 +134,8 @@ for you. The macOS and cron versions carry your current `PATH`, so the job can f
 run `schedule` from the shell where `copilot`/`agy`/`claude` work. They also log to `schedule.log`
 in your data folder. Add `--notify` (already
 in the printed command) and set `OUTFIT_NTFY_TOPIC` to get the outfit on your phone through the
-free [ntfy](https://ntfy.sh) app. The push leaves out calendar details, because anyone who knows
-the topic name can read it.
+free [ntfy](https://ntfy.sh) app. The push leaves out calendar details and the tips, which can
+quote them, because anyone who knows the topic name can read it.
 
 ### Add clothes
 

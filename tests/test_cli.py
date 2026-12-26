@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from outfit_agent import cli, llm, notify, schedule, serve, weather
+from outfit_agent import cli, llm, notify, render, schedule, serve, weather
 from outfit_agent.db import Closet
+from outfit_agent.recommend import Suggestion
 from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly, make_certificate
 
 
@@ -205,6 +206,41 @@ def test_metric_today_and_notification(home, capsys, monkeypatch):
     assert "3-3°C (feels -1 to -1°C)" in out and "121.9 mm" in out and "°F" not in out
     body = sent[0][3]
     assert "3-3°C (feels -1 to -1°C)" in body and "121.9 mm" in body and "°F" not in body
+
+
+def test_the_push_leaves_out_tips_because_they_quote_the_calendar(home, capsys, monkeypatch):
+    with (home / ".env").open("a", encoding="utf-8") as env:
+        env.write("OUTFIT_NTFY_TOPIC=test-topic\n")
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda *args: sent.append(args))
+    args = ("today", "--date", "2026-11-24", "--no-llm", "--notify")
+    code, out, err = run(capsys, *args)
+    assert code == 0, err
+    assert "Tips:" in out and "Gym at 17:00" in out
+    code, again, err = run(capsys, *args)  # the saved pick is pushed too
+    assert code == 0 and "already picked" in again and "Gym at 17:00" in again, err
+    assert len(sent) == 2
+    for _, _, _, body in sent:
+        assert "Dark jeans" in body
+        assert "Gym at" not in body and "17:00" not in body
+
+
+@pytest.mark.parametrize(
+    "outer, precip, snow, umbrella",
+    [
+        ("OUT-002", 0.3, 0.0, True),
+        ("OUT-001", 0.3, 0.0, False),  # the rain shell is waterproof
+        ("OUT-002", 0.3, 3.0, False),
+        ("OUT-002", 0.0, 0.0, False),
+    ],
+)
+def test_the_push_builds_umbrella_advice_from_the_weather(stocked, outer, precip, snow, umbrella):
+    day = date(2026, 11, 24)
+    wx = weather.summarize_day(hourly(day, 38, precip=precip, snow=snow), day, 7, 22)
+    sug = Suggestion(["TOP-001", outer], tips=["Dentist at 15:00: take an umbrella."])
+    body = render.push_text(sug, {i.id: i for i in stocked.items()}, wx)
+    assert ("Take an umbrella." in body) is umbrella
+    assert "Dentist" not in body
 
 
 def test_metric_with_and_check(home, capsys):
