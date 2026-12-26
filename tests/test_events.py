@@ -297,3 +297,11 @@ def test_feeds_parsed_at_once_keep_their_own_timezones():
 def test_a_known_timezone_name_keeps_the_standard_rules():
     # Outlook and Google also define the timezones they name, sometimes only for this year.
     assert times(zoned("America/New_York", WINTER)) == ["15:00-16:00"]
+
+
+def test_active_hours_clip_an_event_from_the_day_before_to_today():
+    shift = events.Event("Shift", datetime(2026, 11, 23, 18, 0), datetime(2026, 11, 24, 12, 0))
+    assert events.active_hours([shift], (7, 22), TUESDAY[0]) == (0, 22)
+    assert events.active_hours([shift], (7, 22), date(2026, 11, 23)) == (7, 23)
+    long_haul = events.Event("Trip", datetime(2026, 11, 23, 9, 0), datetime(2026, 11, 25, 9, 0))
+    assert events.active_hours([long_haul], (7, 22), TUESDAY[0]) == (0, 23)

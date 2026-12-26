@@ -289,14 +289,19 @@ def day_events(sources: list[str], day: date, **kwargs) -> list[Event]:
     return load_events(sources, day, day + timedelta(days=1), **kwargs)
 
 
-def active_hours(events: list[Event], default: tuple[int, int]) -> tuple[int, int]:
-    """The hours to summarize weather for: the default day, stretched to cover events."""
+def active_hours(
+    events: list[Event], default: tuple[int, int], day: date | None = None
+) -> tuple[int, int]:
+    """The hours to summarize weather for: the default day, stretched to cover events. Given the
+    day, an event that began earlier or ends later counts only for its hours on that day."""
     start, end = default
     for e in events:
         if e.all_day:
             continue
-        start = min(start, max(0, e.start.hour - 1))  # type: ignore[union-attr]
+        begins = e.start.date()  # type: ignore[union-attr]
+        today = day or begins
+        start = min(start, 0 if begins < today else max(0, e.start.hour - 1))  # type: ignore[union-attr]
         if isinstance(e.end, datetime):
-            end_hour = e.end.hour if e.end.date() == e.start.date() else 23  # type: ignore[union-attr]
+            end_hour = e.end.hour if e.end.date() <= today else 23
             end = max(end, min(23, end_hour + 1))
     return start, end
