@@ -592,6 +592,16 @@ def test_every_shopping_write_needs_a_csrf_token_and_same_origin(client, rsa_key
     assert client.get(url, headers=alice).status_code == 200  # nothing was deleted
 
 
+def test_a_photo_only_find_without_a_model_asks_for_a_description(data_dir):
+    shopping = _shopping(data_dir)
+    session = shopping.start(
+        {"mode": "in-person", "budget": "100", "stores": "Uniqlo", "wants": "tops"}
+    )
+    _, find = shopping.judge(session.ref, {"price": "20"}, [(".jpg", JPEG)])
+    assert find.verdict.verdict == "maybe" and "Describe it" in find.verdict.reason
+    assert find.photo and shopping.session(session.ref).finds == [find]
+
+
 def test_deleting_a_session_removes_its_finds_and_photos(client, rsa_key, data_dir, providers):
     _seed(data_dir)
     alice = as_user(rsa_key)

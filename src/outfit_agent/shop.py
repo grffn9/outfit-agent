@@ -30,6 +30,7 @@ from .theme import COLORS
 
 MODES = ("in-person", "online")
 MAX_PICKS = 8
+PHOTO_FIND = "the item in the photo"  # stands in for a description the user left out
 _AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"  # 1,200.50
 _COMMA_AMOUNT = r"(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?"  # 1.200,50, as in the euro area
 _LAKH_AMOUNT = r"\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d{1,2})?"  # 1,29,990, as in India
@@ -1247,6 +1248,13 @@ def _has_color(words: set[str], colors: list[str]) -> bool:
 
 
 def rules_verdict(find: str, price: int, req: ShopRequest) -> Verdict:
+    if find.strip() in ("", PHOTO_FIND):  # nothing here to tell a coat from a sock by
+        return Verdict(
+            "maybe",
+            "The offline rules can't see photos. Describe it, like 'navy wool sweater', to have "
+            "it checked against your closet.",
+            source="rules",
+        )
     category = want_category(find)
     words = set(re.findall(r"[a-z]+", find.lower()))
     similar = [
