@@ -165,6 +165,17 @@ def test_extract_json_skips_brackets_in_prose_and_other_fences():
         llm.extract_json("no json here [at all")
 
 
+def test_extract_json_prefers_a_real_object_to_a_stray_empty_one():
+    text = 'I left {} out of the options. {"items": ["TOP-001"]}'
+    assert llm.extract_json(text) == {"items": ["TOP-001"]}
+    assert llm.extract_json('```json\n{}\n```\nCorrected: {"a": 1}') == {"a": 1}
+
+
+def test_extract_json_still_returns_an_empty_object_when_that_is_all():
+    assert llm.extract_json("Nothing to change: {}") == {}
+    assert llm.extract_json("See [1]: {}") == {}  # an object still beats an array
+
+
 def test_timeout_kills_the_cli():
     began = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):

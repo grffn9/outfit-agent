@@ -674,10 +674,11 @@ class Chain:
 
 def extract_json(text: str):
     """The JSON in model output, tolerating prose, brackets in prose and code fences: the
-    first object that parses (fenced blocks first), else the first array."""
+    first object that parses (fenced blocks first), else the first array. An empty object counts
+    only when there is no other, since prose can hold a stray {}."""
     decoder = json.JSONDecoder()
     candidates = [m.group(1) for m in re.finditer(r"```[\w-]*\s*(.+?)```", text, re.S)] + [text]
-    first_list = None
+    empty = first_list = None
     for cand in candidates:
         for m in re.finditer(r"[\[{]", cand):
             try:
@@ -685,9 +686,13 @@ def extract_json(text: str):
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
-                return obj
-            if first_list is None and isinstance(obj, list):
+                if obj:
+                    return obj
+                empty = obj
+            elif first_list is None and isinstance(obj, list):
                 first_list = obj
+    if empty is not None:
+        return empty
     if first_list is not None:
         return first_list
     raise LLMError(f"no JSON in model output: {text[:200]!r}")
