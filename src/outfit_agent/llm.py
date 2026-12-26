@@ -196,7 +196,7 @@ def _wrap_script(cmd: list[str]) -> list[str]:
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Stop a timed-out CLI and everything it started (a .cmd shim's node, say)."""
+    """Stop a timed-out or interrupted CLI and everything it started (a .cmd shim's node, say)."""
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
@@ -210,12 +210,32 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-SERVICE_TOKENS = ("AI_PROFILE_TOKEN", "SHARED_AI_TOKEN")
+# The app's own secrets, which may be in the same .env; no CLI needs them. Model API keys aren't
+# here: the ones in .env are never exported, and one exported in the shell is meant for the CLIs.
+SERVICE_TOKENS = (
+    "AI_PROFILE_TOKEN",
+    "SHARED_AI_TOKEN",
+    "APP_SECRET_KEY",
+    "TUNNEL_TOKEN",
+    "OUTFIT_CALENDARS",
+    "OUTFIT_SERVE_TOKEN",
+    "OUTFIT_NTFY_TOPIC",
+)
+SECRET_SUFFIX = "_CLIENT_SECRET"  # the calendar OAuth clients
+
+
+def _cli_env() -> dict[str, str]:
+    """The environment for a CLI: everything but the app's own secrets."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in SERVICE_TOKENS and not k.endswith(SECRET_SUFFIX)
+    }
 
 
 def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tuple[int, str, str]:
     """(returncode, stdout, stderr). On timeout, kills the whole process tree and raises
-    subprocess.TimeoutExpired."""
+    subprocess.TimeoutExpired; any other interruption (Ctrl+C) kills it too."""
     proc = subprocess.Popen(
         _wrap_script(cmd),
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -225,8 +245,7 @@ def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tu
         encoding="utf-8",
         errors="replace",
         cwd=cwd,
-        # The web app's service tokens may be in the same .env; no CLI needs them.
-        env={k: v for k, v in os.environ.items() if k not in SERVICE_TOKENS},
+        env=_cli_env(),
         start_new_session=os.name != "nt",
     )
     try:
@@ -235,6 +254,13 @@ def run_command(cmd: list[str], stdin: str | None, timeout: int, cwd: str) -> tu
         _kill_tree(proc)
         try:
             proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    except BaseException:  # Ctrl+C above all: the CLI is in its own session and won't see it
+        _kill_tree(proc)
+        try:
+            proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
         raise
@@ -315,7 +341,8 @@ class Backend:
         domains: tuple[str, ...] = (),
     ) -> str:
         images = list(images or [])
-        with tempfile.TemporaryDirectory(prefix="outfit-") as tmp:
+        # On Windows a helper the CLI left running can lock the folder; the answer is still good.
+        with tempfile.TemporaryDirectory(prefix="outfit-", ignore_cleanup_errors=True) as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
             if self.name == "gemini":
@@ -335,6 +362,8 @@ class Backend:
                 raise LLMError(f"{self.name} timed out after {self.timeout}s") from e
             except OSError as e:
                 raise LLMError(f"{self.name} could not start: {e}") from e
+            except ValueError as e:  # e.g. a NUL in an argument; the text may quote the prompt
+                raise LLMError(f"{self.name} could not start: unusable characters") from e
         if code != 0:
             err = (stderr.strip() or stdout.strip())[:300]
             raise LLMError(f"{self.name} exited {code}: {err}")
@@ -645,10 +674,11 @@ class Chain:
 
 def extract_json(text: str):
     """The JSON in model output, tolerating prose, brackets in prose and code fences: the
-    first object that parses (fenced blocks first), else the first array."""
+    first object that parses (fenced blocks first), else the first array. An empty object counts
+    only when there is no other, since prose can hold a stray {}."""
     decoder = json.JSONDecoder()
     candidates = [m.group(1) for m in re.finditer(r"```[\w-]*\s*(.+?)```", text, re.S)] + [text]
-    first_list = None
+    empty = first_list = None
     for cand in candidates:
         for m in re.finditer(r"[\[{]", cand):
             try:
@@ -656,9 +686,13 @@ def extract_json(text: str):
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
-                return obj
-            if first_list is None and isinstance(obj, list):
+                if obj:
+                    return obj
+                empty = obj
+            elif first_list is None and isinstance(obj, list):
                 first_list = obj
+    if empty is not None:
+        return empty
     if first_list is not None:
         return first_list
     raise LLMError(f"no JSON in model output: {text[:200]!r}")

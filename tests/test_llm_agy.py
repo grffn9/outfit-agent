@@ -58,6 +58,24 @@ def test_agy_settings_sit_outside_its_workspace(agy_launch):
     assert llm.AGY_SETTINGS not in agy_launch["files"]
 
 
+def test_a_prompt_the_cli_cannot_take_moves_on_to_the_next_backend(monkeypatch):
+    class NextBackend:
+        name = "claude"
+
+        def run(self, prompt, images=None):
+            return '{"from": "next"}'
+
+    def refuse(cmd, stdin, timeout, cwd):
+        raise ValueError("embedded null character")  # what Popen raises for a NUL in argv
+
+    monkeypatch.setattr(llm, "_find_agy", lambda: "/opt/bin/agy")
+    monkeypatch.setattr(llm, "run_command", refuse)
+    with pytest.raises(llm.LLMError, match="could not start"):
+        llm.Backend("gemini").run("Lunch\0")
+    chain = llm.Chain([llm.Backend("gemini"), NextBackend()])
+    assert chain.ask_json("Lunch\0") == {"from": "next"}
+
+
 def test_agy_leaves_photos_to_the_next_backend(monkeypatch, tmp_path):
     """agy can't see an @image without its default tools, so it must not answer blind."""
 

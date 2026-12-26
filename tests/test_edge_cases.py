@@ -5,6 +5,7 @@ import plistlib
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -178,11 +179,123 @@ def test_extract_json_skips_brackets_in_prose_and_other_fences():
         llm.extract_json("no json here [at all")
 
 
+def test_extract_json_prefers_a_real_object_to_a_stray_empty_one():
+    text = 'I left {} out of the options. {"items": ["TOP-001"]}'
+    assert llm.extract_json(text) == {"items": ["TOP-001"]}
+    assert llm.extract_json('```json\n{}\n```\nCorrected: {"a": 1}') == {"a": 1}
+
+
+def test_extract_json_still_returns_an_empty_object_when_that_is_all():
+    assert llm.extract_json("Nothing to change: {}") == {}
+    assert llm.extract_json("See [1]: {}") == {}  # an object still beats an array
+
+
 def test_timeout_kills_the_cli():
     began = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         llm.run_command([sys.executable, "-c", "import time; time.sleep(60)"], None, 1, ".")
     assert time.monotonic() - began < 15
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, ValueError])
+def test_an_interrupted_call_kills_the_cli_and_what_it_started(monkeypatch, tmp_path, error):
+    base = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+    monkeypatch.setattr(os, "environ", base)
+    beat = tmp_path / "beat.txt"
+    # The grandchild writes to a file for as long as it lives (at most 30 seconds).
+    grandchild = (
+        "import pathlib, time\n"
+        "for n in range(300):\n"
+        f"    pathlib.Path({str(beat)!r}).write_text(str(n)); time.sleep(0.1)\n"
+    )
+    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild!r}])"
+    started = []
+
+    def interrupted(self, *args, **kwargs):
+        started.append(self)
+        deadline = time.monotonic() + 20
+        while not beat.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        raise error("stop")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess.Popen, "communicate", interrupted)
+        # taskkill is run with subprocess.run, which needs the real communicate.
+        real_kill = llm._kill_tree
+
+        def kill(proc):
+            patch.undo()
+            real_kill(proc)
+
+        patch.setattr(llm, "_kill_tree", kill)
+        with pytest.raises(error):
+            llm.run_command([sys.executable, "-c", child], None, 60, str(tmp_path))
+    proc = started[0]
+    try:
+        assert beat.exists()
+        assert proc.poll() is not None
+        time.sleep(0.5)
+        last = beat.read_text()
+        time.sleep(0.5)
+        assert beat.read_text() == last  # the grandchild has stopped too
+    finally:
+        real_kill(proc)
+        proc.wait(timeout=10)
+
+
+def run_with_env(monkeypatch, tmp_path, env):
+    """The names of the variables a CLI child sees when the app's environment is `env`."""
+    base = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+    monkeypatch.setattr(os, "environ", {**base, **env})
+    show = "import os; print(*sorted(os.environ))"
+    code, out, _ = llm.run_command([sys.executable, "-c", show], None, 60, str(tmp_path))
+    assert code == 0
+    return set(out.split())
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AI_PROFILE_TOKEN",
+        "SHARED_AI_TOKEN",
+        "APP_SECRET_KEY",
+        "TUNNEL_TOKEN",
+        "GOOGLE_CLIENT_SECRET",
+        "MICROSOFT_CLIENT_SECRET",
+        "OUTFIT_CALENDARS",
+        "OUTFIT_SERVE_TOKEN",
+        "OUTFIT_NTFY_TOPIC",
+    ],
+)
+def test_clis_never_see_the_app_secrets(monkeypatch, tmp_path, name):
+    assert name not in run_with_env(monkeypatch, tmp_path, {name: "made-up"})
+
+
+def test_clis_keep_exported_api_keys_and_unrelated_variables(monkeypatch, tmp_path):
+    kept = {"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLIENT_ID", "GH_TOKEN", "OUTFIT_ZIP"}
+    assert kept <= run_with_env(monkeypatch, tmp_path, dict.fromkeys(kept, "made-up"))
+
+
+def test_an_answer_survives_a_helper_still_in_the_work_folder(monkeypatch, tmp_path):
+    helpers = []
+
+    def answer_and_leave_a_helper(cmd, stdin, timeout, cwd):
+        env = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
+        sleep = [sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"]
+        helpers.append(subprocess.Popen(sleep, cwd=cwd, env=env, stdout=subprocess.PIPE))
+        helpers[0].stdout.readline()  # it's running, and Windows locks the folder it runs in
+        return 0, '{"ok": true}', ""
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(llm.shutil, "which", lambda name: name)
+    monkeypatch.setattr(llm, "run_command", answer_and_leave_a_helper)
+    try:
+        assert llm.Backend("claude").run("hi") == '{"ok": true}'
+    finally:
+        for helper in helpers:
+            helper.kill()
+            helper.wait()
+            helper.stdout.close()
 
 
 def test_claude_gets_absolute_image_paths(monkeypatch, tmp_path):

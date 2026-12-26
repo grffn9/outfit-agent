@@ -48,14 +48,18 @@ def outfit(
 
 def push_text(sug: Suggestion, items: dict[str, Item], weather: DayWeather | None) -> str:
     """Short notification body: no calendar details (ntfy topics are readable by anyone
-    who knows the name)."""
+    who knows the name). Tips can quote event titles and times, so they are left out, and
+    umbrella advice is worked out from the weather alone."""
     parts = []
     if weather:
         parts.append(weather.line())
     parts += [f"• {items[i].name} ({i})" if i in items else f"• {i}" for i in sug.items]
     if sug.bring:
         parts.append("Bring: " + ", ".join(items[i].name if i in items else i for i in sug.bring))
-    parts += sug.tips[:3]
+    if weather and weather.wet and weather.snow < 0.1:
+        carried = [items[i] for i in sug.items + sug.bring if i in items]
+        if not any(it.category == "outerwear" and it.waterproof for it in carried):
+            parts.append("Take an umbrella.")
     return "\n".join(parts)
 
 

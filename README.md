@@ -69,6 +69,7 @@ to your provider account. `outfit check` shows `key set` or `key missing` withou
 Photos go to the provider as base64. Anthropic takes up to 10 MB per encoded image, Gemini up to
 20 MB per request and no GIFs; a photo over the limit skips that backend. Keys in `.env` are not
 passed to the CLIs, so `claude` keeps using your login. A key exported in your shell still is.
+The app's own secrets (calendar links, tokens, OAuth client secrets and the ntfy topic) never are.
 
 ### Calendars
 
@@ -134,8 +135,8 @@ for you. The macOS and cron versions carry your current `PATH`, so the job can f
 run `schedule` from the shell where `copilot`/`agy`/`claude` work. They also log to `schedule.log`
 in your data folder. Add `--notify` (already
 in the printed command) and set `OUTFIT_NTFY_TOPIC` to get the outfit on your phone through the
-free [ntfy](https://ntfy.sh) app. The push leaves out calendar details, because anyone who knows
-the topic name can read it.
+free [ntfy](https://ntfy.sh) app. The push leaves out calendar details and the tips, which can
+quote them, because anyone who knows the topic name can read it.
 
 ### Add clothes
 
