@@ -392,13 +392,14 @@ def _num(values: list, default: float = 0.0) -> list[float]:
 
 
 def _conditions(codes: list) -> str:
+    """The day's two most severe conditions, joined without claiming which came first."""
     codes = sorted({int(c) for c in codes if c is not None}, reverse=True)
     names = []
     for code in codes:
         name = WMO.get(code, f"code {code}")
         if name not in names:
             names.append(name)
-    return ", then ".join(names[:2]) if names else ""
+    return " and ".join(names[:2])
 
 
 def summarize_day(
@@ -628,19 +629,21 @@ def _typical_days(
         if not any(r.get("temperature_2m_max") is not None for r in rows):
             continue
 
-        def med(key, rows=rows):
-            return statistics.median(_num([r.get(key) for r in rows]))
+        def med(key, rows=rows, default=0.0):
+            return statistics.median(_num([r.get(key) for r in rows], default))
 
-        wet_years = sum(1 for r in rows if float(r.get("precipitation_sum") or 0) >= WET_INCHES)
+        rain = [float(v) for v in (r.get("precipitation_sum") for r in rows) if v is not None]
+        wet_years = sum(1 for inches in rain if inches >= WET_INCHES)
+        low, high = med("temperature_2m_min"), med("temperature_2m_max")
         codes = [r.get("weather_code") for r in rows]
         out.append(
             DayWeather(
                 day=day.isoformat(),
-                temp_low=med("temperature_2m_min"),
-                temp_high=med("temperature_2m_max"),
-                feels_low=med("apparent_temperature_min"),
-                feels_high=med("apparent_temperature_max"),
-                precip_chance=round(100 * wet_years / len(rows)),
+                temp_low=low,
+                temp_high=high,
+                feels_low=med("apparent_temperature_min", default=low),
+                feels_high=med("apparent_temperature_max", default=high),
+                precip_chance=round(100 * wet_years / len(rain)) if rain else None,
                 precip=round(med("precipitation_sum"), 2),
                 snow=round(med("snowfall_sum"), 1),
                 wind_max=med("wind_speed_10m_max"),
