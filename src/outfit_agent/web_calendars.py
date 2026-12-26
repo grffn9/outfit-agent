@@ -416,15 +416,31 @@ def _overlaps(begin: datetime | date, finish, lo: datetime, hi: datetime, day: d
     return begin <= day < last
 
 
+def _declined_google(item: dict) -> bool:
+    """Whether the calendar's owner said no: their own entry among the attendees."""
+    attendees = item.get("attendees")
+    return any(
+        isinstance(a, dict) and a.get("self") is True and a.get("responseStatus") == "declined"
+        for a in (attendees if isinstance(attendees, list) else [])
+    )
+
+
+def _declined_graph(item: dict) -> bool:
+    status = item.get("responseStatus")
+    return isinstance(status, dict) and status.get("response") == "declined"
+
+
 def google_events(answer: object, day: date, tz: tzinfo) -> list[Event]:
     """Events of `day` from a Google Calendar `events.list` answer (singleEvents=true, so
-    recurring events arrive as their occurrences)."""
+    recurring events arrive as their occurrences), without those the user declined."""
     lo = datetime.combine(day, time(), tz)
     hi = datetime.combine(day + timedelta(days=1), time(), tz)
     out = []
     items = answer.get("items") if isinstance(answer, dict) else None
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict) or item.get("status") == "cancelled":
+            continue
+        if _declined_google(item):
             continue
         start, end = item.get("start") or {}, item.get("end") or {}
         try:
@@ -453,13 +469,15 @@ def google_events(answer: object, day: date, tz: tzinfo) -> list[Event]:
 
 def graph_events(answer: object, day: date, tz: tzinfo) -> list[Event]:
     """Events of `day` from a Microsoft Graph `calendarView` answer (occurrences of recurring
-    events included)."""
+    events included), without those the user declined."""
     lo = datetime.combine(day, time(), tz)
     hi = datetime.combine(day + timedelta(days=1), time(), tz)
     out = []
     values = answer.get("value") if isinstance(answer, dict) else None
     for item in values if isinstance(values, list) else []:
         if not isinstance(item, dict) or item.get("isCancelled"):
+            continue
+        if _declined_graph(item):
             continue
         start, end = item.get("start") or {}, item.get("end") or {}
         try:
@@ -1223,7 +1241,7 @@ class UserCalendars:
         query = {
             "startDateTime": lo.strftime(stamp),
             "endDateTime": hi.strftime(stamp),
-            "$select": "subject,start,end,location,isAllDay,isCancelled",
+            "$select": "subject,start,end,location,isAllDay,isCancelled,responseStatus",
             "$top": "100",
         }
         path = f"/calendars/{urllib.parse.quote(calendar_id, safe='')}" if calendar_id else ""

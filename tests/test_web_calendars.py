@@ -1171,6 +1171,57 @@ def test_graph_events_read_their_time_zone_and_skip_cancelled():
     assert events[0].start.hour == 19  # 14:00 in New York is 19:00 UTC
 
 
+ME, OTHER = {"self": True}, {"email": "guest@example.com"}
+
+
+@pytest.mark.parametrize(
+    "attendees, shown",
+    [
+        ([OTHER, {**ME, "responseStatus": "declined"}], False),
+        ([{**OTHER, "responseStatus": "declined"}, {**ME, "responseStatus": "accepted"}], True),
+        ([{**ME, "responseStatus": "needsAction"}], True),
+        ([{**ME, "responseStatus": "tentative"}], True),
+        ([{"self": "true", "responseStatus": "declined"}], True),
+        ([ME, "odd", None], True),
+        ([{**ME, "responseStatus": ["declined"]}], True),
+        ({"self": True, "responseStatus": "declined"}, True),
+        ("declined", True),
+        (None, True),
+    ],
+)
+def test_google_events_skip_only_what_the_user_declined(attendees, shown):
+    answer = _google_answer("2026-12-14T09:00:00Z", "2026-12-14T10:00:00Z")
+    answer["items"][0]["attendees"] = attendees
+    assert len(google_events(answer, date(2026, 12, 14), UTC)) == shown
+
+
+@pytest.mark.parametrize(
+    "response, shown",
+    [
+        ({"response": "declined", "time": "2026-12-01T09:00:00Z"}, False),
+        ({"response": "accepted"}, True),
+        ({"response": "tentativelyAccepted"}, True),
+        ({"response": "notResponded"}, True),
+        ({"response": "organizer"}, True),
+        ({"response": ["declined"]}, True),
+        ({}, True),
+        ("declined", True),
+        (None, True),
+    ],
+)
+def test_graph_events_skip_only_what_the_user_declined(response, shown):
+    answer = _graph_answer("2026-12-14T09:00:00", "2026-12-14T10:00:00")
+    answer["value"][0]["responseStatus"] = response
+    assert len(graph_events(answer, date(2026, 12, 14), UTC)) == shown
+
+
+def test_graph_is_asked_for_the_users_response(data_dir, net):
+    cals, _ = _linked(data_dir, net, "microsoft")
+    cals.day_events(_today(), UTC)
+    query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(_day_calls(net)[0]["url"]).query))
+    assert "responseStatus" in query["$select"].split(",")
+
+
 def _google_answer(start: str, end: str) -> dict:
     return {"items": [{"summary": "Night", "start": {"dateTime": start}, "end": {"dateTime": end}}]}
 
