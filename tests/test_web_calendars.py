@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import re
+import socket
 import ssl
 import threading
 import urllib.error
@@ -108,6 +109,7 @@ class FakeCalendarNet:
         self.accounts: dict[str, str] = {}  # token -> main calendar ID; a code "as:<ID>" sets it
         self.events: list[dict] = [{"title": "Design Review", "hour": 15, "where": "Studio 2"}]
         # the account's other calendars, by ID: name, events and optionally the status to answer
+        # or "down", to time out
         self.others: dict[str, dict] = {}
         self.page_size = 100
         self.next_link = ""  # a next-page link to send instead of Graph's own
@@ -150,6 +152,8 @@ class FakeCalendarNet:
                 calendar_id = urllib.parse.unquote(found[1])
                 if calendar_id not in ("main-id", self.accounts[token]):
                     other = self.others.get(calendar_id, {"status": 404, "events": []})
+                    if other.get("down"):
+                        raise FetchError(f"could not reach {host}: timeout")
                     if other.get("status"):
                         return other["status"], b"{}"
                     events = other["events"]
@@ -157,6 +161,9 @@ class FakeCalendarNet:
                 return self.events_status, b"{}"
             start = query.get("timeMin") or query["startDateTime"]
             day = datetime.fromisoformat(start.replace("Z", "+00:00")).date()
+            at = int(query.get("pageToken") or query.get("$skip") or 0)
+            more = at + self.page_size < len(events)  # a page size of 0 never gets to the end
+            events = events[at : at + self.page_size]
             if host == "www.googleapis.com":
                 items = [
                     {
@@ -168,7 +175,10 @@ class FakeCalendarNet:
                     }
                     for e in events
                 ]
-                return 200, json.dumps({"items": items}).encode()
+                answer = {"items": items}
+                if more:
+                    answer["nextPageToken"] = str(at + self.page_size)
+                return 200, json.dumps(answer).encode()
             value = [
                 {
                     "subject": e["title"],
@@ -186,7 +196,13 @@ class FakeCalendarNet:
                 }
                 for e in events
             ]
-            return 200, json.dumps({"value": value}).encode()
+            answer = {"value": value}
+            if more:
+                query["$skip"] = str(at + self.page_size)
+                answer["@odata.nextLink"] = self.next_link or (
+                    f"https://{host}{parts.path}?{urllib.parse.urlencode(query)}"
+                )
+            return 200, json.dumps(answer).encode()
         if url in self.feeds:
             return 200, self.feeds[url].encode()
         return 404, b"not found"
@@ -900,6 +916,65 @@ def test_a_next_page_link_to_another_host_never_gets_the_token(data_dir, net):
     assert not [c for c in net.calls if "evil.test" in c["url"]]
 
 
+def _day_calls(net: FakeCalendarNet) -> list[dict]:
+    """The requests for a day's events, not those for the calendar list."""
+    paths = ("/events", "/calendarView")
+    return [c for c in net.calls if urllib.parse.urlsplit(c["url"]).path.endswith(paths)]
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_a_days_events_are_read_page_by_page(data_dir, net, provider):
+    net.events = [{"title": f"Class {h}", "hour": h, "where": ""} for h in (9, 11, 13)]
+    net.page_size = 1
+    cals, source = _linked(data_dir, net, provider)
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Class 9", "Class 11", "Class 13"]
+    assert day.notes == [] and cals.get(source).status == "ok"
+    first, *later = _day_calls(net)
+    assert len(later) == 2
+    asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(first["url"]).query))
+    for call in later:
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(call["url"]).query))
+        assert query.pop("pageToken" if provider == "google" else "$skip")
+        assert query == asked
+        assert call["headers"].get("Prefer") == first["headers"].get("Prefer")
+    assert ("Prefer" in first["headers"]) == (provider == "microsoft")
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_a_day_with_endless_pages_is_reported_as_partly_read(data_dir, net, provider):
+    cals, source = _linked(data_dir, net, provider)
+    net.page_size = 0  # empty pages that always promise more
+    day = cals.day_events(_today(), UTC)
+    assert len(_day_calls(net)) == web_calendars.MAX_EVENT_PAGES
+    assert len(day.notes) == 1 and "only partly read" in day.notes[0]
+    assert cals.get(source).status == "error"
+    net.page_size = 100
+    assert cals.day_events(_today(), UTC).notes == [] and cals.get(source).status == "ok"
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://graph.microsoft.com.evil.test/v1.0/me/calendarView",
+        "https://graph.microsoft.com@evil.test/v1.0/me/calendarView",
+        "http://graph.microsoft.com/v1.0/me/calendarView",
+    ],
+)
+def test_a_refused_next_link_for_events_is_reported_and_never_gets_the_token(data_dir, net, link):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    net.others[CLASSES]["events"] += [{"title": "Lab", "hour": 12, "where": ""}]
+    cals, source = _linked(data_dir, net, "microsoft")
+    cals.choose_calendars(source, ["main-id", CLASSES])
+    net.page_size, net.next_link = 1, link
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Chemistry", "Design Review"]
+    assert len(day.notes) == 1 and "only partly read Classes" in day.notes[0]
+    assert "evil.test" not in day.notes[0]
+    assert cals.get(source).status == "error" and "Classes" not in cals.get(source).message
+    assert link not in [c["url"] for c in net.calls]
+
+
 def test_the_choice_survives_a_token_refresh_and_is_encrypted(data_dir, net):
     net.others = {CLASSES: _other("Classes", "Chemistry")}
     cals, source = _linked(data_dir, net)
@@ -922,6 +997,57 @@ def test_one_unreadable_calendar_keeps_the_others(data_dir, net):
     del net.others[CLASSES]["status"]
     assert _titles(cals) == ["Chemistry", "Design Review"]
     assert cals.get(source).status == "ok"
+
+
+def test_a_timeout_on_one_chosen_calendar_keeps_what_was_read_and_stops(data_dir, net):
+    net.others = {f"c{i}": _other(f"Team {i}", f"Standup {i}") for i in range(4)}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, ["main-id", *net.others])
+    for i in (1, 2, 3):
+        net.others[f"c{i}"]["down"] = True
+    day = cals.day_events(_today(), UTC)
+    assert [e.title for e in day.events] == ["Standup 0", "Design Review"]
+    assert len(_day_calls(net)) == 3  # the main one, Team 0 and the one that timed out
+    (note,) = day.notes
+    assert "Team 1 (could not reach www.googleapis.com: timeout)" in note
+    assert "Team 2 (not tried), Team 3 (not tried); the rest was used" in note
+    assert cals.get(source).status == "error"
+    assert "3 of the chosen" in cals.get(source).message
+
+
+@pytest.mark.parametrize(
+    "problem, reason",
+    [
+        ({"down": True}, "could not reach www.googleapis.com: timeout"),
+        ({"status": 404}, "Google Calendar answered HTTP 404"),
+    ],
+)
+def test_an_account_with_no_readable_chosen_calendar_is_left_out(data_dir, net, problem, reason):
+    net.others = {CLASSES: _other("Classes", "Chemistry"), "team": _other("Team", "Standup")}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, [CLASSES, "team"])
+    for other in net.others.values():
+        other.update(problem)
+    day = cals.day_events(_today(), UTC)
+    assert day.events == [] and len(day.notes) == 1
+    assert day.notes[0].endswith(f"couldn't be read ({reason}), so it was left out.")
+    assert cals.get(source).message == reason  # not encrypted, so it names no calendar
+
+
+def test_a_token_refresh_that_times_out_leaves_out_the_whole_account(data_dir, net):
+    net.others = {CLASSES: _other("Classes", "Chemistry")}
+    cals, source = _linked(data_dir, net)
+    cals.choose_calendars(source, ["main-id", CLASSES])
+
+    def no_refresh(url: str, **kwargs):
+        if url.endswith("/token"):
+            raise FetchError("could not reach oauth2.googleapis.com: timeout")
+        return net(url, **kwargs)
+
+    net.valid.clear()
+    day = _calendars(data_dir, no_refresh).day_events(_today(), UTC)
+    assert day.events == [] and len(_day_calls(net)) == 1
+    assert len(day.notes) == 1 and "so it was left out" in day.notes[0]
 
 
 def test_a_database_from_before_the_picker_still_reads_the_main_calendar(data_dir, net):
@@ -1046,6 +1172,57 @@ def test_graph_events_read_their_time_zone_and_skip_cancelled():
     assert events[0].start.hour == 19  # 14:00 in New York is 19:00 UTC
 
 
+ME, OTHER = {"self": True}, {"email": "guest@example.com"}
+
+
+@pytest.mark.parametrize(
+    "attendees, shown",
+    [
+        ([OTHER, {**ME, "responseStatus": "declined"}], False),
+        ([{**OTHER, "responseStatus": "declined"}, {**ME, "responseStatus": "accepted"}], True),
+        ([{**ME, "responseStatus": "needsAction"}], True),
+        ([{**ME, "responseStatus": "tentative"}], True),
+        ([{"self": "true", "responseStatus": "declined"}], True),
+        ([ME, "odd", None], True),
+        ([{**ME, "responseStatus": ["declined"]}], True),
+        ({"self": True, "responseStatus": "declined"}, True),
+        ("declined", True),
+        (None, True),
+    ],
+)
+def test_google_events_skip_only_what_the_user_declined(attendees, shown):
+    answer = _google_answer("2026-12-14T09:00:00Z", "2026-12-14T10:00:00Z")
+    answer["items"][0]["attendees"] = attendees
+    assert len(google_events(answer, date(2026, 12, 14), UTC)) == shown
+
+
+@pytest.mark.parametrize(
+    "response, shown",
+    [
+        ({"response": "declined", "time": "2026-12-01T09:00:00Z"}, False),
+        ({"response": "accepted"}, True),
+        ({"response": "tentativelyAccepted"}, True),
+        ({"response": "notResponded"}, True),
+        ({"response": "organizer"}, True),
+        ({"response": ["declined"]}, True),
+        ({}, True),
+        ("declined", True),
+        (None, True),
+    ],
+)
+def test_graph_events_skip_only_what_the_user_declined(response, shown):
+    answer = _graph_answer("2026-12-14T09:00:00", "2026-12-14T10:00:00")
+    answer["value"][0]["responseStatus"] = response
+    assert len(graph_events(answer, date(2026, 12, 14), UTC)) == shown
+
+
+def test_graph_is_asked_for_the_users_response(data_dir, net):
+    cals, _ = _linked(data_dir, net, "microsoft")
+    cals.day_events(_today(), UTC)
+    query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(_day_calls(net)[0]["url"]).query))
+    assert "responseStatus" in query["$select"].split(",")
+
+
 def _google_answer(start: str, end: str) -> dict:
     return {"items": [{"summary": "Night", "start": {"dateTime": start}, "end": {"dateTime": end}}]}
 
@@ -1131,6 +1308,58 @@ def test_bad_ics_links_are_refused(url):
     with pytest.raises(CalendarInputError) as caught:
         clean_ics_url(url)
     assert "example.test/" not in str(caught.value)  # never echoes the link
+
+
+LOOPBACK_FORMS = [
+    "127.1",
+    "127.1.",
+    "2130706433",
+    "0x7f.0.0.1",
+    "0177.0.0.1",
+    "10.5",
+    "\uff11\uff12\uff17.0.0.1",  # full-width digits
+    "\uff11\uff12\uff17.1",
+    "127\u30020\u30020\u30021",  # ideographic full stops, which a lookup reads as dots
+    "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",  # full-width "localhost"
+    "%31%32%37.0.0.1",  # urllib decodes a host before connecting
+    "127.0.0.1%3A443",
+]
+
+
+@pytest.mark.parametrize("host", LOOPBACK_FORMS)
+def test_other_spellings_of_a_private_address_are_refused(host):
+    with pytest.raises(CalendarInputError, match="private or local"):
+        clean_ics_url(f"https://{host}/feed.ics")
+    req = urllib.request.Request(FEED_URL)
+    for target in (host, urllib.parse.quote(host, safe="%")):  # urllib quotes a redirect's
+        with pytest.raises(FetchError, match="non-public"):
+            web_calendars._SafeRedirects().redirect_request(
+                req, None, 302, "Found", {}, f"https://{target}/feed.ics"
+            )
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "cal.example.test",
+        "127.example.test",
+        "1e100.example.test",
+        "0x7f.example.test",
+        "123.test",
+        "b\u00fccher.example.test",
+        "xn--bcher-kva.example.test",
+        "my_feed.example.test",
+        "8.8.8.8",
+        "8.8.2056",
+    ],
+)
+def test_public_hosts_stay_accepted_without_a_lookup(host, monkeypatch):
+    def no_lookup(*args, **kwargs):
+        raise AssertionError("looked up a host")
+
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, name, no_lookup)
+    assert clean_ics_url(f"https://{host}/feed.ics") == f"https://{host}/feed.ics"
 
 
 def test_webcal_links_become_https():
