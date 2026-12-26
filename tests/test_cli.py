@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from outfit_agent import cli, llm, notify, render, schedule, serve, weather
-from outfit_agent.db import Closet
+from outfit_agent.db import Closet, Outfit
 from outfit_agent.recommend import Suggestion
 from tests.conftest import CLOSET, FIXTURES, FakeChain, hourly, make_certificate
 
@@ -306,6 +306,57 @@ def test_logging_what_was_worn_feeds_history(home, capsys):
     assert code == 0 and "2026-11-23 Mon  worn" in out and "BTM-001 Dark jeans" in out
     code, out, _ = run(capsys, "today", "--date", "2026-11-24", "--no-llm")
     assert "Navy henley" not in out  # worn yesterday
+
+
+@pytest.fixture
+def wore_during_pick(home, monkeypatch):
+    """Log other clothes as worn, from another connection, while `today` is making its pick."""
+    real_suggest = cli.suggest
+
+    def suggest(*args, **kwargs):
+        sug = real_suggest(*args, **kwargs)
+        other = Closet(home / "data" / "closet.db")
+        other.save_outfit(Outfit("2026-11-24", ["TOP-002", "BTM-001"], "manual", status="worn"))
+        other.close()
+        return sug
+
+    def use():
+        monkeypatch.setattr(cli, "suggest", suggest)
+
+    return use
+
+
+def saved_outfit(home):
+    closet = Closet(home / "data" / "closet.db")
+    try:
+        return closet.outfit_for("2026-11-24")
+    finally:
+        closet.close()
+
+
+@pytest.mark.parametrize("before", [None, "today", "wore"])
+def test_today_does_not_replace_what_was_logged_during_the_pick(
+    home, capsys, wore_during_pick, before
+):
+    day = ("--date", "2026-11-24")
+    if before == "today":
+        assert run(capsys, "today", *day, "--no-llm")[0] == 0
+    elif before == "wore":
+        assert run(capsys, "wore", "TOP-003", "jeans", *day)[0] == 0
+    wore_during_pick()
+    code, _, err = run(capsys, "today", *day, "--no-llm", "--new")
+    assert code == 1 and "worn" in err
+    saved = saved_outfit(home)
+    assert (saved.items, saved.status) == (["TOP-002", "BTM-001"], "worn")
+
+
+def test_today_new_replaces_an_outfit_already_worn_at_the_start(home, capsys):
+    day = ("--date", "2026-11-24")
+    run(capsys, "wore", "TOP-003", "jeans", *day)
+    code, _, err = run(capsys, "today", *day, "--no-llm", "--new")
+    assert code == 0, err
+    saved = saved_outfit(home)
+    assert (saved.kind, saved.status) == ("daily", "planned")
 
 
 def test_with_only_my_items(home, capsys):

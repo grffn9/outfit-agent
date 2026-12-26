@@ -162,17 +162,23 @@ def cmd_today(args, cfg: Config, closet: Closet) -> None:
     _show_warnings(sug)
     if not sug.items:
         raise CLIError("nothing in the closet suits today; check `outfit items`")
-    closet.save_outfit(
-        Outfit(
-            day=day.isoformat(),
-            items=sug.items,
-            bring=sug.bring,
-            summary=sug.summary,
-            why=sug.why,
-            tips=sug.tips,
-            source=sug.source,
-        )
+    picked = Outfit(
+        day=day.isoformat(),
+        items=sug.items,
+        bring=sug.bring,
+        summary=sug.summary,
+        why=sug.why,
+        tips=sug.tips,
+        source=sug.source,
     )
+    with closet.transaction():  # a pick can take minutes, long enough to run `outfit wore`
+        latest = closet.outfit_for(day)
+        if latest and latest.status == "worn" and latest != existing:
+            raise CLIError(
+                f"{day}'s outfit was logged as worn while this pick was being made, so the pick "
+                "wasn't saved; `outfit today --new` replaces it"
+            )
+        closet.save_outfit(picked)  # commits, so it must come last
     text = render.outfit(sug, _by_id(closet), ctx)
     cfg.outfits_dir.mkdir(parents=True, exist_ok=True)
     (cfg.outfits_dir / f"{day.isoformat()}.md").write_text(text + "\n", encoding="utf-8")
