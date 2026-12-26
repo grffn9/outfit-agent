@@ -42,9 +42,11 @@ import json
 import logging
 import re
 import secrets
+import socket
 import sqlite3
 import threading
 import time as clock
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -305,13 +307,27 @@ def clean_label(text: object, default: str = "") -> str:
 
 
 def _blocked_host(host: str) -> bool:
-    name = host.strip("[]").lower().rstrip(".")
+    """Whether a host is written as a local name or a non-public address, in any spelling a
+    connection would accept. Nothing is looked up, so a public name that resolves to a private
+    address isn't caught."""
+    name = urllib.parse.unquote(host)  # urllib decodes a host before connecting to it
+    if name != host and any(c in name for c in ":/?#@%[]"):
+        return True  # an encoded separator only hides where the host ends
+    name = unicodedata.normalize("NFKC", name)
+    try:
+        name = name.encode("idna").decode("ascii")  # as a lookup reads it, other dots included
+    except UnicodeError:
+        pass
+    name = name.strip("[]").lower().rstrip(".")
     if name in ("localhost", "") or name.endswith((".localhost", ".local", ".internal")):
         return True
     try:
         ip = ipaddress.ip_address(name)
     except ValueError:
-        return False
+        try:  # short, decimal, octal and hex forms, such as 127.1
+            ip = ipaddress.IPv4Address(socket.inet_aton(name))
+        except OSError:
+            return False
     return not ip.is_global
 
 

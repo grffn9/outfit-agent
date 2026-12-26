@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import re
+import socket
 import ssl
 import threading
 import urllib.error
@@ -1307,6 +1308,58 @@ def test_bad_ics_links_are_refused(url):
     with pytest.raises(CalendarInputError) as caught:
         clean_ics_url(url)
     assert "example.test/" not in str(caught.value)  # never echoes the link
+
+
+LOOPBACK_FORMS = [
+    "127.1",
+    "127.1.",
+    "2130706433",
+    "0x7f.0.0.1",
+    "0177.0.0.1",
+    "10.5",
+    "\uff11\uff12\uff17.0.0.1",  # full-width digits
+    "\uff11\uff12\uff17.1",
+    "127\u30020\u30020\u30021",  # ideographic full stops, which a lookup reads as dots
+    "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",  # full-width "localhost"
+    "%31%32%37.0.0.1",  # urllib decodes a host before connecting
+    "127.0.0.1%3A443",
+]
+
+
+@pytest.mark.parametrize("host", LOOPBACK_FORMS)
+def test_other_spellings_of_a_private_address_are_refused(host):
+    with pytest.raises(CalendarInputError, match="private or local"):
+        clean_ics_url(f"https://{host}/feed.ics")
+    req = urllib.request.Request(FEED_URL)
+    for target in (host, urllib.parse.quote(host, safe="%")):  # urllib quotes a redirect's
+        with pytest.raises(FetchError, match="non-public"):
+            web_calendars._SafeRedirects().redirect_request(
+                req, None, 302, "Found", {}, f"https://{target}/feed.ics"
+            )
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "cal.example.test",
+        "127.example.test",
+        "1e100.example.test",
+        "0x7f.example.test",
+        "123.test",
+        "b\u00fccher.example.test",
+        "xn--bcher-kva.example.test",
+        "my_feed.example.test",
+        "8.8.8.8",
+        "8.8.2056",
+    ],
+)
+def test_public_hosts_stay_accepted_without_a_lookup(host, monkeypatch):
+    def no_lookup(*args, **kwargs):
+        raise AssertionError("looked up a host")
+
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, name, no_lookup)
+    assert clean_ics_url(f"https://{host}/feed.ics") == f"https://{host}/feed.ics"
 
 
 def test_webcal_links_become_https():
